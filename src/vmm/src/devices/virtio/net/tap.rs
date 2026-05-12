@@ -121,6 +121,50 @@ impl IfReqBuilder {
     }
 }
 
+/// The host side of a network device.
+#[derive(Debug)]
+pub enum NetDevBackend {
+    /// A passt process, reached through a Unix socket
+    Passt(PasstBackend),
+    /// A tap device
+    Tap(Tap),
+}
+
+impl AsRawFd for NetDevBackend {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            NetDevBackend::Passt(passt) => passt.as_raw_fd(),
+            NetDevBackend::Tap(tap) => tap.as_raw_fd(),
+        }
+    }
+}
+
+impl NetDevBackend {
+    /// Returns the tap name or the passt socket path.
+    pub fn identifier(&self) -> String {
+        match self {
+            NetDevBackend::Passt(passt) => passt.identifier(),
+            NetDevBackend::Tap(tap) => tap.identifier(),
+        }
+    }
+
+    /// Reads a frame into `buffer`.
+    pub fn read_iovec(&mut self, buffer: &mut [libc::iovec]) -> Result<usize, IoError> {
+        match self {
+            NetDevBackend::Passt(passt) => passt.read_iovec(buffer),
+            NetDevBackend::Tap(tap) => tap.read_iovec(buffer),
+        }
+    }
+
+    /// Writes the frame in `buffer` to the backend.
+    pub fn write_iovec(&mut self, buffer: &IoVecBuffer) -> Result<usize, IoError> {
+        match self {
+            NetDevBackend::Passt(passt) => passt.write_iovec(buffer),
+            NetDevBackend::Tap(tap) => tap.write_iovec(buffer),
+        }
+    }
+}
+
 /// Connection to the Unix socket of a passt process.
 #[derive(Debug)]
 pub struct PasstBackend {
@@ -386,6 +430,38 @@ impl Tap {
         }
 
         Ok(())
+    }
+
+    /// Write an `IoVecBuffer` to tap
+    pub(crate) fn write_iovec(&mut self, buffer: &IoVecBuffer) -> Result<usize, IoError> {
+        let iovcnt = i32::try_from(buffer.iovec_count()).unwrap();
+        let iov = buffer.as_iovec_ptr();
+        // SAFETY: `writev` is safe. Called with a valid tap fd, the iovec pointer and length
+        // is provide by the `IoVecBuffer` implementation and we check the return value.
+        let ret = unsafe { libc::writev(self.tap_file.as_raw_fd(), iov, iovcnt) };
+        if ret == -1 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(usize::try_from(ret).unwrap())
+    }
+
+    /// Read from tap to an `IoVecBufferMut`
+    pub(crate) fn read_iovec(&mut self, buffer: &mut [libc::iovec]) -> Result<usize, IoError> {
+        let iov = buffer.as_mut_ptr();
+        let iovcnt = buffer.len().try_into().unwrap();
+
+        // SAFETY: `readv` is safe. Called with a valid tap fd, the iovec pointer and length
+        // is provide by the `IoVecBufferMut` implementation and we check the return value.
+        let ret = unsafe { libc::readv(self.tap_file.as_raw_fd(), iov, iovcnt) };
+        if ret == -1 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(usize::try_from(ret).unwrap())
+    }
+
+    /// Returns the name of the interface.
+    pub fn identifier(&self) -> String {
+        self.if_name_as_str().to_string()
     }
 }
 
