@@ -221,6 +221,7 @@ mod tests {
             rx_rate_limiter: None,
             tx_rate_limiter: None,
             dmb_size_mib: None,
+            backend_type: None,
         };
         assert!(!HotplugDeviceConfig::Net(net).is_vhost_user());
     }

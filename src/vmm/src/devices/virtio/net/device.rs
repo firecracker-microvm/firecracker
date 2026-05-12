@@ -1157,7 +1157,7 @@ pub mod tests {
     use crate::devices::virtio::net::test_utils::test::TestHelper;
     use crate::devices::virtio::net::test_utils::{
         MAX_TAP_TX_FRAME_LEN, NetEvent, NetQueue, TapTrafficSimulator, default_net, enable,
-        if_index, inject_tap_tx_frame, set_mac,
+        inject_tap_tx_frame, set_mac,
     };
     use crate::devices::virtio::queue::VIRTQ_DESC_F_WRITE;
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt};
@@ -1262,14 +1262,17 @@ pub mod tests {
         // "net-device%d" asks the kernel to assign a unique tap index.
         let net = Net::new(
             "mtu-test".to_string(),
-            "net-device%d",
             None,
             RateLimiter::default(),
             RateLimiter::default(),
             Some(9000),
+            NetDevBackendType::Tap("net-device%d".to_string()),
         )
         .unwrap();
-        enable(&net.tap);
+        let NetDevBackend::Tap(tap) = &net.backend else {
+            panic!("Expected the net device to be a TAP")
+        };
+        enable(tap);
 
         // VIRTIO_NET_F_MTU must be advertised.
         assert!(net.avail_features & (1 << VIRTIO_NET_F_MTU) != 0);
@@ -1293,11 +1296,11 @@ pub mod tests {
         let make = |mtu| {
             Net::new(
                 "mtu-range-test".to_string(),
-                "net-device%d",
                 None,
                 RateLimiter::default(),
                 RateLimiter::default(),
                 Some(mtu),
+                NetDevBackendType::Tap("net-device%d".to_string()),
             )
         };
         assert!(matches!(make(0), Err(NetError::InvalidMtu(0))));
@@ -1938,7 +1941,7 @@ pub mod tests {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
-        let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&th.net().tap));
+        let tap_traffic_simulator = TapTrafficSimulator::new(&th.net().backend);
 
         th.add_desc_chain(NetQueue::Tx, 0, &[(0, 4096, 0)]);
         th.net().queue_evts[TX_INDEX].read().unwrap();
@@ -1956,7 +1959,7 @@ pub mod tests {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
-        let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&th.net().tap));
+        let tap_traffic_simulator = TapTrafficSimulator::new(&th.net().backend);
 
         let desc_list = [(0, 100, 0), (1, 100, VIRTQ_DESC_F_WRITE), (2, 500, 0)];
         th.add_desc_chain(NetQueue::Tx, 0, &desc_list);
@@ -1980,7 +1983,7 @@ pub mod tests {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
-        let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&th.net().tap));
+        let tap_traffic_simulator = TapTrafficSimulator::new(&th.net().backend);
 
         // Send an invalid frame (too small, VNET header missing).
         th.add_desc_chain(NetQueue::Tx, 0, &[(0, 1, 0)]);
@@ -2004,7 +2007,7 @@ pub mod tests {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
-        let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&th.net().tap));
+        let tap_traffic_simulator = TapTrafficSimulator::new(&th.net().backend);
 
         // Send an invalid frame (too big, maximum buffer is MAX_BUFFER_SIZE).
         th.add_desc_chain(
@@ -2032,7 +2035,7 @@ pub mod tests {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
-        let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&th.net().tap));
+        let tap_traffic_simulator = TapTrafficSimulator::new(&th.net().backend);
 
         // Send an invalid frame (too small, VNET header missing).
         th.add_desc_chain(NetQueue::Tx, 0, &[(0, 0, 0)]);
@@ -2056,7 +2059,7 @@ pub mod tests {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
-        let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&th.net().tap));
+        let tap_traffic_simulator = TapTrafficSimulator::new(&th.net().backend);
 
         // Add invalid descriptor chain - writeable descriptor.
         th.add_desc_chain(
@@ -2100,7 +2103,7 @@ pub mod tests {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
-        let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&th.net().tap));
+        let tap_traffic_simulator = TapTrafficSimulator::new(&th.net().backend);
 
         // Add gaps between the descriptor ids in order to ensure that we follow
         // the `next` field.
@@ -2132,7 +2135,7 @@ pub mod tests {
         let opath = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
         assert_ne!(opath, -1);
         // SAFETY: both fds are valid and dup2 keeps the tap's fd number open.
-        let ret = unsafe { libc::dup2(opath, th.net.lock().unwrap().tap.as_raw_fd()) };
+        let ret = unsafe { libc::dup2(opath, th.net.lock().unwrap().backend.as_raw_fd()) };
         assert_ne!(ret, -1);
         // SAFETY: `opath` is a valid fd that nothing else owns.
         unsafe { libc::close(opath) };
@@ -2167,7 +2170,7 @@ pub mod tests {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
-        let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&th.net().tap));
+        let tap_traffic_simulator = TapTrafficSimulator::new(&th.net().backend);
 
         // Write the first frame to the Tx queue
         let desc_list = [(0, 50, 0), (1, 100, 0), (2, 150, 0)];
@@ -2277,7 +2280,7 @@ pub mod tests {
                 &mut net.tx_rate_limiter,
                 &mut headers,
                 &buffer,
-                &mut net.tap,
+                &mut net.backend,
                 Some(src_mac),
                 &net.metrics,
             )
@@ -2310,7 +2313,7 @@ pub mod tests {
             &mut net.tx_rate_limiter,
             &mut headers,
             &buffer,
-            &mut net.tap,
+                &mut net.backend,
             Some(guest_mac),
             &net.metrics,
         );
@@ -2322,7 +2325,7 @@ pub mod tests {
             &mut net.tx_rate_limiter,
             &mut headers,
             &buffer,
-            &mut net.tap,
+                &mut net.backend,
             Some(not_guest_mac),
             &net.metrics,
         )

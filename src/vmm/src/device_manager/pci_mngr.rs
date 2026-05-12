@@ -1065,6 +1065,7 @@ mod tests {
                 rx_rate_limiter: None,
                 tx_rate_limiter: None,
                 dmb_size_mib: None,
+                backend_type: None,
             };
             insert_net_device_with_mmds(
                 &mut vmm,

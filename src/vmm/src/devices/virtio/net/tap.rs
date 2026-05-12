@@ -380,6 +380,15 @@ impl AsRawFd for PasstBackend {
 }
 
 impl Tap {
+    /// Wraps `file` as if it were an open tap, so that tests can choose what is read from it.
+    #[cfg(test)]
+    pub(crate) fn from_file(file: File) -> Tap {
+        Tap {
+            tap_file: file,
+            if_name: [0; IFACE_NAME_MAX_LEN],
+        }
+    }
+
     /// Create a TUN/TAP device given the interface name.
     /// # Arguments
     ///
@@ -505,12 +514,13 @@ impl AsRawFd for Tap {
 pub mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]
 
+    use std::io::{Read, Write};
     use std::os::unix::ffi::OsStrExt;
 
     use super::*;
     use crate::devices::virtio::iovec::IoVecBuffer;
     use crate::devices::virtio::net::generated;
-    use crate::devices::virtio::net::test_utils::{TapTrafficSimulator, enable, if_index};
+    use crate::devices::virtio::net::test_utils::{TapTrafficSimulator, enable};
     use crate::devices::virtio::queue::VIRTQ_DESC_F_WRITE;
     use crate::devices::virtio::test_utils::VirtQueue;
     use crate::test_utils::single_region_mem;
@@ -587,10 +597,11 @@ pub mod tests {
     }
 
     #[test]
-    fn test_writev_to_tap() {
+    fn test_write_iovec() {
         let tap = Tap::open_named("").unwrap();
         enable(&tap);
-        let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&tap));
+        let mut tap = NetDevBackend::Tap(tap);
+        let tap_traffic_simulator = TapTrafficSimulator::new(&tap);
 
         let mut fragment1 = vmm_sys_util::rand::rand_bytes(PAYLOAD_SIZE);
         fragment1.as_mut_slice()[..generated::ETH_HLEN as usize]
@@ -604,7 +615,7 @@ pub mod tests {
             fragment3.as_slice(),
         ]);
 
-        let num_bytes = scattered.writev_to(&tap).unwrap();
+        let num_bytes = tap.write_iovec(&scattered).unwrap();
         assert_eq!(num_bytes, scattered.len() as usize);
 
         let mut read_buf = vec![0u8; scattered.len() as usize];
@@ -624,10 +635,11 @@ pub mod tests {
     }
 
     #[test]
-    fn test_readv_from_tap() {
+    fn test_read_iovec() {
         let tap = Tap::open_named("").unwrap();
         enable(&tap);
-        let tap_traffic_simulator = TapTrafficSimulator::new(if_index(&tap));
+        let mut tap = NetDevBackend::Tap(tap);
+        let tap_traffic_simulator = TapTrafficSimulator::new(&tap);
 
         // Two write-only descriptor chains of one descriptor each, in guest memory, with the
         // first one holding exactly the virtio-net header and the first half of the payload.
@@ -658,7 +670,7 @@ pub mod tests {
         let packet = vmm_sys_util::rand::rand_alphanumerics(2 * PAYLOAD_SIZE);
         tap_traffic_simulator.push_tx_packet(packet.as_bytes());
         assert_eq!(
-            rx_buffers.readv_from(&mem, &tap, usize::MAX).unwrap(),
+            tap.read_iovec(&mem, rx_buffers.clip(usize::MAX)).unwrap(),
             2 * PAYLOAD_SIZE + VNET_HDR_SIZE
         );
         let mut buff1 = vec![0; PAYLOAD_SIZE + VNET_HDR_SIZE];
@@ -670,5 +682,94 @@ pub mod tests {
         assert_eq!(&buff1[VNET_HDR_SIZE..], &packet.as_bytes()[..PAYLOAD_SIZE]);
         assert_eq!(&buff2[..PAYLOAD_SIZE], &packet.as_bytes()[PAYLOAD_SIZE..]);
         assert_eq!(&buff2[PAYLOAD_SIZE..], &vec![0; PAYLOAD_SIZE])
+    }
+
+    /// Returns a passt backend and the socket passt would hold.
+    fn passt_pair() -> (NetDevBackend, UnixStream) {
+        let (fd, peer) = UnixStream::pair().unwrap();
+        fd.set_nonblocking(true).unwrap();
+        let path = PathBuf::from("passt.sock");
+        (NetDevBackend::Passt(PasstBackend { fd, path }), peer)
+    }
+
+    #[test]
+    fn test_passt_identifier() {
+        let (passt, _peer) = passt_pair();
+        assert_eq!(passt.identifier(), "passt.sock");
+        PasstBackend::new("/nonexistent/passt.sock".to_string()).unwrap_err();
+    }
+
+    #[test]
+    fn test_passt_write_iovec() {
+        let (mut passt, mut peer) = passt_pair();
+        let mem = single_region_mem(0x10000);
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        let mut q = vq.create_queue();
+        q.config.ready = true;
+        let addr = vq.end().0;
+        let len = u32::try_from(vnet_hdr_len() + PAYLOAD_SIZE).unwrap();
+        vq.dtable[0].set(addr, len, 0, 0);
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+
+        let payload = vmm_sys_util::rand::rand_bytes(PAYLOAD_SIZE);
+        mem.write_slice(&payload, GuestAddress(addr + vnet_hdr_len() as u64))
+            .unwrap();
+        // SAFETY: the chain is loaded only once.
+        let buffer =
+            unsafe { IoVecBuffer::from_descriptor_chain(&mem, q.pop().unwrap().unwrap()).unwrap() };
+        assert_eq!(passt.write_iovec(&buffer).unwrap(), 4 + PAYLOAD_SIZE);
+
+        // passt gets the length of the frame in network order, then the frame without the
+        // virtio-net header.
+        let mut received = vec![0; 4 + PAYLOAD_SIZE];
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(
+            received[..4],
+            u32::try_from(PAYLOAD_SIZE).unwrap().to_be_bytes()
+        );
+        assert_eq!(received[4..], payload);
+    }
+
+    #[test]
+    fn test_passt_read_iovec() {
+        let (mut passt, mut peer) = passt_pair();
+        let mem = single_region_mem(0x10000);
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        let mut q = vq.create_queue();
+        q.config.ready = true;
+        let addr = vq.end().0;
+        vq.dtable[0].set(addr, 0x1000, VIRTQ_DESC_F_WRITE, 0);
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+        let mut rx_buffers = IoVecBufferMut::new().unwrap();
+        // SAFETY: there is only one chain.
+        unsafe {
+            rx_buffers
+                .append_descriptor_chain(&mem, q.pop().unwrap().unwrap(), 0)
+                .unwrap();
+        }
+
+        // Nothing to read yet.
+        let err = passt
+            .read_iovec(&mem, rx_buffers.clip(usize::MAX))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+
+        let payload = vmm_sys_util::rand::rand_bytes(PAYLOAD_SIZE);
+        let mut frame = u32::try_from(PAYLOAD_SIZE).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(&payload);
+        peer.write_all(&frame).unwrap();
+
+        // The guest gets a zeroed virtio-net header, then the frame.
+        let len = vnet_hdr_len() + PAYLOAD_SIZE;
+        assert_eq!(
+            passt.read_iovec(&mem, rx_buffers.clip(usize::MAX)).unwrap(),
+            len
+        );
+        let mut received = vec![0xff; len];
+        mem.read_slice(&mut received, GuestAddress(addr)).unwrap();
+        assert_eq!(received[..vnet_hdr_len()], vec![0; vnet_hdr_len()]);
+        assert_eq!(received[vnet_hdr_len()..], payload);
     }
 }

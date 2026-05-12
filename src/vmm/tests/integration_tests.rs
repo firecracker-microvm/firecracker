@@ -846,6 +846,7 @@ fn test_preboot_load_snap_disallowed_after_boot_resources() {
         rx_rate_limiter: None,
         tx_rate_limiter: None,
         dmb_size_mib: None,
+        backend_type: None,
     });
     verify_load_snap_disallowed_after_boot_resources(req, "InsertNetworkDevice");
 

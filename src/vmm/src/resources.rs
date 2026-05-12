@@ -784,21 +784,23 @@ mod tests {
     use crate::vstate::vm::MAX_SUPPORTED_KVM_VCPUS;
 
     fn default_net_cfg() -> NetworkInterfaceConfig {
+        // TempFile::new_with_prefix("") generates a random file name used as random net_if
+        // name.
+        let dev_name = TempFile::new_with_prefix("")
+            .unwrap()
+            .as_path()
+            .to_str()
+            .unwrap()
+            .to_string();
         NetworkInterfaceConfig {
             iface_id: "net_if1".to_string(),
-            // TempFile::new_with_prefix("") generates a random file name used as random net_if
-            // name.
-            host_dev_name: TempFile::new_with_prefix("")
-                .unwrap()
-                .as_path()
-                .to_str()
-                .unwrap()
-                .to_string(),
+            host_dev_name: dev_name.clone(),
             guest_mac: Some(MacAddr::from_str("01:23:45:67:89:0a").unwrap()),
             mtu: None,
             rx_rate_limiter: Some(RateLimiterConfig::default()),
             tx_rate_limiter: Some(RateLimiterConfig::default()),
             dmb_size_mib: None,
+            backend_type: None,
         }
     }
 

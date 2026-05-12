@@ -654,7 +654,11 @@ mod tests {
 
     #[test]
     fn test_iovec_mut_dirty_tracking() {
+        use std::fs::File;
+        use std::os::fd::OwnedFd;
+
         use crate::arch::host_page_size;
+        use crate::devices::virtio::net::tap::{NetDevBackend, Tap};
         use crate::vstate::memory::{Bitmap, GuestMemoryExtension};
 
         let page_size = host_page_size();
@@ -711,12 +715,16 @@ mod tests {
         assert!(dirty_at(5));
         assert!(!dirty_at(6));
 
-        // `readv` into the first chain marks as many bytes as were read, and only those: a pipe
+        // Reading into the first chain marks as many bytes as were read, and only those: a pipe
         // holding 64 + 8 bytes fills the first descriptor and 8 bytes of the second.
         mem.reset_dirty();
         let (rx, mut tx) = std::io::pipe().unwrap();
+        let mut backend = NetDevBackend::Tap(Tap::from_file(File::from(OwnedFd::from(rx))));
+        let mut read = |iovec: &mut IoVecBufferMutDefault, capacity| {
+            backend.read_iovec(&mem, iovec.clip(capacity)).unwrap()
+        };
         tx.write_all(&[3u8; 64 + 8]).unwrap();
-        assert_eq!(iovec.readv_from(&mem, &rx, 2 * 64).unwrap(), 64 + 8);
+        assert_eq!(read(&mut iovec, 2 * 64), 64 + 8);
         vq.dtable[0].check_data(&[3u8; 64]);
         vq.dtable[1].check_data(&[3u8; 8]);
         assert!(dirty_at(4));
@@ -728,7 +736,7 @@ mod tests {
         mem.reset_dirty();
         tx.write_all(&[4u8; 2 * 64 + 10]).unwrap();
         assert_eq!(
-            iovec.readv_from(&mem, &rx, usize::MAX).unwrap(),
+            read(&mut iovec, usize::MAX),
             2 * 64 + 10
         );
         vq.dtable[1].check_data(&[4u8; 64]);
@@ -740,27 +748,27 @@ mod tests {
         // ...while reading into the first chain only stops at its end.
         mem.reset_dirty();
         tx.write_all(&[5u8; 2 * 64 + 10]).unwrap();
-        assert_eq!(iovec.readv_from(&mem, &rx, 2 * 64).unwrap(), 2 * 64);
+        assert_eq!(read(&mut iovec, 2 * 64), 2 * 64);
         vq.dtable[1].check_data(&[5u8; 64]);
         vq.dtable[2].check_data(&[4u8; 10]);
         assert!(dirty_at(4));
         assert!(dirty_at(5));
         assert!(!dirty_at(6));
-        assert_eq!(iovec.readv_from(&mem, &rx, usize::MAX).unwrap(), 10);
+        assert_eq!(read(&mut iovec, usize::MAX), 10);
 
         // A minimum capacity ending inside a descriptor takes the whole descriptor and nothing
         // past it, and one ending on a descriptor boundary stops there.
         tx.write_all(&[6u8; 4 * 64]).unwrap();
-        assert_eq!(iovec.readv_from(&mem, &rx, 64 + 1).unwrap(), 2 * 64);
-        assert_eq!(iovec.readv_from(&mem, &rx, 64).unwrap(), 64);
-        assert_eq!(iovec.readv_from(&mem, &rx, usize::MAX).unwrap(), 64);
+        assert_eq!(read(&mut iovec, 64 + 1), 2 * 64);
+        assert_eq!(read(&mut iovec, 64), 64);
+        assert_eq!(read(&mut iovec, usize::MAX), 64);
         vq.dtable[0].check_data(&[6u8; 64]);
         vq.dtable[1].check_data(&[6u8; 64]);
 
         // A read that returns nothing (the pipe is drained and closed) marks nothing.
         drop(tx);
         mem.reset_dirty();
-        assert_eq!(iovec.readv_from(&mem, &rx, usize::MAX).unwrap(), 0);
+        assert_eq!(read(&mut iovec, usize::MAX), 0);
         assert!(clean());
 
         // Dropping chains marks nothing.
