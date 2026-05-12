@@ -12,6 +12,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use libc::EAGAIN;
+use serde::{Deserialize, Serialize};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::NET_QUEUE_MAX_SIZE;
@@ -26,7 +27,7 @@ use crate::devices::virtio::generated::virtio_net::{
 use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use crate::devices::virtio::iovec::{IoVecBuffer, IoVecBufferMut, IoVecError};
 use crate::devices::virtio::net::metrics::{METRICS as NETMETRICS, NetDeviceMetrics};
-use crate::devices::virtio::net::tap::Tap;
+use crate::devices::virtio::net::tap::{NetDevBackend, PasstBackend, Tap};
 use crate::devices::virtio::net::{
     MAX_BUFFER_SIZE, NET_QUEUE_SIZES, NetError, NetQueue, RX_INDEX, TX_INDEX, generated,
 };
@@ -46,6 +47,21 @@ use crate::vstate::memory::{ByteValued, GuestMemoryMmap};
 
 const FRAME_HEADER_MAX_LEN: usize = PAYLOAD_OFFSET + ETH_IPV4_FRAME_LEN;
 
+const PASST_VIRTIO_FEATURES: u64 =
+    (1 << VIRTIO_F_VERSION_1) | (1 << VIRTIO_NET_F_MRG_RXBUF) | (1 << VIRTIO_RING_F_EVENT_IDX);
+
+const TAP_VIRTIO_FEATURES: u64 = (1 << VIRTIO_NET_F_GUEST_CSUM)
+    | (1 << VIRTIO_NET_F_CSUM)
+    | (1 << VIRTIO_NET_F_GUEST_TSO4)
+    | (1 << VIRTIO_NET_F_GUEST_TSO6)
+    | (1 << VIRTIO_NET_F_GUEST_UFO)
+    | (1 << VIRTIO_NET_F_HOST_TSO4)
+    | (1 << VIRTIO_NET_F_HOST_TSO6)
+    | (1 << VIRTIO_NET_F_HOST_UFO)
+    | (1 << VIRTIO_F_VERSION_1)
+    | (1 << VIRTIO_NET_F_MRG_RXBUF)
+    | (1 << VIRTIO_RING_F_EVENT_IDX);
+
 pub(crate) const fn vnet_hdr_len() -> usize {
     mem::size_of::<virtio_net_hdr_v1>()
 }
@@ -55,6 +71,34 @@ pub(crate) const fn vnet_hdr_len() -> usize {
 // the header IPv4 ARP header which is 28 bytes long.
 const fn frame_hdr_len() -> usize {
     vnet_hdr_len() + FRAME_HEADER_MAX_LEN
+}
+
+/// The kind of backend of a network device, and what identifies it on the host.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum NetDevBackendType {
+    /// The path of the passt socket
+    Passt(String),
+    /// The name of the tap device
+    Tap(String),
+}
+
+impl NetDevBackendType {
+    /// Returns the tap name or the passt socket path.
+    pub fn identifier(&self) -> &str {
+        match self {
+            NetDevBackendType::Passt(identifier) | NetDevBackendType::Tap(identifier) => identifier,
+        }
+    }
+
+    /// Changes the tap name or the passt socket path, keeping the kind of backend.
+    pub fn set_identifier(&mut self, new_identifier: String) {
+        match self {
+            NetDevBackendType::Passt(identifier) | NetDevBackendType::Tap(identifier) => {
+                *identifier = new_identifier
+            }
+        }
+    }
 }
 
 // Frames being sent/received through the network device model have a VNET header. This
@@ -206,8 +250,8 @@ pub struct Net {
     pub(crate) id: String,
     pub(crate) dmb_size_mib: Option<DmbSizeMib>,
 
-    /// The backend for this device: a tap.
-    pub tap: Tap,
+    /// The backend for this device: a tap or a passt socket.
+    pub backend: NetDevBackend,
 
     pub(crate) avail_features: u64,
     pub(crate) acked_features: u64,
@@ -238,26 +282,19 @@ pub struct Net {
 }
 
 impl Net {
-    /// Create a new virtio network device with the given TAP interface.
-    pub fn new_with_tap(
+    /// Create a new virtio network device with the given backend.
+    pub fn new_with_backend(
         id: String,
-        tap: Tap,
+        backend: NetDevBackend,
         guest_mac: Option<MacAddr>,
         rx_rate_limiter: RateLimiter,
         tx_rate_limiter: RateLimiter,
         mtu: Option<u16>,
     ) -> Result<Self, NetError> {
-        let mut avail_features = (1 << VIRTIO_NET_F_GUEST_CSUM)
-            | (1 << VIRTIO_NET_F_CSUM)
-            | (1 << VIRTIO_NET_F_GUEST_TSO4)
-            | (1 << VIRTIO_NET_F_GUEST_TSO6)
-            | (1 << VIRTIO_NET_F_GUEST_UFO)
-            | (1 << VIRTIO_NET_F_HOST_TSO4)
-            | (1 << VIRTIO_NET_F_HOST_TSO6)
-            | (1 << VIRTIO_NET_F_HOST_UFO)
-            | (1 << VIRTIO_F_VERSION_1)
-            | (1 << VIRTIO_NET_F_MRG_RXBUF)
-            | (1 << VIRTIO_RING_F_EVENT_IDX);
+        let mut avail_features = match backend {
+            NetDevBackend::Passt(_) => PASST_VIRTIO_FEATURES,
+            NetDevBackend::Tap(_) => TAP_VIRTIO_FEATURES,
+        };
 
         let mut config_space = ConfigSpace::default();
         if let Some(mtu) = mtu {
@@ -291,7 +328,7 @@ impl Net {
         Ok(Net {
             id: id.clone(),
             dmb_size_mib: None,
-            tap,
+            backend,
             avail_features,
             acked_features: 0u64,
             queues,
@@ -311,22 +348,29 @@ impl Net {
         })
     }
 
-    /// Create a new virtio network device given the interface name.
+    /// Create a new virtio network device, opening the backend `backend_type` describes.
     pub fn new(
         id: String,
-        tap_if_name: &str,
         guest_mac: Option<MacAddr>,
         rx_rate_limiter: RateLimiter,
         tx_rate_limiter: RateLimiter,
         mtu: Option<u16>,
+        backend_type: NetDevBackendType,
     ) -> Result<Self, NetError> {
-        let tap = Tap::open_named(tap_if_name).map_err(NetError::TapOpen)?;
-
         let vnet_hdr_size = i32::try_from(vnet_hdr_len()).unwrap();
-        tap.set_vnet_hdr_size(vnet_hdr_size)
-            .map_err(NetError::TapSetVnetHdrSize)?;
+        let backend: NetDevBackend = match backend_type {
+            NetDevBackendType::Passt(path) => {
+                NetDevBackend::Passt(PasstBackend::new(path).map_err(NetError::SocketOpen)?)
+            }
+            NetDevBackendType::Tap(tap_if_name) => {
+                let tap = Tap::open_named(&tap_if_name).map_err(NetError::TapOpen)?;
+                tap.set_vnet_hdr_size(vnet_hdr_size)
+                    .map_err(NetError::TapSetVnetHdrSize)?;
+                NetDevBackend::Tap(tap)
+            }
+        };
 
-        Self::new_with_tap(id, tap, guest_mac, rx_rate_limiter, tx_rate_limiter, mtu)
+        Self::new_with_backend(id, backend, guest_mac, rx_rate_limiter, tx_rate_limiter, mtu)
     }
 
     /// Provides the MAC of this net device.
@@ -334,9 +378,9 @@ impl Net {
         self.guest_mac.as_ref()
     }
 
-    /// Provides the host IFACE name of this net device.
-    pub fn iface_name(&self) -> String {
-        self.tap.if_name_as_str().to_string()
+    /// Provides the identifier of this device.
+    pub fn identifier(&self) -> String {
+        self.backend.identifier()
     }
 
     /// Returns the configured MTU if `VIRTIO_NET_F_MTU` is advertised, otherwise `None`.
@@ -502,7 +546,7 @@ impl Net {
         rate_limiter: &mut RateLimiter,
         headers: &mut [u8],
         frame_iovec: &IoVecBuffer,
-        tap: &mut Tap,
+        backend: &mut NetDevBackend,
         guest_mac: Option<MacAddr>,
         net_metrics: &NetDeviceMetrics,
     ) -> Result<bool, NetError> {
@@ -576,7 +620,7 @@ impl Net {
         }
 
         let _metric = net_metrics.tap_write_agg.record_latency_metrics();
-        match frame_iovec.writev_to(tap) {
+        match backend.write_iovec(frame_iovec) {
             Ok(_) => {
                 let len = u64::from(frame_iovec.len());
                 net_metrics.tx_bytes_count.add(len);
@@ -638,12 +682,13 @@ impl Net {
             let min_capacity = if self.has_feature(VIRTIO_NET_F_MRG_RXBUF as u64) {
                 MAX_BUFFER_SIZE
             } else {
-                self.rx_buffer.iovec.chains[0].length as usize
+                self.rx_buffer.iovec.chains[0].length as usize 
             };
-            let len = self
-                .rx_buffer
-                .iovec
-                .readv_from(mem, &self.tap, min_capacity)
+            // Get a slice of iovs from the whole rx queue memory that will be sufficient
+            // to receive the incoming frame
+            let iov_slice = self.rx_buffer.iovec.clip(min_capacity);
+            let len = self.backend
+                .read_iovec(mem,iov_slice)
                 .map_err(NetError::IO)?;
             // SAFETY:
             // * len will never be bigger that u32::MAX
@@ -758,7 +803,7 @@ impl Net {
                 &mut self.tx_rate_limiter,
                 &mut self.tx_frame_headers,
                 &self.tx_buffer,
-                &mut self.tap,
+                &mut self.backend,
                 self.guest_mac,
                 &self.metrics,
             )
@@ -839,6 +884,7 @@ impl Net {
         self.rx_rate_limiter.update_buckets(rx_bytes, rx_ops);
         self.tx_rate_limiter.update_buckets(tx_bytes, tx_ops);
     }
+
 
     /// Process a single RX queue event.
     ///
@@ -1030,9 +1076,10 @@ impl VirtioDevice for Net {
         }
 
         let supported_flags: u32 = Net::build_tap_offload_features(self.acked_features);
-        self.tap
-            .set_offload(supported_flags)
-            .map_err(super::super::ActivateError::TapSetOffload)?;
+        if let NetDevBackend::Tap(tap) = &self.backend {
+            tap.set_offload(supported_flags)
+                .map_err(super::super::ActivateError::TapSetOffload)?;
+        }
 
         self.rx_buffer.min_buffer_size = self.minimum_rx_buffer_size();
 

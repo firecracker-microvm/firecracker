@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::VecDeque;
-use std::io::{Error as IoError, ErrorKind};
-use std::os::fd::AsRawFd;
+use std::io::ErrorKind;
 
-use libc::{c_int, c_void, iovec, size_t};
+use libc::{c_void, iovec, size_t};
 use vm_memory::{
     GuestMemoryBackend, GuestMemoryError, ReadVolatile, VolatileMemoryError, VolatileSlice,
     WriteVolatile,
@@ -115,22 +114,14 @@ impl IoVecBuffer {
         self.len
     }
 
-    /// Writes the whole buffer to `fd` with a single `writev`, returning how many bytes were
-    /// written.
-    pub fn writev_to<F: AsRawFd>(&self, fd: &F) -> Result<usize, IoError> {
-        // SAFETY: `writev` is called with a valid fd and `iovec`s that the constructors checked
-        // point into valid guest memory; the return value is checked.
-        let ret = unsafe {
-            libc::writev(
-                fd.as_raw_fd(),
-                self.vecs.as_ptr(),
-                c_int::try_from(self.vecs.len()).unwrap(),
-            )
-        };
-        if ret == -1 {
-            return Err(IoError::last_os_error());
-        }
-        Ok(usize::try_from(ret).unwrap())
+    /// Returns a pointer to the first `iovec` of the buffer
+    pub fn as_iovec_ptr(&self) -> *const iovec {
+        self.vecs.as_ptr()
+    }
+
+    /// Returns the number of `iovec`s in the buffer
+    pub fn iovec_count(&self) -> usize {
+        self.vecs.len()
     }
 
     /// Clears the `iovec` array
@@ -376,58 +367,23 @@ impl<const L: u16> IoVecBufferMut<L> {
         self.len -= chain.length;
     }
 
-    /// Reads from `fd` with a single `readv` into as few `iovec`s from the front of the buffer
-    /// as hold at least `min_capacity` bytes, or into all of them if the buffer holds less, and
-    /// marks the bytes read dirty in `mem`.
+    /// Returns as few `iovec`s from the front of the buffer as hold at least `capacity` bytes, or
+    /// all of them if the buffer holds less.
     ///
-    /// The read can fill all of these `iovec`s, so it can return more than `min_capacity` bytes.
-    /// `readv` gets no more `iovec`s than these because the kernel copies in and checks every
-    /// `iovec` it is given, however short the read.
-    pub fn readv_from<F: AsRawFd>(
-        &mut self,
-        mem: &GuestMemoryMmap,
-        fd: &F,
-        min_capacity: usize,
-    ) -> Result<usize, IoError> {
-        let vecs = self.vecs.as_slice();
+    /// The `iovec`s are not split, so they can hold more than `capacity` bytes. Whoever writes
+    /// into guest memory through them must mark it dirty.
+    pub fn clip(&mut self, capacity: usize) ->  &mut [libc::iovec] {
+        let vecs = self.vecs.as_mut_slice();
         let mut nr_iovecs = 0;
         let mut held = 0;
-        for iov in vecs {
-            if held >= min_capacity {
+        for iov in vecs.iter() {
+            if held >= capacity {
                 break;
             }
             held += iov.iov_len;
             nr_iovecs += 1;
         }
-        let iovs = &vecs[..nr_iovecs];
-
-        // SAFETY: `readv` is called with a valid fd and `iovec`s that the constructors checked
-        // point into valid guest memory; the return value is checked.
-        let ret = unsafe {
-            libc::readv(
-                fd.as_raw_fd(),
-                iovs.as_ptr(),
-                c_int::try_from(iovs.len()).unwrap(),
-            )
-        };
-        if ret == -1 {
-            return Err(IoError::last_os_error());
-        }
-        let read = usize::try_from(ret).unwrap();
-
-        // `readv` fills the `iovec`s in order, so the bytes written are the first `read` bytes of
-        // `iovs`.
-        let mut remaining = read;
-        for iov in iovs {
-            if remaining == 0 {
-                break;
-            }
-            let len = remaining.min(iov.iov_len);
-            mark_dirty_host(mem, iov.iov_base.cast(), len);
-            remaining -= len;
-        }
-        assert_eq!(remaining, 0, "readv returned more than the iovecs hold");
-        Ok(read)
+        &mut vecs[..nr_iovecs]
     }
 
     /// Create an `IoVecBuffer` from a `DescriptorChain`

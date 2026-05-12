@@ -20,6 +20,7 @@ use vmm_sys_util::ioctl_iow_nr;
 use crate::devices::virtio::iovec::IoVecBuffer;
 use crate::devices::virtio::net::device::vnet_hdr_len;
 use crate::devices::virtio::net::generated;
+use crate::vstate::memory::{mark_dirty_host,GuestMemoryMmap};
 
 // As defined in the Linux UAPI:
 // https://elixir.bootlin.com/linux/v4.17/source/include/uapi/linux/if.h#L33
@@ -74,7 +75,7 @@ fn build_terminated_if_name(if_name: &str) -> Result<[u8; IFACE_NAME_MAX_LEN], T
     Ok(terminated_if_name)
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct IfReqBuilder(generated::ifreq);
 
 impl fmt::Debug for IfReqBuilder {
@@ -148,11 +149,11 @@ impl NetDevBackend {
         }
     }
 
-    /// Reads a frame into `buffer`.
-    pub fn read_iovec(&mut self, buffer: &mut [libc::iovec]) -> Result<usize, IoError> {
+    /// Reads a frame into `buffer`, marking the bytes written dirty in `mem`.
+    pub fn read_iovec(&mut self, mem: &GuestMemoryMmap, buffer: &mut [libc::iovec]) -> Result<usize, IoError> {
         match self {
-            NetDevBackend::Passt(passt) => passt.read_iovec(buffer),
-            NetDevBackend::Tap(tap) => tap.read_iovec(buffer),
+            NetDevBackend::Passt(passt) => passt.read_iovec(mem, buffer),
+            NetDevBackend::Tap(tap) => tap.read_iovec(mem, buffer),
         }
     }
 
@@ -186,7 +187,7 @@ impl PasstBackend {
     // TODO: this assumes VIRTIO_NET_F_MRG_RXBUF, so that `buffer` can hold any frame passt sends.
     // TODO: the MTU is not negotiated with passt. Its `--mtu` must match the `mtu` of the device.
     // TODO: a frame that has only partly arrived is not handled, and puts the stream out of sync.
-    fn read_iovec(&mut self, buffer: &mut [libc::iovec]) -> Result<usize, IoError> {
+    fn read_iovec(&mut self, mem: &GuestMemoryMmap, buffer: &mut [libc::iovec]) -> Result<usize, IoError> {
         let iov = buffer.as_mut_ptr();
         let iovcnt = buffer.len().try_into().unwrap();
 
@@ -268,6 +269,20 @@ impl PasstBackend {
         if ret == -1 {
             return Err(IoError::last_os_error());
         }
+
+        // `readv` fills the `iovec`s in order, so the bytes written are the first `read` bytes of
+        // `iovs`.
+        let mut remaining = usize::try_from(ret).unwrap();
+        remaining += vnet_hdr_len();
+        for i in buffer {
+            if remaining == 0 {
+                break;
+            }
+            let len = remaining.min(i.iov_len);
+            mark_dirty_host(mem, i.iov_base.cast(), len);
+            remaining -= len;
+        }
+        assert_eq!(remaining, 0, "readv returned more than the iovecs hold");
 
         Ok(usize::try_from(ret + vnet_hdr_len().cast_signed()).unwrap())
     }
@@ -445,8 +460,10 @@ impl Tap {
         Ok(usize::try_from(ret).unwrap())
     }
 
-    /// Read from tap to an `IoVecBufferMut`
-    pub(crate) fn read_iovec(&mut self, buffer: &mut [libc::iovec]) -> Result<usize, IoError> {
+    /// Read from tap into `buffer`, marking the bytes read dirty in `mem`
+    pub(crate) fn read_iovec(&mut self,
+        mem: &GuestMemoryMmap,
+        buffer: &mut [libc::iovec]) -> Result<usize, IoError> {
         let iov = buffer.as_mut_ptr();
         let iovcnt = buffer.len().try_into().unwrap();
 
@@ -456,6 +473,19 @@ impl Tap {
         if ret == -1 {
             return Err(IoError::last_os_error());
         }
+
+        // `readv` fills the `iovec`s in order, so the bytes written are the first `read` bytes of
+        // `iovs`.
+        let mut remaining = usize::try_from(ret).unwrap();
+        for i in buffer {
+            if remaining == 0 {
+                break;
+            }
+            let len = remaining.min(i.iov_len);
+            mark_dirty_host(mem, i.iov_base.cast(), len);
+            remaining -= len;
+        }
+        assert_eq!(remaining, 0, "readv returned more than the iovecs hold");
         Ok(usize::try_from(ret).unwrap())
     }
 
