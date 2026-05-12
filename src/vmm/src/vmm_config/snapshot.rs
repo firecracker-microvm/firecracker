@@ -68,7 +68,8 @@ fn default_sync_snapshot_files() -> bool {
 pub struct NetworkOverride {
     /// The index of the interface to modify
     pub iface_id: String,
-    /// The new name of the interface to be assigned
+    /// The new name of the interface to be assigned, or the new socket path if its backend is
+    /// passt
     pub host_dev_name: String,
 }
 

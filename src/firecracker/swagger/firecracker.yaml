@@ -1993,7 +1993,9 @@ definitions:
         type: string
       host_dev_name:
         type: string
-        description: Host level path for the guest network interface
+        description:
+          Host level path for the guest network interface. Ignored if backend_type
+          is given.
       iface_id:
         type: string
       mtu:
@@ -2010,6 +2012,23 @@ definitions:
         $ref: "#/definitions/RateLimiter"
       dmb_size_mib:
         $ref: "#/definitions/DmbSizeMib"
+      backend_type:
+        $ref: "#/definitions/NetDevBackendType"
+
+  NetDevBackendType:
+    type: object
+    description:
+      The host backend of a network interface. Exactly one property must be set.
+      When absent, the backend is the TAP device named host_dev_name.
+    minProperties: 1
+    maxProperties: 1
+    properties:
+      tap:
+        type: string
+        description: Name of the TAP device
+      passt:
+        type: string
+        description: Path of the UNIX domain socket passt listens on
 
   PartialDrive:
     type: object
@@ -2104,8 +2123,8 @@ definitions:
   NetworkOverride:
     type: object
     description:
-      Allows for changing the backing TAP device of a network interface
-      during snapshot restore.
+      Allows for changing the backing TAP device or passt socket of a network
+      interface during snapshot restore.
     required:
       - iface_id
       - host_dev_name
@@ -2117,7 +2136,8 @@ definitions:
       host_dev_name:
         type: string
         description:
-          The new host device of the interface
+          The new host device of the interface, or the new socket path if its
+          backend is passt
   VsockOverride:
     type: object
     description:

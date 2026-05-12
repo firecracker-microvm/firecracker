@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use super::device::Net;
 use super::{NET_NUM_QUEUES, NET_QUEUE_MAX_SIZE, TapError};
 use crate::devices::virtio::device::VirtioDeviceType;
+use crate::devices::virtio::net::device::NetDevBackendType;
+use crate::devices::virtio::net::tap::NetDevBackend;
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
 use crate::mmds::data_store::Mmds;
 use crate::mmds::ns::MmdsNetworkStack;
@@ -35,13 +37,14 @@ pub struct NetConfigSpaceState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetState {
     pub id: String,
-    pub tap_if_name: String,
     rx_rate_limiter_state: RateLimiterState,
     tx_rate_limiter_state: RateLimiterState,
     /// The associated MMDS network stack.
     pub mmds_ns: Option<MmdsNetworkStackState>,
     config_space: NetConfigSpaceState,
     pub virtio_state: VirtioDeviceState,
+    /// The backend to open when restoring.
+    pub backend_type: NetDevBackendType,
 }
 
 /// Auxiliary structure for creating a device when resuming from a snapshot.
@@ -74,9 +77,12 @@ impl Persist<'_> for Net {
     type Error = NetPersistError;
 
     fn save(&self) -> Self::State {
+        let backend_type = match &self.backend {
+            NetDevBackend::Tap(tap) => NetDevBackendType::Tap(tap.identifier()),
+            NetDevBackend::Passt(passt) => NetDevBackendType::Passt(passt.identifier()),
+        };
         NetState {
             id: self.id.clone(),
-            tap_if_name: self.iface_name(),
             rx_rate_limiter_state: self.rx_rate_limiter.save(),
             tx_rate_limiter_state: self.tx_rate_limiter.save(),
             mmds_ns: self.mmds_ns.as_ref().map(|mmds| mmds.save()),
@@ -85,6 +91,7 @@ impl Persist<'_> for Net {
                 mtu: self.mtu(),
             },
             virtio_state: VirtioDeviceState::from_device(self, &self.queues),
+            backend_type,
         }
     }
 
@@ -97,11 +104,11 @@ impl Persist<'_> for Net {
         let tx_rate_limiter = RateLimiter::restore((), &state.tx_rate_limiter_state)?;
         let mut net = Net::new(
             state.id.clone(),
-            &state.tap_if_name,
             state.config_space.guest_mac,
             rx_rate_limiter,
             tx_rate_limiter,
             state.config_space.mtu,
+            state.backend_type.clone(),
         )?;
 
         // We trust the MMIOVirtioDevices::restore to pass us an MMDS data store reference if
@@ -136,6 +143,9 @@ impl Persist<'_> for Net {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use vmm_sys_util::tempdir::TempDir;
 
     use super::*;
     use crate::devices::virtio::device::VirtioDevice;
@@ -146,7 +156,8 @@ mod tests {
         let guest_mem = default_mem();
 
         let id;
-        let tap_if_name;
+        let backend_identifier;
+        let backend_type;
         let has_mmds_ns;
         let allow_mmds_requests;
         let virtio_state;
@@ -156,10 +167,11 @@ mod tests {
         {
             let net_state = net.save();
             serialized_data = bitcode::serialize(&net_state).unwrap();
+            backend_type = net_state.backend_type;
 
             // Save some fields that we want to check later.
             id = net.id.clone();
-            tap_if_name = net.iface_name();
+            backend_identifier = net.identifier();
             has_mmds_ns = net.mmds_ns.is_some();
             allow_mmds_requests = has_mmds_ns && mmds_ds.is_some();
             virtio_state = VirtioDeviceState::from_device(&net, &net.queues);
@@ -187,7 +199,8 @@ mod tests {
 
                     // Test that net specific fields are the same.
                     assert_eq!(&restored_net.id, &id);
-                    assert_eq!(&restored_net.iface_name(), &tap_if_name);
+                    assert_eq!(&restored_net.identifier(), &backend_identifier);
+                    assert_eq!(restored_net.save().backend_type, backend_type);
                     assert_eq!(restored_net.mmds_ns.is_some(), allow_mmds_requests);
                     assert_eq!(restored_net.rx_rate_limiter, RateLimiter::default());
                     assert_eq!(restored_net.tx_rate_limiter, RateLimiter::default());
@@ -198,6 +211,24 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn test_persistence_passt() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.as_path().join("passt.sock");
+        // Never accepts, but connecting only needs a listener.
+        let _listener = UnixListener::bind(&path).unwrap();
+        let net = Net::new(
+            "passt".to_string(),
+            None,
+            RateLimiter::default(),
+            RateLimiter::default(),
+            None,
+            NetDevBackendType::Passt(path.to_str().unwrap().to_string()),
+        )
+        .unwrap();
+        validate_save_and_restore(net, None);
     }
 
     #[test]
