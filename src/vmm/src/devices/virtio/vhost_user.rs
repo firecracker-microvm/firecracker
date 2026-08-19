@@ -511,7 +511,9 @@ pub struct VhostUserDeviceConfig {
     /// Size of the config space to fetch from the backend, which has to return
     /// exactly this many bytes. So this is the device type's config space size
     /// and not an upper bound. 0 is for a device type with no config space, and
-    /// then nothing is fetched.
+    /// then nothing is fetched. Otherwise the backend has to ack the CONFIG
+    /// protocol feature, as it is the only place the config space can come
+    /// from.
     pub config_space_size: u32,
     /// Name to report this device's metrics under.
     pub metrics_name: String,
@@ -528,6 +530,8 @@ pub enum VhostUserDeviceError {
     TooManyQueues(u64, u64),
     /// Queue size must be a power of two, got {0}
     InvalidQueueSize(u16),
+    /// Backend did not negotiate the mandatory CONFIG protocol feature
+    ConfigFeatureNotNegotiated,
     /// Vhost-user: {0}
     VhostUser(VhostUserError),
     /// Failed to get config space from the backend: {0}
@@ -631,8 +635,11 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
 
         let config_acked =
             vu_acked_protocol_features & VhostUserProtocolFeatures::CONFIG.bits() != 0;
+        if config.config_space_size > 0 && !config_acked {
+            return Err(VhostUserDeviceError::ConfigFeatureNotNegotiated);
+        }
 
-        let config_space = if config_acked && config.config_space_size > 0 {
+        let config_space = if config.config_space_size > 0 {
             get_config_space(&mut vu_handle, config.config_space_size)?
         } else {
             vec![]
@@ -903,7 +910,7 @@ pub(crate) mod tests {
             num_queues,
             queue_size: 128,
             avail_features: 0,
-            config_space_size: 8,
+            config_space_size: 0,
             metrics_name: format!("test_generic_{num_queues}"),
         })
         .unwrap()
@@ -1017,7 +1024,7 @@ pub(crate) mod tests {
         }
 
         fn get_protocol_features(&mut self) -> Result<VhostUserProtocolFeatures, vhost::Error> {
-            // No CONFIG.
+            // No CONFIG, so a device with a config space has to be rejected.
             Ok(VhostUserProtocolFeatures::empty())
         }
 
@@ -1041,7 +1048,7 @@ pub(crate) mod tests {
             num_queues: 1,
             queue_size: 128,
             avail_features: frontend,
-            config_space_size: 8,
+            config_space_size: 0,
             metrics_name: "test_features_narrow".to_string(),
         })
         .unwrap();
@@ -1064,11 +1071,51 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_config_space_empty_without_config_feature() {
+    fn test_new_rejects_config_space_without_config() {
         let (_tmp_dir, tmp_socket_path) = create_tmp_socket();
 
-        // The recording backend acks no CONFIG, so there is no config space to
-        // fetch or serve.
+        // The backend negotiates the protocol feature but not CONFIG, so a
+        // device with a config space has to be rejected rather than built with
+        // an empty one.
+        let result = VhostUserDevice::<MockFeatures>::new(VhostUserDeviceConfig {
+            socket: tmp_socket_path,
+            num_queues: 1,
+            queue_size: 128,
+            avail_features: VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits(),
+            config_space_size: 8,
+            metrics_name: "test_config_not_acked".to_string(),
+        });
+
+        assert!(matches!(
+            result,
+            Err(VhostUserDeviceError::ConfigFeatureNotNegotiated)
+        ));
+    }
+
+    #[test]
+    fn test_new_accepts_config_space_when_acked() {
+        let (_tmp_dir, tmp_socket_path) = create_tmp_socket();
+
+        // There is a config space and the backend acks CONFIG, so the device is
+        // built with the config space the backend returned.
+        let device = VhostUserDevice::<MockConfig>::new(VhostUserDeviceConfig {
+            socket: tmp_socket_path,
+            num_queues: 1,
+            queue_size: 128,
+            avail_features: VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits(),
+            config_space_size: 8,
+            metrics_name: "test_config_acked".to_string(),
+        })
+        .unwrap();
+        assert_eq!(device.config_space, vec![1; 8]);
+    }
+
+    #[test]
+    fn test_no_config_space_without_config_feature() {
+        let (_tmp_dir, tmp_socket_path) = create_tmp_socket();
+
+        // The recording backend acks no CONFIG, which is fine for a device
+        // with no config space to fetch or serve.
         let device = recording_device(tmp_socket_path, 1);
         assert!(device.config_space.is_empty());
     }
