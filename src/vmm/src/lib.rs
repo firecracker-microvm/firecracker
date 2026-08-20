@@ -149,6 +149,7 @@ use crate::devices::virtio::mem::{VIRTIO_MEM_DEV_ID, VirtioMemError, VirtioMemSt
 use crate::devices::virtio::net::Net;
 use crate::devices::virtio::pmem::device::Pmem;
 use crate::devices::virtio::rng::Entropy;
+use crate::devices::virtio::vhost_user_generic::device::VhostUserGeneric;
 use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
 use crate::logger::{METRICS, MetricsError, log_dev_preview_warning};
 use crate::mmds::data_store::Mmds;
@@ -169,6 +170,7 @@ use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::mmds::MmdsConfig;
 use crate::vmm_config::net::NetworkInterfaceConfig;
 use crate::vmm_config::snapshot::SnapshotType;
+use crate::vmm_config::vhost_user_device::VhostUserGenericConfig;
 use crate::vmm_config::vsock::VsockDeviceConfig;
 pub use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{GuestMemoryMmap, GuestMemoryRegion};
@@ -369,6 +371,7 @@ impl Vmm {
         let mut vsock = None;
         let mut entropy = None;
         let mut memory_hotplug = None;
+        let mut vhost_user_devices = Vec::new();
         let mut mmds_ipv4_address = None;
         let mut mmds_ref = None;
         let mut device_passthrough = Vec::new();
@@ -417,9 +420,18 @@ impl Vmm {
                         memory_hotplug = Some(MemoryHotplugConfig::from(m));
                     }
                 }
-                // Not reported here yet: the device has no API surface to be
-                // reported through until it is wired up.
-                VirtioDeviceType::VhostUserGeneric => {}
+                VirtioDeviceType::VhostUserGeneric => {
+                    if let Some(d) = device.as_any().downcast_ref::<VhostUserGeneric>() {
+                        vhost_user_devices.push(VhostUserGenericConfig {
+                            id: d.id.clone(),
+                            device_type: d.device_type_id,
+                            socket: d.vu_device.socket_path().to_string(),
+                            num_queues: d.vu_device.queues.len() as u64,
+                            queue_size: d.vu_device.queues.first().map(|q| q.config.max_size),
+                            config_space_size: Some(d.config_space_size()),
+                        });
+                    }
+                }
             });
 
         if let Some(pci_devices) = self.device_manager.pci_devices() {
@@ -459,6 +471,7 @@ impl Vmm {
             memory_hotplug,
             enclave: self.enclave_config(),
             device_passthrough,
+            vhost_user_devices,
         }
     }
 

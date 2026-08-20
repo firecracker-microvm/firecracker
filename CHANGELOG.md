@@ -77,6 +77,14 @@ and this project adheres to
   [#6537](https://github.com/firecracker-microvm/firecracker/pull/6537): Added
   support for PCI device passthrough with VFIO. See
   [Device Passthrough](docs/device-passthrough.md) for details.
+- [#5687](https://github.com/firecracker-microvm/firecracker/issues/5687): Added
+  developer preview support for a generic vhost-user frontend device. This
+  allows attaching any virtio device type (e.g. virtio-fs, virtio-scsi) via the
+  vhost-user protocol without requiring a dedicated Firecracker frontend for
+  each device type, configured via the `PUT /vhost-user-devices/{id}` API
+  endpoint. Config space is owned by the backend, which has to support the
+  CONFIG protocol feature unless `config_space_size` is 0. Snapshotting is not
+  supported.
 
 ### Changed
 
