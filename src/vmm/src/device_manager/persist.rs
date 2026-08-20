@@ -1066,6 +1066,7 @@ mod tests {
       "rate_limiter": null
     }}
   ],
+  "vhost-user-devices": [],
   "memory-hotplug": {{
     "total_size_mib": 1024,
     "block_size_mib": 2,
