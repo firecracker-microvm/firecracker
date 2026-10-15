@@ -355,6 +355,15 @@ and this project adheres to
   failure such as `EIO` was logged as `Unknown error -5 (os error -5)` instead
   of `Input/output error (os error 5)`.
 
+- [#6289](https://github.com/firecracker-microvm/firecracker/pull/6289): The
+  `Sync` block IO engine now uses `pread`/`pwrite` instead of `lseek` followed
+  by `read`/`write`. This saves one syscall per request and no longer takes a
+  host block device's lock exclusively. On hosts running Linux 6.15 or later
+  (also backported to 6.1.159 onwards), microVMs that share such a device can
+  now use it in parallel. Regardless of host kernel, on regular files in the
+  host page cache, writes and reads at low queue depths are about 3-5% faster,
+  while I/O at high queue depths, random reads in particular, may be slower.
+
 ## [1.18.0]
 
 ### Added
