@@ -460,8 +460,8 @@ pub mod tests {
         check_dirty_mem(&mem, GuestAddress(0), FILE_LEN);
         check_clean_mem(&mem, GuestAddress(4096), 4096);
 
-        // A `read` that fails outright writes nothing, so nothing is marked: on the write-only
-        // handle `read` fails with EBADF on the first call.
+        // A `pread` that fails outright writes nothing, so nothing is marked: on the write-only
+        // handle `pread` fails with EBADF on the first call.
         let mut engine = FileEngine::from_file(write_only, FileEngineType::Sync).unwrap();
         let mem = create_mem();
         match engine.read(
