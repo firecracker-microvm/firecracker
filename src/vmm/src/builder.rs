@@ -1070,6 +1070,129 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_timer_delivery_after_restoring_skewed_tscs() {
+        use kvm_bindings::KVM_MP_STATE_RUNNABLE;
+        use kvm_ioctls::VcpuExit;
+        use vm_memory::Bytes;
+        use zerocopy::IntoBytes;
+
+        use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE};
+        use crate::cpu_config::x86_64::cpuid::Cpuid;
+        use crate::utils::byte_order;
+
+        // Spurious interrupt vector register (SVR).
+        const SPURIOUS_VECTOR_REG_OFFSET: usize = 0xf0;
+        const APIC_ENABLED: u32 = 1 << 8;
+
+        // Local vector table (LVT) timer register.
+        const LVT_TIMER_REG_OFFSET: usize = 0x320;
+        const TIMER_MODE_TSC_DEADLINE: u32 = 0b10 << 17;
+        const TIMER_VECTOR: u32 = 0xec; // Interrupt vector for the local APIC timer.
+
+        // Interrupt request register (IRR).
+        // There is one 32-bit register every 16 bytes, with one bit per vector.
+        const IRR_BASE_OFFSET: usize = 0x200;
+        const TIMER_IRR_OFFSET: usize = IRR_BASE_OFFSET + (TIMER_VECTOR as usize / 32) * 16;
+        const TIMER_IRR_MASK: u32 = 1 << (TIMER_VECTOR % 32);
+
+        // Restores two vCPUs whose saved TSCs are `tscs` seconds, both with a TSC deadline at
+        // 119 seconds, and returns whether each one has its timer interrupt pending once the
+        // TSCs are synchronized and the deadlines armed.
+        let timers_pending = |tscs: [u64; 2]| -> Option<Vec<bool>> {
+            let vm = setup_vm_with_memory(0x1000);
+            let cpuid = Cpuid::try_from(vm.kvm().supported_cpuid.clone()).unwrap();
+            let mut vcpus = vm.create_vcpus(2).unwrap();
+            if !vcpus[0].kvm_vcpu.supports_tsc_offset_attr() {
+                return None;
+            }
+
+            let mut states = Vec::new();
+            let tsc_hz = u64::from(vcpus[0].kvm_vcpu.get_tsc_khz().unwrap()) * 1000;
+            // Simulate a delay between vCPU restores (e.g., waiting for a page from a UFFD
+            // handler) during which the TSC of the first vCPU kept advancing.
+            for (vcpu, tsc) in vcpus.iter_mut().zip(tscs) {
+                let vcpu = &mut vcpu.kvm_vcpu;
+                vcpu.configure_cpuid(&cpuid, 2, false).unwrap();
+                let mut state = vcpu.save_state().unwrap();
+
+                // Make the vCPU runnable with its entry point at guest physical address 0.
+                state.sregs.cs.base = 0;
+                state.sregs.cs.selector = 0;
+                state.regs.rip = 0;
+                state.mp_state.mp_state = KVM_MP_STATE_RUNNABLE;
+
+                // Enable the local APIC and configure its TSC-deadline timer.
+                let regs = state.lapic.regs.as_mut_bytes();
+                for (offset, value) in [
+                    (SPURIOUS_VECTOR_REG_OFFSET, APIC_ENABLED),
+                    (LVT_TIMER_REG_OFFSET, TIMER_MODE_TSC_DEADLINE | TIMER_VECTOR),
+                ] {
+                    byte_order::write_le_u32(&mut regs[offset..], value);
+                }
+
+                for (index, value) in [
+                    (MSR_IA32_TSC, tsc * tsc_hz),
+                    (MSR_IA32_TSC_DEADLINE, 119 * tsc_hz),
+                ] {
+                    let msr = state
+                        .saved_msrs
+                        .iter_mut()
+                        .flat_map(|chunk| chunk.as_mut_slice())
+                        .find(|entry| entry.index == index)
+                        .unwrap();
+                    msr.data = value;
+                }
+                vcpu.restore_state(&state).unwrap();
+                states.push(state);
+            }
+
+            // Every vCPU takes the TSC offset of the first one before any timer is armed.
+            restore_tscs(&vcpus, &states, false).unwrap();
+
+            // OUT to an unused port (0xff here) makes KVM_RUN return to the test with
+            // KVM_EXIT_IO.
+            let guest_code = [0xe6, 0xff]; // out 0xff, al
+            vm.guest_memory()
+                .write_slice(&guest_code, GuestAddress(0))
+                .unwrap();
+
+            // Maskable interrupts are disabled (IF=0), so a timer interrupt stays pending in
+            // the IRR.
+            let pending = vcpus
+                .iter_mut()
+                .map(|vcpu| {
+                    let fd = &mut vcpu.kvm_vcpu.fd;
+                    loop {
+                        match fd.run() {
+                            Ok(VcpuExit::IoOut(0xff, _)) => break,
+                            Err(e) if e.errno() == libc::EINTR => continue,
+                            other => panic!("expected guest OUT to port 0xff, got {other:?}"),
+                        }
+                    }
+                    let lapic = fd.get_lapic().unwrap();
+                    let irr_word = &lapic.regs[TIMER_IRR_OFFSET..TIMER_IRR_OFFSET + 4];
+                    byte_order::read_le_u32(irr_word.as_bytes()) & TIMER_IRR_MASK != 0
+                })
+                .collect();
+            Some(pending)
+        };
+
+        // The second vCPU moves forward past its deadline: both timers are overdue.
+        let Some(pending) = timers_pending([120, 60]) else {
+            eprintln!("Skipping: KVM TSC offset attribute unavailable");
+            return;
+        };
+        assert_eq!(pending, [true, true], "an overdue timer was lost");
+
+        // The second vCPU moves back before its deadline: both timers are due in about 59
+        // seconds. A deadline armed before the TSC moved back, and not armed again, would post
+        // its interrupt right away.
+        let pending = timers_pending([60, 120]).unwrap();
+        assert_eq!(pending, [false, false], "a timer fired early");
+    }
+
     fn cmdline_contains(cmdline: &Cmdline, slug: &str) -> bool {
         // The following unwraps can never fail; the only way any of these methods
         // would return an `Err` is if one of the following conditions is met:
