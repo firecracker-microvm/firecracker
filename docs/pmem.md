@@ -76,7 +76,7 @@ Firecracker implementation exposes these config options for the `virtio-pmem`
 device:
 
 - `id` - id of the device for internal use
-- `path_on_host` - path to the backing file
+- `path_on_host` - path to the backing file or block device
 - `root_device` - toggle to use this device as root device. Device will be
   marked as `rw` in the kernel arguments
 - `read_only` - tells Firecracker to `mmap` the backing file in read-only mode.
@@ -233,12 +233,15 @@ curl --unix-socket $socket_location -i \
 #### Cgroup v2 IO controller
 
 Alternatively, the **cgroup v2 IO controller** can throttle write bandwidth on
-the block device that hosts the `virtio-pmem` backing file:
+the block device backing `virtio-pmem`. Use GNU `stat` to find the `MAJOR:MINOR`
+pair for `io.max` based on the type of `path_on_host`.
 
 ```bash
-# Identify the block device MAJOR:MINOR for the backing file
-dev=$(stat -c '%d' /path/to/backing_file)
-echo "$((dev >> 8)):$((dev & 0xff))"
+# For a regular file, use the device that hosts its filesystem.
+stat -Lc '%Hd:%Ld' /path/to/backing_file
+
+# For a block device, use the device's own number.
+stat -Lc '%Hr:%Lr' /dev/loop0
 
 # Enable the io controller
 echo "+io" | sudo tee /sys/fs/cgroup/<vm_cgroup>/cgroup.subtree_control

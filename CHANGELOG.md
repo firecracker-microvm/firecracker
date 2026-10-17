@@ -18,6 +18,9 @@ and this project adheres to
 
 ### Fixed
 
+- [#6297](https://github.com/firecracker-microvm/firecracker/pull/6297): Fixed
+  `virtio-pmem` rejecting non-empty block devices as zero-sized backing stores.
+
 ## [1.19.0]
 
 ### Added
