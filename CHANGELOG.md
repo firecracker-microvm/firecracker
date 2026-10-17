@@ -24,6 +24,10 @@ and this project adheres to
   systems. A missing `bios_version`, `bios_release` or `revidr_el1` file, or a
   `/proc/cpuinfo` without a `microcode` entry, now gives an empty string in the
   fingerprint. Other read errors are still reported.
+- [#6300](https://github.com/firecracker-microvm/firecracker/pull/6300): Fixed
+  snapshot restore on aarch64 hosts with a GICv2 interrupt controller. The
+  per-vCPU interrupt state was not saved, so restored VMs came back with their
+  timer interrupt disabled.
 
 ## [1.19.0]
 
