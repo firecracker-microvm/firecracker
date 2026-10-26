@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+// Keep the pure Arm table walker available to host-side unit tests as well.
+#[cfg(any(target_arch = "aarch64", test))]
+#[path = "aarch64/translation.rs"]
+mod translation;
+
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 #[cfg(target_arch = "aarch64")]

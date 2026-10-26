@@ -33,11 +33,10 @@ cfg_select! {
 use vm_memory::{Bytes, GuestAddress, GuestMemoryError};
 
 use super::arch;
-use crate::arch::GUEST_PAGE_SIZE;
+use super::memory::access_memory;
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::vcpu::VcpuArchError as AarchVcpuError;
 use crate::logger::{error, info};
-use crate::utils::u64_to_usize;
 use crate::vstate::vcpu::VcpuSendEventError;
 use crate::{FcExitCode, VcpuEvent, VcpuResponse, Vmm};
 
@@ -412,11 +411,11 @@ impl MultiThreadBase for FirecrackerTarget {
         })
     }
 
-    /// Writes data to a guest virtual address for the Vcpu
+    /// Reads data from a guest virtual address for the Vcpu
     fn read_addrs(
         &mut self,
-        mut gva: <Self::Arch as Arch>::Usize,
-        mut data: &mut [u8],
+        gva: <Self::Arch as Arch>::Usize,
+        data: &mut [u8],
         tid: Tid,
     ) -> TargetResult<usize, Self> {
         let data_len = data.len();
@@ -426,29 +425,21 @@ impl MultiThreadBase for FirecrackerTarget {
         let handles = kvm_vm.vcpus_handles();
         let vcpu_fd = &handles[vcpu_idx].vcpu_fd;
 
-        while !data.is_empty() {
-            let gpa = arch::translate_gva(vcpu_fd, gva, &vmm).map_err(|e| {
-                error!("Error {e:?} translating gva on read address: {gva:#X}");
-            })?;
+        access_memory(
+            gva,
+            data.len(),
+            |address| arch::translate_gva(vcpu_fd, address, &vmm),
+            |address, range| {
+                kvm_vm
+                    .guest_memory()
+                    .read_slice(&mut data[range], GuestAddress(address))?;
 
-            // Compute the amount space left in the page after the gpa
-            let read_len = std::cmp::min(
-                data.len(),
-                GUEST_PAGE_SIZE - (u64_to_usize(gpa) & (GUEST_PAGE_SIZE - 1)),
-            );
-
-            vmm.vm
-                .as_kvm()
-                .expect("GDB requires KVM")
-                .guest_memory()
-                .read(&mut data[..read_len], GuestAddress(gpa))
-                .map_err(|e| {
-                    error!("Error reading memory {e:?} gpa is {gpa}");
-                })?;
-
-            data = &mut data[read_len..];
-            gva += read_len as u64;
-        }
+                Ok(())
+            },
+        )
+        .map_err(|error| {
+            error!("GDB memory read at {gva:#X} failed: {error}");
+        })?;
 
         Ok(data_len)
     }
@@ -456,8 +447,8 @@ impl MultiThreadBase for FirecrackerTarget {
     /// Writes data at a guest virtual address for the Vcpu
     fn write_addrs(
         &mut self,
-        mut gva: <Self::Arch as Arch>::Usize,
-        mut data: &[u8],
+        gva: <Self::Arch as Arch>::Usize,
+        data: &[u8],
         tid: Tid,
     ) -> TargetResult<(), Self> {
         let vmm = self.vmm.lock().unwrap();
@@ -466,29 +457,21 @@ impl MultiThreadBase for FirecrackerTarget {
         let handles = kvm_vm.vcpus_handles();
         let vcpu_fd = &handles[vcpu_idx].vcpu_fd;
 
-        while !data.is_empty() {
-            let gpa = arch::translate_gva(vcpu_fd, gva, &vmm).map_err(|e| {
-                error!("Error {e:?} translating gva on read address: {gva:#X}");
-            })?;
+        access_memory(
+            gva,
+            data.len(),
+            |address| arch::translate_gva(vcpu_fd, address, &vmm),
+            |address, range| {
+                kvm_vm
+                    .guest_memory()
+                    .write_slice(&data[range], GuestAddress(address))?;
 
-            // Compute the amount space left in the page after the gpa
-            let write_len = std::cmp::min(
-                data.len(),
-                GUEST_PAGE_SIZE - (u64_to_usize(gpa) & (GUEST_PAGE_SIZE - 1)),
-            );
-
-            vmm.vm
-                .as_kvm()
-                .expect("GDB requires KVM")
-                .guest_memory()
-                .write(&data[..write_len], GuestAddress(gpa))
-                .map_err(|e| {
-                    error!("Error {e:?} writing memory at {gpa:#X}");
-                })?;
-
-            data = &data[write_len..];
-            gva += write_len as u64;
-        }
+                Ok(())
+            },
+        )
+        .map_err(|error| {
+            error!("GDB memory write at {gva:#X} failed: {error}");
+        })?;
 
         Ok(())
     }
