@@ -1142,6 +1142,7 @@ class Microvm:
         drive_overrides: Optional[dict] = None,
         pmem_overrides: Optional[dict] = None,
         huge_pages: Optional[HugePagesConfig] = None,
+        mem_backend_path: Optional[str] = None,
         uffd_handler_name: str = None,
         mem_backend: bool = False,
     ):
@@ -1158,6 +1159,10 @@ class Microvm:
         """
         self.backend.require_restore_support()
 
+        assert not (
+            mem_backend_path is not None and uffd_handler_name is not None
+        ), "mem_backend_path cannot be combined with a UFFD handler"
+
         jailed_snapshot = snapshot.copy_to_chroot(Path(self.chroot()))
 
         backend_type = "SharedMemfd" if mem_backend else "Uffd"
@@ -1171,6 +1176,8 @@ class Microvm:
             )
 
         jailed_mem = Path("/") / jailed_snapshot.mem.name
+        if mem_backend_path is not None:
+            jailed_mem = Path(mem_backend_path)
         jailed_vmstate = Path("/") / jailed_snapshot.vmstate.name
 
         # Jail overridden disks only from their new paths, so that the restored

@@ -62,7 +62,8 @@ and this project adheres to
   carries the memfd alone. See
   [docs/snapshotting/shared-memfd.md](docs/snapshotting/shared-memfd.md).
 - [#6099](https://github.com/firecracker-microvm/firecracker/issues/6099): Added
-  support for creating snapshot memory files on 2 MiB hugetlbfs mounts.
+  support for creating snapshot memory files on 2 MiB hugetlbfs mounts and
+  restoring them directly with the `File` memory backend.
 
 ### Changed
 
