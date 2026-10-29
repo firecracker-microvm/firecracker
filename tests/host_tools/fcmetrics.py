@@ -199,6 +199,7 @@ def validate_fc_metrics(metrics):
             "tx_frames",
             "connections_created",
             "connections_destroyed",
+            "connections_refused",
         ],
         "net": net_metrics,
         "patch_api_requests": [

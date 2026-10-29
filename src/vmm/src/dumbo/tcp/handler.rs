@@ -31,13 +31,16 @@ pub enum RecvEvent {
     /// Failed to add a local `Endpoint` because the handler is already at the maximum number of
     /// concurrent connections, and there are no evictable Endpoints.
     NewConnectionDropped,
+    /// The handler refused a `SYN` segment which does not belong to any existing connection,
+    /// because it carries flags the handler does not accept, and tried to answer it with a `RST`.
+    NewConnectionRefused,
     /// A new local `Endpoint` has been successfully created, but the handler had to make room by
     /// evicting an older `Endpoint`.
     NewConnectionReplacing,
     /// Nothing interesting happened regarding the state of the handler.
     Nothing,
-    /// The handler received a non-`SYN` segment which does not belong to any existing
-    /// connection.
+    /// The handler received a segment which does not belong to any existing connection, and does
+    /// not try to open one.
     UnexpectedSegment,
 }
 
@@ -276,6 +279,10 @@ impl TcpIPv4Handler {
             RecvSegmentOutcome::UnexpectedSegment(enqueue_rst) => {
                 if enqueue_rst {
                     self.enqueue_rst(tuple, &segment);
+                    // A SYN reaching this point carries flags we do not accept.
+                    if segment.flags_after_ns().intersects(TcpFlags::SYN) {
+                        return Ok(RecvEvent::NewConnectionRefused);
+                    }
                 }
                 Ok(RecvEvent::UnexpectedSegment)
             }
@@ -928,19 +935,21 @@ mod tests {
     fn test_ecn_flags_do_not_open_a_connection() {
         let ecn = TcpFlags::ECE | TcpFlags::CWR;
 
-        for flags in [
-            ecn,
-            TcpFlags::SYN | TcpFlags::ACK | ecn,
-            TcpFlags::SYN | TcpFlags::FIN | ecn,
+        for (flags, event) in [
+            (ecn, RecvEvent::UnexpectedSegment),
+            (
+                TcpFlags::SYN | TcpFlags::ACK | ecn,
+                RecvEvent::NewConnectionRefused,
+            ),
+            (
+                TcpFlags::SYN | TcpFlags::FIN | ecn,
+                RecvEvent::NewConnectionRefused,
+            ),
         ] {
             let mut buf = [0u8; 100];
             let (mut h, p) = ecn_test_setup(buf.as_mut(), flags);
 
-            assert_eq!(
-                h.receive_packet(&p, mock_callback),
-                Ok(RecvEvent::UnexpectedSegment),
-                "{flags:?}"
-            );
+            assert_eq!(h.receive_packet(&p, mock_callback), Ok(event), "{flags:?}");
             assert!(h.connections.is_empty(), "{flags:?}");
             assert_eq!(h.rst_queue.len(), 1, "{flags:?}");
 
@@ -948,5 +957,28 @@ mod tests {
             let s = next_written_segment(&mut h, buf2.as_mut(), WriteEvent::Nothing);
             assert!(s.flags_after_ns().intersects(TcpFlags::RST), "{flags:?}");
         }
+    }
+
+    #[test]
+    fn test_refused_syn() {
+        // A SYN with a flag the handler does not accept is refused with a RST.
+        let mut buf = [0u8; 100];
+        let (mut h, p) = ecn_test_setup(buf.as_mut(), TcpFlags::SYN | TcpFlags::URG);
+        assert_eq!(
+            h.receive_packet(&p, mock_callback),
+            Ok(RecvEvent::NewConnectionRefused)
+        );
+        assert!(h.connections.is_empty());
+        assert_eq!(h.rst_queue.len(), 1);
+
+        // A SYN that also carries RST is not answered, so nothing is refused.
+        let mut buf = [0u8; 100];
+        let (mut h, p) = ecn_test_setup(buf.as_mut(), TcpFlags::SYN | TcpFlags::RST);
+        assert_eq!(
+            h.receive_packet(&p, mock_callback),
+            Ok(RecvEvent::UnexpectedSegment)
+        );
+        assert!(h.connections.is_empty());
+        assert!(h.rst_queue.is_empty());
     }
 }
