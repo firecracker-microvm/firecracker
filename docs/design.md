@@ -121,6 +121,10 @@ keyboard controller, the latter being used by guests to reset the VM (either
 soft or hard reset). Within Firecracker, the purpose of the I8042 device is to
 signal the microVM that the guest has requested a reboot.
 
+Guests can also be given direct access to host PCI devices via VFIO (see
+[Device Passthrough](device-passthrough.md)). Such devices are not emulated by
+Firecracker.
+
 In addition to the Firecracker provided device models, guests also see the
 Programmable Interrupt Controllers (PICs), the I/O Advanced Programmable
 Interrupt Controller (IOAPIC), and the Programmable Interval Timer (PIT) that
