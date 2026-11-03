@@ -238,6 +238,13 @@ Firecracker is not well tested with. For production workloads we recommend
 bare-metal hosts, or running the guest as a
 [Nitro Sandbox](nitro-sandboxes/README.md), which does not need KVM.
 
+### VFIO device passthrough
+
+Passing a host device through to a guest gives the guest direct control over the
+device. Follow the [security recommendations](device-passthrough.md#security)
+and the [jailer setup](device-passthrough.md#using-with-the-jailer) for
+passthrough devices.
+
 ### Constrain CPU overhead caused by kvm-pit kernel threads
 
 The current implementation results in host CPU usage increase on x86 CPUs when a
