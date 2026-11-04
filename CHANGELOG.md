@@ -168,6 +168,14 @@ and this project adheres to
   `snapshot-editor edit-vmstate remove-regs` now stay out of later snapshots
   too. See
   [Where can I resume my snapshots?](docs/snapshotting/snapshot-support.md#where-can-i-resume-my-snapshots).
+- [#6377](https://github.com/firecracker-microvm/firecracker/pull/6377): The
+  MMDS TCP stack now measures its retransmission timeout (300 ms) and idle
+  connection eviction threshold (10 s) on a monotonic clock. On x86_64 both were
+  counted in TSC cycles and therefore depended on the host CPU frequency; on
+  aarch64 they were 1.2 s and 40 s. As a result, a connection whose segments are
+  never acknowledged is now reset after 4.5 s (15 retransmission timeouts) on
+  both architectures; that was 18 s on aarch64 and roughly 4.5 s to 7.5 s on
+  x86_64.
 
 ### Deprecated
 
