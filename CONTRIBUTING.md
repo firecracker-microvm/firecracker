@@ -54,6 +54,35 @@ If you just want to receive feedback for a contribution proposal, open an “RFC
    other channel). Add the conclusion(s) of this discussion to the pull request
    page.
 
+## Building Firecracker
+
+Firecracker is built inside a development container, driven by `tools/devtool`,
+so the only requirements on the host are `bash` and Docker:
+
+```bash
+tools/devtool build
+```
+
+This builds the `firecracker` and `jailer` binaries in `debug` mode and places
+them under `build/cargo_target/$(uname -m)-unknown-linux-musl/debug`. To build
+release binaries pass `--release`, e.g. `tools/devtool build --release`.
+
+SSH can be used to work with libraries from private git repos by passing the
+`--ssh-keys` flag to specify the paths to your public and private SSH keys on
+the host. Both are required for git authentication when fetching the
+repositories.
+
+```bash
+tools/devtool build --ssh-keys ~/.ssh/id_rsa.pub ~/.ssh/id_rsa
+```
+
+Only a single set of credentials is supported. `devtool` cannot fetch multiple
+private repos which rely on different credentials.
+
+Documentation on `devtool` can be seen with `tools/devtool --help`. To run the
+binaries you built, see the [getting started guide](docs/getting-started.md); to
+run the tests, see [tests/README.md](tests/README.md).
+
 ## Contribution Quality Standards
 
 Most quality and style standards are enforced automatically during integration
