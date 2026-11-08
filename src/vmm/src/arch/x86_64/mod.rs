@@ -157,8 +157,17 @@ pub fn get_kernel_start() -> u64 {
     layout::HIMEM_START
 }
 
+/// Returns the initrd alignment. On x86_64 this is the fixed guest page size.
+pub fn initrd_alignment(_kernel: &std::fs::File) -> std::io::Result<usize> {
+    Ok(super::GUEST_PAGE_SIZE)
+}
+
 /// Returns the memory address where the initrd could be loaded.
-pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Option<u64> {
+pub fn initrd_load_addr(
+    guest_mem: &GuestMemoryMmap,
+    initrd_size: usize,
+    alignment: usize,
+) -> Option<u64> {
     let first_region = guest_mem.find_region(GuestAddress::new(0))?;
     let lowmem_size = u64_to_usize(first_region.len());
 
@@ -168,7 +177,7 @@ pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Opti
 
     Some(align_down!(
         usize_to_u64(lowmem_size - initrd_size),
-        usize_to_u64(super::GUEST_PAGE_SIZE)
+        usize_to_u64(alignment)
     ))
 }
 

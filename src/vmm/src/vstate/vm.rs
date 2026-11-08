@@ -1185,7 +1185,7 @@ pub(crate) mod tests {
     fn test_register_memory_regions() {
         let mut vm = setup_vm();
 
-        // Trying to set a memory region with a size that is not a multiple of GUEST_PAGE_SIZE
+        // Trying to set a memory region with a size that is not a multiple of the host page size
         // will result in error.
         let gm = single_region_mem_raw(0x10);
         let res = vm.register_dram_memory_regions(gm);

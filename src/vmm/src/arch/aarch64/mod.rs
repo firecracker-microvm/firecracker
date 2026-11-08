@@ -18,6 +18,7 @@ pub mod vm;
 
 use std::fmt::Debug;
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 
 use linux_loader::loader::pe::PE as Loader;
 use linux_loader::loader::{Cmdline, KernelLoader};
@@ -35,7 +36,7 @@ use crate::vstate::memory::{
 };
 use crate::vstate::vcpu::KvmVcpuError;
 use crate::vstate::vm::KvmVm;
-use crate::{DeviceManager, Kvm, Vcpu, VcpuConfig, align_up};
+use crate::{DeviceManager, Kvm, Vcpu, VcpuConfig, align_down};
 
 /// Errors thrown while configuring aarch64 system.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -229,14 +230,34 @@ pub fn get_kernel_start() -> u64 {
     layout::SYSTEM_MEM_START + layout::SYSTEM_MEM_SIZE
 }
 
-/// Returns the memory address where the initrd could be loaded.
-pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Option<u64> {
-    let rounded_size = align_up!(
-        usize_to_u64(initrd_size),
-        usize_to_u64(super::GUEST_PAGE_SIZE)
-    );
+/// Returns initrd alignment from the guest Image's page-size flags, independently of the host.
+///
+/// The Image has already been validated by the kernel loader. Bits 1-2 of flags encode
+/// unspecified, 4 KiB, 16 KiB or 64 KiB pages. For unspecified (including old) Images,
+/// align conservatively to 64 KiB, which accommodates every supported guest granule.
+pub fn initrd_alignment(kernel: &File) -> std::io::Result<usize> {
+    let mut flags = [0; 8];
+    kernel.read_exact_at(
+        &mut flags,
+        std::mem::offset_of!(linux_loader::loader::pe::arm64_image_header, flags) as u64,
+    )?;
+
+    Ok(match (u64::from_le_bytes(flags) >> 1) & 3 {
+        1 => 4096,
+        2 => 16384,
+        _ => 65536,
+    })
+}
+
+/// Returns the memory address where the initrd could be loaded, aligned for the guest kernel.
+pub fn initrd_load_addr(
+    guest_mem: &GuestMemoryMmap,
+    initrd_size: usize,
+    alignment: usize,
+) -> Option<u64> {
     GuestAddress(get_fdt_addr(guest_mem))
-        .checked_sub(rounded_size)
+        .checked_sub(usize_to_u64(initrd_size))
+        .map(|addr| GuestAddress(align_down!(addr.raw_value(), usize_to_u64(alignment))))
         .filter(|&addr| guest_mem.address_in_range(addr))
         .map(|addr| addr.raw_value())
 }
@@ -354,6 +375,58 @@ mod tests {
         MMIO64_MEM_START,
     };
     use crate::test_utils::arch_mem;
+
+    #[test]
+    fn test_initrd_alignment_from_image() {
+        use std::io::{Seek, SeekFrom};
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        let mut kernel = TempFile::new().unwrap().into_file();
+        // Use explicit header offsets and flag values as independent expectations.
+        for (flags, alignment) in [
+            (0_u64, 65536),
+            (2, 4096),
+            (4, 16384),
+            (6, 65536),
+            (0xffff_ffff_ffff_fffa, 4096),
+        ] {
+            kernel.write_all_at(&flags.to_le_bytes(), 24).unwrap();
+            kernel.seek(SeekFrom::Start(7)).unwrap();
+            assert_eq!(initrd_alignment(&kernel).unwrap(), alignment);
+            assert_eq!(kernel.stream_position().unwrap(), 7);
+        }
+        kernel.set_len(31).unwrap();
+        assert_eq!(
+            initrd_alignment(&kernel).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn test_initrd_placement() {
+        for alignment in [4096, 16384, 65536] {
+            // Include a memory end that is not guest-page aligned.
+            for extra in [0, 123] {
+                let mem = arch_mem(FDT_MAX_SIZE + 4 * 65536 + extra);
+                let fdt_addr = get_fdt_addr(&mem);
+                for size in [1, alignment - 1, alignment, alignment + 1] {
+                    let addr = initrd_load_addr(&mem, size, alignment).unwrap();
+                    assert_eq!(addr % alignment as u64, 0);
+                    assert!(addr >= DRAM_MEM_START);
+                    assert!(addr + size as u64 <= fdt_addr);
+                    assert!(fdt_addr - (addr + size as u64) < alignment as u64);
+                }
+                assert_eq!(initrd_load_addr(&mem, usize::MAX, alignment), None);
+                assert_eq!(
+                    initrd_load_addr(&mem, 4 * 65536 + extra + 1, alignment),
+                    None
+                );
+            }
+            let mem = arch_mem(FDT_MAX_SIZE);
+            assert_eq!(initrd_load_addr(&mem, 1, alignment), None);
+        }
+    }
 
     #[test]
     fn test_regions_lt_1024gb() {

@@ -1062,7 +1062,6 @@ mod verification {
     use vm_memory::bitmap::BitmapSlice;
 
     use super::IoVecBuffer;
-    use crate::arch::GUEST_PAGE_SIZE;
     use crate::devices::virtio::iov_deque::IovDeque;
     use crate::vstate::memory::GuestMemoryMmap;
     // Redefine `IoVecBufferMut` and `IovDeque` with specific length. Otherwise
@@ -1162,11 +1161,13 @@ mod verification {
     }
 
     fn create_iov_deque() -> IovDequeDefault {
+        // Fixed allocation layout for the proof, independent of guest page size.
+        const ALLOCATION_ALIGNMENT: usize = 4096;
         // SAFETY: safe because the layout has non-zero size
         let mem = unsafe {
             std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(
-                2 * GUEST_PAGE_SIZE,
-                GUEST_PAGE_SIZE,
+                2 * ALLOCATION_ALIGNMENT,
+                ALLOCATION_ALIGNMENT,
             ))
         };
         IovDequeDefault {
