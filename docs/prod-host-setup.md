@@ -209,6 +209,19 @@ Additional details of Jailer features can be found in the
 
 ## Host Security Configuration
 
+### Nested virtualization
+
+Firecracker does not need to expose nested virtualization to its guests. To
+reduce the attack surface, disable it on Firecracker hosts: load KVM with
+`kvm_intel.nested=0` or `kvm_amd.nested=0`, and do not boot arm64 hosts with
+`kvm-arm.mode=nested`.
+
+Running Firecracker itself inside a virtual machine is the opposite case: it
+then relies on the nested virtualization of the hypervisor underneath, a setup
+Firecracker is not well tested with. For production workloads we recommend
+bare-metal hosts, or running the guest as a
+[Nitro Sandbox](nitro-sandboxes/README.md), which does not need KVM.
+
 ### Constrain CPU overhead caused by kvm-pit kernel threads
 
 The current implementation results in host CPU usage increase on x86 CPUs when a
