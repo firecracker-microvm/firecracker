@@ -3182,6 +3182,8 @@ pub(crate) mod verification {
     use std::mem::ManuallyDrop;
     use std::num::NonZeroUsize;
 
+    use vm_memory::{AtomicAccess, ReadVolatile, WriteVolatile};
+
     use super::*;
 
     fn is_set(bits: &[u64], bit: usize) -> bool {
@@ -3250,5 +3252,93 @@ pub(crate) mod verification {
         // SAFETY: see `MmapRegionStub`. `transmute` rejects generic types whose sizes it cannot
         // compare; `transmute_copy` does not.
         unsafe { std::mem::transmute_copy(&ManuallyDrop::new(stub)) }
+    }
+
+    /// Guest memory whose reads yield arbitrary bytes or fail and whose writes vanish or fail:
+    /// the guest chooses whatever a device reads from its descriptors. Only `read_obj` and
+    /// `write_obj` of objects up to `ANY_OBJ_MAX_SIZE` bytes are modelled.
+    pub(crate) struct AnyGuestMemory;
+
+    const ANY_OBJ_MAX_SIZE: usize = 64;
+
+    impl Bytes<GuestAddress> for AnyGuestMemory {
+        type E = GuestMemoryError;
+
+        fn read_slice(&self, buf: &mut [u8], addr: GuestAddress) -> Result<(), GuestMemoryError> {
+            if kani::any() {
+                return Err(GuestMemoryError::InvalidGuestAddress(addr));
+            }
+            let bytes: [u8; ANY_OBJ_MAX_SIZE] = kani::any();
+            buf.copy_from_slice(&bytes[..buf.len()]);
+            Ok(())
+        }
+
+        fn write_slice(&self, _: &[u8], addr: GuestAddress) -> Result<(), GuestMemoryError> {
+            if kani::any() {
+                return Err(GuestMemoryError::InvalidGuestAddress(addr));
+            }
+            Ok(())
+        }
+
+        fn write(&self, _: &[u8], _: GuestAddress) -> Result<usize, GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn read(&self, _: &mut [u8], _: GuestAddress) -> Result<usize, GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn read_volatile_from<F: ReadVolatile>(
+            &self,
+            _: GuestAddress,
+            _: &mut F,
+            _: usize,
+        ) -> Result<usize, GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn read_exact_volatile_from<F: ReadVolatile>(
+            &self,
+            _: GuestAddress,
+            _: &mut F,
+            _: usize,
+        ) -> Result<(), GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn write_volatile_to<F: WriteVolatile>(
+            &self,
+            _: GuestAddress,
+            _: &mut F,
+            _: usize,
+        ) -> Result<usize, GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn write_all_volatile_to<F: WriteVolatile>(
+            &self,
+            _: GuestAddress,
+            _: &mut F,
+            _: usize,
+        ) -> Result<(), GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn store<T: AtomicAccess>(
+            &self,
+            _: T,
+            _: GuestAddress,
+            _: std::sync::atomic::Ordering,
+        ) -> Result<(), GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn load<T: AtomicAccess>(
+            &self,
+            _: GuestAddress,
+            _: std::sync::atomic::Ordering,
+        ) -> Result<T, GuestMemoryError> {
+            unreachable!()
+        }
     }
 }
