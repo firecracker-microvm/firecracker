@@ -57,9 +57,9 @@ impl IoVecBuffer {
     /// # Safety
     ///
     /// The descriptor chain cannot be referencing the same memory location as another chain
-    pub unsafe fn load_descriptor_chain(
+    pub unsafe fn load_descriptor_chain<M: GuestMemoryBackend>(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &M,
         head: DescriptorChain,
     ) -> Result<(), IoVecError> {
         self.clear();
@@ -98,8 +98,8 @@ impl IoVecBuffer {
     /// # Safety
     ///
     /// The descriptor chain cannot be referencing the same memory location as another chain
-    pub unsafe fn from_descriptor_chain(
-        mem: &GuestMemoryMmap,
+    pub unsafe fn from_descriptor_chain<M: GuestMemoryBackend>(
+        mem: &M,
         head: DescriptorChain,
     ) -> Result<Self, IoVecError> {
         let mut new_buffer = Self::default();
@@ -272,9 +272,9 @@ impl<const L: u16> IoVecBufferMut<L> {
     /// # Safety
     ///
     /// The descriptor chain cannot be referencing the same memory location as another chain
-    pub unsafe fn append_descriptor_chain(
+    pub unsafe fn append_descriptor_chain<M: GuestMemoryBackend>(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &M,
         head: DescriptorChain,
         min_len: u32,
     ) -> Result<(), IoVecError> {
@@ -355,9 +355,9 @@ impl<const L: u16> IoVecBufferMut<L> {
     /// # Safety
     ///
     /// The descriptor chain cannot be referencing the same memory location as another chain
-    pub unsafe fn load_descriptor_chain(
+    pub unsafe fn load_descriptor_chain<M: GuestMemoryBackend>(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &M,
         head: DescriptorChain,
     ) -> Result<(), IoVecError> {
         self.clear();
@@ -435,8 +435,8 @@ impl<const L: u16> IoVecBufferMut<L> {
     /// # Safety
     ///
     /// The descriptor chain cannot be referencing the same memory location as another chain
-    pub unsafe fn from_descriptor_chain(
-        mem: &GuestMemoryMmap,
+    pub unsafe fn from_descriptor_chain<M: GuestMemoryBackend>(
+        mem: &M,
         head: DescriptorChain,
     ) -> Result<Self, IoVecError> {
         let mut new_buffer = Self::new()?;
