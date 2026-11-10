@@ -248,7 +248,10 @@ impl RequestHeader {
     /// When running on a big endian platform, this code should not compile, and support
     /// for explicit little endian reads is required.
     #[cfg(target_endian = "little")]
-    fn read_from(memory: &GuestMemoryMmap, addr: GuestAddress) -> Result<Self, VirtioBlockError> {
+    fn read_from<M: Bytes<GuestAddress, E = GuestMemoryError>>(
+        memory: &M,
+        addr: GuestAddress,
+    ) -> Result<Self, VirtioBlockError> {
         let request_header: RequestHeader = memory
             .read_obj(addr)
             .map_err(VirtioBlockError::GuestMemory)?;
@@ -266,9 +269,9 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn parse(
+    pub fn parse<M: Bytes<GuestAddress, E = GuestMemoryError>>(
         avail_desc: &DescriptorChain,
-        mem: &GuestMemoryMmap,
+        mem: &M,
         num_disk_sectors: u64,
     ) -> Result<Request, VirtioBlockError> {
         // The head contains the request type which MUST be readable.
@@ -358,9 +361,9 @@ impl Request {
         Ok(req)
     }
 
-    fn validate_discard_ranges(
+    fn validate_discard_ranges<M: Bytes<GuestAddress, E = GuestMemoryError>>(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &M,
         num_disk_sectors: u64,
     ) -> Result<(), VirtioBlockError> {
         if self.data_len != DISCARD_RANGE_SIZE {
