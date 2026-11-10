@@ -682,7 +682,7 @@ impl Queue {
 
 #[cfg(kani)]
 #[allow(dead_code)]
-mod verification {
+pub(crate) mod verification {
     use std::mem::ManuallyDrop;
     use std::num::Wrapping;
 
@@ -702,6 +702,32 @@ mod verification {
     /// it works identically to `GuestMemoryMmap` with only a single contained region.
     pub struct ProofGuestMemory {
         the_region: vm_memory::GuestRegionMmap,
+    }
+
+    impl ProofGuestMemory {
+        /// The host addresses guest memory occupies, as `[start, end)`.
+        pub(crate) fn host_range(&self) -> std::ops::Range<usize> {
+            let start = self.the_region.as_ptr() as usize;
+            start..start + self.the_region.size()
+        }
+
+        /// Guest memory of `SIZE` arbitrary bytes. The solver's time grows with the size of the
+        /// memory, so proofs that do not need it to hold a queue ask for less than
+        /// `GUEST_MEMORY_SIZE`.
+        pub(crate) fn any_of_size<const SIZE: usize>() -> Self {
+            // Non-deterministic Vec that will be used as the guest memory. We use `exact_vec` for
+            // now as `any_vec` will likely result in worse performance. We do not loose much from
+            // `exact_vec`, as our proofs do not make any assumptions about "filling" guest
+            // memory: Since everything is placed at non-deterministic addresses with
+            // non-deterministic lengths, we still cover all scenarios that would be covered by
+            // smaller guest memory closely. We leak the memory allocated here, so that it
+            // doesnt get deallocated at the end of this function. We do not explicitly
+            // de-allocate, but since this is a kani proof, that does not matter.
+            guest_memory(
+                ManuallyDrop::new(kani::vec::exact_vec::<u8, SIZE>()).as_mut_ptr(),
+                SIZE,
+            )
+        }
     }
 
     impl DirtyTracking for ProofGuestMemory {
@@ -768,13 +794,8 @@ mod verification {
     // able to change its address, as it is 16-byte aligned.
     const GUEST_MEMORY_SIZE: usize = (QUEUE_END - QUEUE_BASE_ADDRESS) as usize + 30;
 
-    fn guest_memory(memory: *mut u8) -> ProofGuestMemory {
-        let region = mmap_region(
-            memory,
-            GUEST_MEMORY_SIZE,
-            libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
-            None,
-        );
+    fn guest_memory(memory: *mut u8, size: usize) -> ProofGuestMemory {
+        let region = mmap_region(memory, size, libc::MAP_ANONYMOUS | libc::MAP_PRIVATE, None);
         let guest_region =
             vm_memory::GuestRegionMmap::new(region, GuestAddress(GUEST_MEMORY_BASE)).unwrap();
 
@@ -788,17 +809,7 @@ mod verification {
 
     // can't implement kani::Arbitrary for the relevant types due to orphan rules
     fn setup_kani_guest_memory() -> ProofGuestMemory {
-        // Non-deterministic Vec that will be used as the guest memory. We use `exact_vec` for now
-        // as `any_vec` will likely result in worse performance. We do not loose much from
-        // `exact_vec`, as our proofs do not make any assumptions about "filling" guest
-        // memory: Since everything is placed at non-deterministic addresses with
-        // non-deterministic lengths, we still cover all scenarios that would be covered by
-        // smaller guest memory closely. We leak the memory allocated here, so that it
-        // doesnt get deallocated at the end of this function. We do not explicitly
-        // de-allocate, but since this is a kani proof, that does not matter.
-        guest_memory(
-            ManuallyDrop::new(kani::vec::exact_vec::<u8, GUEST_MEMORY_SIZE>()).as_mut_ptr(),
-        )
+        ProofGuestMemory::any_of_size::<GUEST_MEMORY_SIZE>()
     }
 
     // Constants describing the in-memory layout of a queue of size FIRECRACKER_MAX_SIZE starting

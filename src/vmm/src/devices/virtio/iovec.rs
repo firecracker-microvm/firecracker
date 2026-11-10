@@ -1061,7 +1061,7 @@ mod verification {
     use vm_memory::VolatileSlice;
     use vm_memory::bitmap::BitmapSlice;
 
-    use super::IoVecBuffer;
+    use super::{IoVecBuffer, IoVecError};
     use crate::arch::GUEST_PAGE_SIZE;
     use crate::devices::virtio::iov_deque::IovDeque;
     use crate::vstate::memory::GuestMemoryMmap;
@@ -1070,7 +1070,8 @@ mod verification {
     type IoVecBufferMutDefault = super::IoVecBufferMut<FIRECRACKER_MAX_QUEUE_SIZE>;
     type IovDequeDefault = IovDeque<FIRECRACKER_MAX_QUEUE_SIZE>;
 
-    use crate::devices::virtio::queue::FIRECRACKER_MAX_QUEUE_SIZE;
+    use crate::devices::virtio::queue::verification::{ANY_CHAIN_TABLE_LEN, ProofGuestMemory};
+    use crate::devices::virtio::queue::{DescriptorChain, FIRECRACKER_MAX_QUEUE_SIZE};
 
     // Maximum memory size to use for our buffers. For the time being 1KB.
     const GUEST_MEMORY_SIZE: usize = 1 << 10;
@@ -1252,6 +1253,104 @@ mod verification {
             self.0 = std::mem::take(&mut self.0).split_at_mut(count).1;
             Ok(count)
         }
+    }
+
+    /// Every `iovec` loaded from a descriptor chain lies within guest memory, and their lengths
+    /// add up to the buffer's. This is what `writev`, `pwritev` and io_uring are handed, and
+    /// what the other harnesses assume when they build their `iovec`s directly.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn verify_load_descriptor_chain_in_guest_memory() {
+        // The loader checks ranges against guest memory without reading it, so a small one keeps
+        // the solver fast. It only bounds the lengths of the descriptors the loader accepts.
+        let mem = ProofGuestMemory::any_of_size::<64>();
+        let chain: DescriptorChain = kani::any();
+        let mut buffer = IoVecBuffer::default();
+        // Never dropped: Kani would otherwise model the drop glue of every error it can hold.
+        // SAFETY: the chain is the only one loaded.
+        let loaded = ManuallyDrop::new(unsafe { buffer.load_descriptor_chain(&mem, chain) });
+        if loaded.is_err() {
+            return;
+        }
+        kani::cover!(buffer.vecs.len() > 1);
+
+        let host = mem.host_range();
+        let mut len = 0u32;
+        for iov in &buffer.vecs {
+            let start = iov.iov_base as usize;
+            assert!(host.start <= start && start + iov.iov_len <= host.end);
+            len += u32::try_from(iov.iov_len).unwrap();
+        }
+        assert_eq!(len, buffer.len());
+    }
+
+    /// The same for the `iovec`s a descriptor chain appends to an `IoVecBufferMut`, which
+    /// `readv` and io_uring write guest memory through, however many `iovec`s and bytes the
+    /// buffer already holds. The chain is appended only if it holds `min_len` bytes and the ring
+    /// and the buffer's length have room for it; a rejected chain leaves the buffer's lengths as
+    /// they were. Guest memory is too small here for the length of the chain itself to overflow.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(IovDeque::push_back, stubs::push_back)]
+    fn verify_append_descriptor_chain_in_guest_memory() {
+        // The loader checks ranges against guest memory without reading it, so a small one keeps
+        // the solver fast. It only bounds the lengths of the descriptors the loader accepts.
+        let mem = ProofGuestMemory::any_of_size::<64>();
+        // A ring as long as the longest chain, already holding any number of `iovec`s: a chain
+        // can then fit, fill the ring or find it too full, and a small ring keeps the solver
+        // fast. The stub of `push_back` does not need the page-sized ring the real one mirrors.
+        const RING_LEN: u16 = ANY_CHAIN_TABLE_LEN;
+        let held: u16 = kani::any_where(|&held| held <= RING_LEN);
+        let held_len: u32 = kani::any();
+        let chain: DescriptorChain = kani::any();
+        let min_len: u32 = kani::any();
+        let layout = std::alloc::Layout::array::<iovec>(2 * usize::from(RING_LEN)).unwrap();
+        // SAFETY: the layout has non-zero size. Zeroed, so that the `iovec`s held are initialized.
+        let ring = unsafe { std::alloc::alloc_zeroed(layout) };
+        let mut buffer = super::IoVecBufferMut::<RING_LEN> {
+            // Where the ring starts only matters to the ring itself; fixing it keeps the proof
+            // small.
+            vecs: IovDeque {
+                iov: ring.cast(),
+                start: 0,
+                len: held,
+                capacity: RING_LEN,
+            },
+            // The loader only pushes to the chains, so those of the `iovec`s held are left out.
+            chains: VecDeque::new(),
+            len: held_len,
+        };
+        // Never dropped: Kani would otherwise model the drop glue of every error it can hold.
+        // SAFETY: the chain is the only one loaded, and the `iovec`s held are empty.
+        let appended =
+            ManuallyDrop::new(unsafe { buffer.append_descriptor_chain(&mem, chain, min_len) });
+        // Dropping the ring would `munmap` memory the harness allocated.
+        let buffer = ManuallyDrop::new(buffer);
+        if let Err(err) = &*appended {
+            // The ring fills up after the chain has pushed to it.
+            kani::cover!(matches!(err, IoVecError::IovDequeOverflow) && held < RING_LEN);
+            kani::cover!(matches!(err, IoVecError::OverflowedDescriptor));
+            assert_eq!(buffer.vecs.len(), held);
+            assert!(buffer.chains.is_empty());
+            assert_eq!(buffer.len(), held_len);
+            return;
+        }
+        let appended_vecs = &buffer.vecs.as_slice()[usize::from(held)..];
+        kani::cover!(held > 0 && appended_vecs.len() > 1);
+        kani::cover!(held > 0 && buffer.vecs.is_full());
+
+        let host = mem.host_range();
+        let mut len = 0u32;
+        for iov in appended_vecs {
+            let start = iov.iov_base as usize;
+            assert!(host.start <= start && start + iov.iov_len <= host.end);
+            len += u32::try_from(iov.iov_len).unwrap();
+        }
+        assert_eq!(Some(buffer.len()), held_len.checked_add(len));
+        assert!(len >= min_len);
+        let parsed = buffer.chains.back().unwrap();
+        assert_eq!(parsed.length, len);
+        assert_eq!(usize::from(parsed.nr_iovecs), appended_vecs.len());
     }
 
     #[kani::proof]
