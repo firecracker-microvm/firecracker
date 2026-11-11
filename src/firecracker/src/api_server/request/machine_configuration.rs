@@ -126,6 +126,7 @@ mod tests {
                 huge_pages: Some(expected),
                 pcie_hotplug_ports: Some(0),
                 mem_backend: Some(None),
+                pci_mmio64: None,
                 #[cfg(feature = "gdb")]
                 gdb_socket_path: None,
             };
@@ -149,6 +150,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            pci_mmio64: None,
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };
@@ -172,6 +174,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            pci_mmio64: None,
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };
@@ -199,6 +202,7 @@ mod tests {
                 huge_pages: Some(HugePageConfig::None),
                 pcie_hotplug_ports: Some(0),
                 mem_backend: Some(None),
+                pci_mmio64: None,
                 #[cfg(feature = "gdb")]
                 gdb_socket_path: None,
             };
@@ -228,6 +232,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            pci_mmio64: None,
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };
