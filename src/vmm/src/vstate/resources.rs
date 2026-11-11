@@ -62,6 +62,19 @@ impl Default for ResourceAllocator {
 }
 
 impl ResourceAllocator {
+    /// Create the MMIO64 aperture and following pmem/hotplug pool.
+    /// The caller validates the layout.
+    pub fn with_mmio64_range(base: u64, size: u64) -> Result<Self, vm_allocator::Error> {
+        let mut allocator = Self::new();
+        allocator.mmio64_memory = AddressAllocator::new(base, size)?;
+        allocator.past_mmio64_memory = AddressAllocator::new(
+            base.checked_add(size)
+                .ok_or(vm_allocator::Error::Overflow)?,
+            arch::PAST_64BITS_MMIO_SIZE,
+        )?;
+        Ok(allocator)
+    }
+
     /// Create a new resource allocator for Firecracker devices
     pub fn new() -> Self {
         // It is fine for us to unwrap the following since we know we are passing valid ranges for
