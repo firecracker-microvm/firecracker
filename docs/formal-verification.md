@@ -37,6 +37,11 @@ assumptions we have in our Kani harnesses.** Generally, they should strive to
 situations instead of making too strong assumptions that cause them to exclude
 realistic scenarios.
 
+Assumptions can also make a proof vacuous: if no input satisfies them, or none
+reaches the code under proof, every assertion holds trivially. Each harness
+therefore marks the situations it is about with `kani::cover!`, and the CI test
+fails if any cover property is not satisfied, which Kani itself only reports.
+
 ## How to run Kani harnesses
 
 To ensure that no incoming code changes cause regressions on formally verified

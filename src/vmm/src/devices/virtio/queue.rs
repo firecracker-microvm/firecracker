@@ -1054,6 +1054,7 @@ mod verification {
 
         let used_desc_table_index = kani::any();
         if queue.add_used(used_desc_table_index, kani::any()).is_ok() {
+            kani::cover!();
             assert_eq!(queue.next_used, used_idx + Wrapping(1));
         } else {
             assert_eq!(queue.next_used, used_idx);
@@ -1084,6 +1085,7 @@ mod verification {
         let ProofContext(mut queue, mem) = kani::any();
 
         if queue.initialize(&mem).is_ok() {
+            kani::cover!();
             // Section 2.6: Alignment of descriptor table, available ring and used ring; size of
             // queue
             fn alignment_of(val: u64) -> u64 {
@@ -1167,6 +1169,7 @@ mod verification {
         let next_avail = queue.next_avail;
 
         if let Some(_) = queue.pop().unwrap() {
+            kani::cover!();
             // Can't get anything out of an empty queue, assert queue_len != 0
             assert_ne!(queue_len, 0);
             assert_eq!(queue.next_avail, next_avail + Wrapping(1));
@@ -1184,6 +1187,7 @@ mod verification {
 
         let state = queue.save();
         if let Some(_) = queue.pop().unwrap() {
+            kani::cover!();
             queue.undo_pop();
             assert_eq!(queue.save(), state);
 
@@ -1199,6 +1203,7 @@ mod verification {
         kani::assume(queue.len() <= queue.config.size);
 
         if queue.try_enable_notification().unwrap() && queue.uses_notif_suppression {
+            kani::cover!();
             // We only require new notifications if the queue is empty (e.g. we've processed
             // everything we've been notified about), or if suppression is disabled.
             assert!(queue.is_empty());
@@ -1230,10 +1235,12 @@ mod verification {
 
             match maybe_chain {
                 None => {
+                    kani::cover!();
                     // This assert is the negation of the "is_valid" check in checked_new
                     assert!(desc.flags & VIRTQ_DESC_F_NEXT == 1 && desc.next >= queue.config.size)
                 }
                 Some(head) => {
+                    kani::cover!();
                     assert!(head.is_valid())
                 }
             }

@@ -7,6 +7,7 @@ absence of panics and some types of unexpected behavior (e.g., arithmetic overfl
 
 import os
 import platform
+import re
 
 import pytest
 
@@ -40,3 +41,15 @@ def test_kani(results_dir):
     )
 
     (results_dir / "kani_log").write_text(stdout, encoding="utf-8")
+
+    # Kani reports a `kani::cover!` that no input reaches, but never fails the harness for it,
+    # so a proof whose assertions are never exercised would pass unnoticed.
+    harness = None
+    unsatisfied = []
+    for line in stdout.splitlines():
+        if match := re.search(r"Checking harness (\S+)\.\.\.", line):
+            harness = match.group(1)
+        if match := re.search(r"\*\* (\d+) of (\d+) cover properties satisfied", line):
+            if match.group(1) != match.group(2):
+                unsatisfied.append(f"{harness}: {match.group(1)} of {match.group(2)}")
+    assert not unsatisfied, "Unsatisfied cover properties:\n" + "\n".join(unsatisfied)
