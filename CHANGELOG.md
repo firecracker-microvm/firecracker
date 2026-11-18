@@ -274,6 +274,10 @@ and this project adheres to
   on AMD hosts, so after a restore it read back as 0 instead of the value the
   guest had written.
 
+- [#6477](https://github.com/firecracker-microvm/firecracker/pull/6477): Fixed a
+  failure when creating a snapshot or dumping the CPU configuration on x86_64 if
+  Firecracker needed to read 256 or more model-specific registers.
+
 ## [1.18.0]
 
 ### Added
