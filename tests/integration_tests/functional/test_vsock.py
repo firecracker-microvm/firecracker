@@ -470,7 +470,7 @@ def test_vsock_after_override(
 
     test_vm = uvm
     test_vm.spawn()
-    test_vm.basic_config(vcpu_count=2, mem_size_mib=256)
+    test_vm.basic_config(vcpu_count=2)
     test_vm.add_net_iface()
     test_vm.api.vsock.put(
         vsock_id="vsock0", guest_cid=3, uds_path=f"/{initial_uds_path}"
@@ -521,7 +521,7 @@ def test_vsock_override_fails_without_device(uvm, microvm_factory):
 
     test_vm = uvm
     test_vm.spawn()
-    test_vm.basic_config(vcpu_count=2, mem_size_mib=256)
+    test_vm.basic_config(vcpu_count=2)
     test_vm.start()
 
     snapshot = test_vm.snapshot_full()
@@ -559,7 +559,7 @@ def test_vsock_post_restore_connect_storm(
 
     test_vm = microvm_factory.build(guest_kernel, rootfs, pci=True, backend=vm_backend)
     test_vm.spawn()
-    test_vm.basic_config(vcpu_count=4, mem_size_mib=256)
+    test_vm.basic_config(vcpu_count=4)
     test_vm.add_net_iface()
     test_vm.api.vsock.put(vsock_id="vsock0", guest_cid=3, uds_path=f"/{VSOCK_UDS_PATH}")
     test_vm.start()

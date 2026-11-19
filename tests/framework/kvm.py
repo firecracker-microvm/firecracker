@@ -63,7 +63,7 @@ def kvm_basic_config(
     vm,
     vcpu_count: int = 2,
     smt: bool = None,
-    mem_size_mib: int = 256,
+    mem_size_mib: int | None = None,
     add_root_device: bool = True,
     boot_args: str = None,
     use_initrd: bool = False,
@@ -92,9 +92,13 @@ def kvm_basic_config(
     handler is started as a memory backend and guest memory is shared with it at
     boot (`machine-config.mem_backend`).
     """
+    if mem_size_mib is None:
+        mem_size_mib = vm.guest_kernel.default_memory_mib if vm.guest_kernel else 256
+
     mem_backend_config = None
     if mem_backend is not None:
         mem_backend_config = vm.spawn_mem_backend(mem_backend)
+
     vm.api.machine_config.put(
         vcpu_count=vcpu_count,
         smt=smt,

@@ -44,7 +44,7 @@ def test_attach_maximum_devices(uvm):
     test_microvm.memory_monitor = None
     test_microvm.spawn()
 
-    mem_size_mib = 1024
+    mem_size_mib = test_microvm.guest_kernel.scale_memory_mib(1024)
     test_microvm.basic_config(mem_size_mib=mem_size_mib)
 
     max_devices_attached = max_devices(test_microvm)

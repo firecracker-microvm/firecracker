@@ -32,7 +32,7 @@ import pytest
 
 import host_tools.cargo_build as build_tools
 from framework import defs, utils
-from framework.artifacts import ALL_GUEST_KERNELS, disks
+from framework.artifacts import ALL_GUEST_KERNELS, rootfs_for_kernel
 from framework.defs import ARTIFACT_DIR, DEFAULT_BINARY_DIR
 from framework.microvm import MicroVMFactory, SnapshotType
 from framework.properties import global_props
@@ -647,9 +647,9 @@ def vcpu_count(request):
 
 
 @pytest.fixture
-def mem_size_mib(request):
+def mem_size_mib(request, guest_kernel):
     """Return memory size. Use indirect parametrization to override."""
-    return getattr(request, "param", 256)
+    return getattr(request, "param", guest_kernel.default_memory_mib)
 
 
 @pytest.fixture(params=[True, False], ids=["PCI_ON", "PCI_OFF"])
@@ -825,12 +825,13 @@ def rootfs(guest_kernel, rootfs_mode):
 
     Ubuntu for 5.10, AL2023 otherwise (AL2023 does not officially support 5.10).
     """
-    distro = "ubuntu" if guest_kernel.version.startswith("5.10") else "amazonlinux"
-    suffix = {"ro": "squashfs", "rw": "ext4"}[rootfs_mode]
-    disk_list = disks(f"{distro}*.{suffix}")
-    if not disk_list:
-        pytest.fail(f"No {distro} {suffix} found in {ARTIFACT_DIR}")
-    return disk_list[0]
+    image = rootfs_for_kernel(guest_kernel, rootfs_mode)
+    if image is None:
+        pytest.fail(
+            f"No {rootfs_mode} rootfs for {guest_kernel.pytest_id} "
+            f"found in {ARTIFACT_DIR}"
+        )
+    return image
 
 
 @pytest.fixture

@@ -284,7 +284,7 @@ def enclave_basic_config(
     vm,
     vcpu_count: int = 2,
     smt: bool = None,
-    mem_size_mib: int = MIN_ENCLAVE_MEM_SIZE_MIB,
+    mem_size_mib: int | None = None,
     add_root_device: bool = True,
     boot_args: str = None,
     use_initrd: bool = False,
@@ -337,6 +337,12 @@ def enclave_basic_config(
         raise EnclaveConfigError(
             f"Enclave backend cannot express huge-page mode {huge_pages!r}; "
             "pin this test to KVM with @pin_vm_backend(VM_BACKEND_KVM)."
+        )
+    if mem_size_mib is None:
+        mem_size_mib = (
+            vm.guest_kernel.default_memory_mib
+            if vm.guest_kernel
+            else MIN_ENCLAVE_MEM_SIZE_MIB
         )
     if mem_size_mib < MIN_ENCLAVE_MEM_SIZE_MIB:
         raise EnclaveConfigError(

@@ -8,6 +8,17 @@ set -eu -o pipefail
 TOOLS_DIR=$(dirname $0)
 source "$TOOLS_DIR/functions"
 
+create_ext4()
+{
+    local rootfs="${1:-}"
+    local output="${2:-}"
+    local block_size="${3:-4096}"
+    local size_mib="${4:-500}"
+
+    truncate -s "${size_mib}M" "$output"
+    mkfs.ext4 -F -b "$block_size" "$output" -d "$rootfs"
+}
+
 say "Setup CI artifacts"
 cd "$1"
 
@@ -41,8 +52,18 @@ do
 
     # Refresh the writable image from the same keyed rootfs.
     say "Converting $SQUASHFS to $EXT4"
-    truncate -s 500M "$workdir/rootfs.ext4"
-    mkfs.ext4 -F "$workdir/rootfs.ext4" -d "$workdir/rootfs"
+    create_ext4 "$workdir/rootfs" "$workdir/rootfs.ext4"
+    if compgen -G 'vmlinux-*-64k' > /dev/null || \
+        compgen -G 'debug/vmlinux-*-64k' > /dev/null
+    then
+        # DAX requires the filesystem block size to match guest pages.
+        EXT4_64K="${SQUASHFS%.squashfs}-64k.ext4"
+        RSA_64K="${SQUASHFS%.squashfs}-64k.id_rsa"
+        # Larger blocks increase space used by the rootfs's many small files.
+        create_ext4 "$workdir/rootfs" "$workdir/rootfs-64k.ext4" 65536 2048
+        mv -v "$workdir/rootfs-64k.ext4" "$EXT4_64K"
+        cp -v "$RSA" "$RSA_64K"
+    fi
     [ -s "$SQUASHFS.orig" ] || cp -v "$SQUASHFS" "$SQUASHFS.orig"
     mv -v "$workdir/rootfs.squashfs" "$SQUASHFS"
     mv -v "$workdir/rootfs.ext4" "$EXT4"

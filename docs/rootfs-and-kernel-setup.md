@@ -129,6 +129,17 @@ catalogues retain those restrictions while including both page sizes. These
 test artefacts do not extend the supported configurations in
 the [kernel support policy](kernel-policy.md).
 
+The test helpers default to 512 MiB of RAM for 64 KiB guests and 256 MiB
+for 4 KiB guests. Explicit memory requests retain their specified values.
+Memory-intensive tests can scale their budgets with
+`guest_kernel.scale_memory_mib()`.
+
+When staging 64 KiB kernels, the setup script also creates writable
+`*-64k.ext4` root filesystems with 64 KiB blocks and matching SSH keys.
+Tests select these images for writable 64 KiB guests. Separate 4 KiB ext4
+images remain available for 4 KiB guests, and squashfs images are shared.
+Matching filesystem blocks to guest pages allows ext4 DAX mounts.
+
 After these artefacts are published to the CI bucket, the existing
 `./tools/devtool download_ci_artifacts` command downloads them alongside the
 other kernels. Until then, build and stage them locally as shown above.

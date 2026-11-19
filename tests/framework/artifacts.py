@@ -27,6 +27,17 @@ class GuestKernel:
     bzimage: Path | None = None
     page_size: int = 4096
 
+    def scale_memory_mib(self, memory_mib: int) -> int:
+        """Return a test memory budget allowing for the guest page size."""
+
+        return memory_mib * (2 if self.page_size == 65536 else 1)
+
+    @property
+    def default_memory_mib(self) -> int:
+        """Return the default guest RAM budget in MiB."""
+
+        return self.scale_memory_mib(256)
+
     @classmethod
     def from_vmlinux(cls, vmlinux: Path):
         """Build a logical guest kernel from a Firecracker `vmlinux-*` artifact."""
@@ -182,6 +193,21 @@ def get_snapshot_dirs(*, all_artifacts=False):
             assert snapshot_dir.is_dir()
             params.append(pytest.param(snapshot_dir, id=snapshot_dir.name))
     return params
+
+def rootfs_for_kernel(kernel, mode, artifact_dir=ARTIFACT_DIR):
+    """Return a matching rootfs Path, or None when no image is available."""
+
+    if mode not in {"ro", "rw"}:
+        raise ValueError(f"Unsupported rootfs mode: {mode!r}")
+    distro = "ubuntu" if kernel.version.startswith("5.10.") else "amazonlinux"
+    suffix = "squashfs" if mode == "ro" else "ext4"
+    large_blocks = mode == "rw" and kernel.page_size == 65536
+    candidates = (
+        path
+        for path in sorted(artifact_dir.glob(f"{distro}*.{suffix}"))
+        if path.stem.endswith("-64k") == large_blocks
+    )
+    return next(candidates, None)
 
 
 def kernel_params(
