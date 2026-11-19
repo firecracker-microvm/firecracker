@@ -20,6 +20,8 @@ REPO = Path(__file__).resolve().parents[2]
 def load_artifacts(directory, arch="aarch64"):
     """Load the real catalogues against an isolated artefact directory."""
 
+    # Keep pytest and its dependencies outside the temporary module snapshot.
+    importlib.import_module("pytest")
     definitions = types.ModuleType("framework.defs")
     definitions.ARTIFACT_DIR = directory
     spec = importlib.util.spec_from_file_location(
@@ -102,6 +104,39 @@ class KernelArtifactsTests(unittest.TestCase):
         self.assertEqual(len(module.GUEST_KERNELS_DEFAULT), 1)
         self.assertIsNone(module.GUEST_KERNELS_64K[0].values[0])
         self.assertIsNone(module.GUEST_KERNELS_64K_DEBUG[0].values[0])
+
+    def test_memory_budgets_follow_guest_page_size(self):
+        """Increase 64 KiB guest RAM without changing 4 KiB budgets."""
+
+        for param in self.artifacts.GUEST_KERNELS_DEFAULT:
+            kernel = param.values[0]
+            expected = 512 if kernel.page_size == 65536 else 256
+            self.assertEqual(kernel.default_memory_mib, expected)
+            self.assertEqual(kernel.scale_memory_mib(1024), expected * 4)
+
+    def test_rootfs_selection_matches_block_size(self):
+        """Keep 64 KiB ext4 images separate while sharing squashfs."""
+
+        for name in (
+            "amazonlinux-2023.ext4",
+            "amazonlinux-2023-64k.ext4",
+            "amazonlinux-2023.squashfs",
+        ):
+            (self.root / name).touch()
+        for param in self.artifacts.GUEST_KERNELS_DEFAULT:
+            kernel = param.values[0]
+            suffix = "-64k" if kernel.page_size == 65536 else ""
+            self.assertEqual(
+                self.artifacts.rootfs_for_kernel(kernel, "rw", self.root),
+                self.root / f"amazonlinux-2023{suffix}.ext4",
+            )
+            self.assertEqual(
+                self.artifacts.rootfs_for_kernel(kernel, "ro", self.root),
+                self.root / "amazonlinux-2023.squashfs",
+            )
+        (self.root / "amazonlinux-2023-64k.ext4").unlink()
+        kernel = self.artifacts.GUEST_KERNELS_64K[0].values[0]
+        self.assertIsNone(self.artifacts.rootfs_for_kernel(kernel, "rw", self.root))
 
     def test_explicit_page_size_filter(self):
         """Allow callers to request either page size without extra variants."""

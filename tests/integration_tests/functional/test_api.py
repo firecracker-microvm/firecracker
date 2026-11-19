@@ -1523,7 +1523,7 @@ def test_get_full_config_after_restoring_snapshot(microvm_factory, uvm_configure
     # Basic config also implies a root block device.
     setup_cfg["machine-config"] = {
         "vcpu_count": 2,
-        "mem_size_mib": 256,
+        "mem_size_mib": uvm_configured.guest_kernel.default_memory_mib,
         "smt": True,
         "track_dirty_pages": False,
         "huge_pages": "None",
@@ -1744,7 +1744,7 @@ def test_get_full_config(uvm):
     test_microvm.basic_config(boot_args="", rootfs_io_engine="Sync")
     expected_cfg["machine-config"] = {
         "vcpu_count": 2,
-        "mem_size_mib": 256,
+        "mem_size_mib": test_microvm.mem_size_bytes // (1 << 20),
         "smt": False,
         "track_dirty_pages": False,
         "huge_pages": "None",

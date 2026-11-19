@@ -172,3 +172,22 @@ class ArtifactStagingTests(unittest.TestCase):
         self.assertIn("Load key", result.stderr)
         self.assertTrue(self.image.read_bytes() == original_image)
         self.assertFalse(self.image.with_suffix(".ext4").exists())
+
+    def test_64k_staging_preserves_both_block_sizes_and_keys(self):
+        """Stage separate writable images for both guest page sizes."""
+
+        (self.artifacts / "vmlinux-6.1.188-64k").touch()
+        self.stage()
+        self.check_image_keys()
+        for suffix, block_size in (("", 4096), ("-64k", 65536)):
+            image = self.artifacts / f"amazonlinux-2023{suffix}.ext4"
+            stats = self.run_command("debugfs", "-R", "stats", str(image))
+            self.assertRegex(stats.stdout, rf"Block size:\s+{block_size}\b")
+            key = self.run_command(
+                "debugfs", "-R", "cat /root/.ssh/authorized_keys", str(image)
+            ).stdout.split()[:2]
+            private_key = image.with_suffix(".id_rsa")
+            public_key = self.run_command(
+                "ssh-keygen", "-y", "-P", "", "-f", str(private_key)
+            ).stdout.split()[:2]
+            self.assertEqual(key, public_key)

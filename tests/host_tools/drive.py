@@ -15,12 +15,29 @@ class FilesystemFile:
     KNOWN_FILEFS_FORMATS = {"ext4"}
     path = None
 
-    def __init__(self, path: str = None, size: int = 256, fs_format: str = "ext4"):
+    def __init__(
+        self,
+        path: str = None,
+        size: int = 256,
+        fs_format: str = "ext4",
+        block_size: int = None,
+    ):
         """Create a new file system in a file.
 
         Raises if the file system format is not supported, if the file already
         exists, or if it ends in '/'.
         """
+
+        if block_size is not None and block_size not in {
+            1024,
+            2048,
+            4096,
+            8192,
+            16384,
+            32768,
+            65536,
+        }:
+            raise ValueError(f"Unsupported ext4 block size: {block_size!r}")
 
         # If no path is supplied, use a temporary file.
         # This is useful to force placing the file on disk, not in memory,
@@ -41,7 +58,8 @@ class FilesystemFile:
             "dd status=none if=/dev/zero"
             "    of=" + path + "    bs=1M count=" + str(size)
         )
-        utils.check_output("mkfs.ext4 -qF " + path)
+        block_size_arg = f" -b {block_size}" if block_size is not None else ""
+        utils.check_output("mkfs.ext4 -qF" + block_size_arg + " " + path)
         self.path = path
 
     def __repr__(self):

@@ -24,6 +24,7 @@ pytestmark = pin_vm_backend(VM_BACKEND_KVM)
 
 STATS_POLLING_INTERVAL_S = 1
 RSS_TEST_BALLOON_SIZE_MIB = 128
+OOM_TEST_HEADROOM_MIB = 64
 
 
 def wait_for_changed_available_memory(vm, previous_stats, timeout_s=10):
@@ -181,12 +182,14 @@ def test_deflate_on_oom(uvm, deflate_on_oom):
     # Start the microvm.
     test_microvm.start()
 
-    # We get an initial reading of the RSS, then calculate the amount
-    # we need to inflate the balloon with by subtracting it from the
-    # VM size and adding an offset of 50 MiB in order to make sure we
-    # get a lower reading than the initial one.
-    initial_rss = get_stable_rss_mem(test_microvm)
-    inflate_size = 256 - (int(initial_rss / 1024) + 50)
+    # Use reclaimable guest memory rather than the VMM's host RSS. Leave
+    # enough room for SSH, but less than the subsequent allocation needs.
+    available_mib = int(MeminfoGuest(test_microvm).get().mem_available.mib())
+    inflate_size = available_mib - OOM_TEST_HEADROOM_MIB
+    assert inflate_size > 0, (
+        f"Insufficient guest memory for the balloon test: "
+        f"{available_mib} MiB available, {OOM_TEST_HEADROOM_MIB} MiB reserved"
+    )
 
     # Inflate the balloon
     test_microvm.api.balloon.patch(amount_mib=inflate_size)
@@ -197,7 +200,9 @@ def test_deflate_on_oom(uvm, deflate_on_oom):
     # Check that using memory leads to the balloon device automatically
     # deflate (or not).
     balloon_size_before = test_microvm.api.balloon_stats.get().json()["actual_mib"]
-    make_guest_dirty_memory(test_microvm.ssh, 128, oom_expected=True)
+    make_guest_dirty_memory(
+        test_microvm.ssh, 2 * OOM_TEST_HEADROOM_MIB, oom_expected=True
+    )
 
     try:
         balloon_size_after = test_microvm.api.balloon_stats.get().json()["actual_mib"]
@@ -453,7 +458,7 @@ def test_balloon_snapshot(uvm, microvm_factory):
     vm.memory_monitor = None
     vm.basic_config(
         vcpu_count=2,
-        mem_size_mib=256,
+        mem_size_mib=vm.guest_kernel.default_memory_mib,
     )
     vm.add_net_iface()
 
@@ -543,7 +548,7 @@ def test_hinting_reporting_snapshot(uvm, microvm_factory, method):
     vm.memory_monitor = None
     vm.basic_config(
         vcpu_count=2,
-        mem_size_mib=256,
+        mem_size_mib=vm.guest_kernel.default_memory_mib,
     )
     vm.add_net_iface()
 
@@ -617,7 +622,7 @@ def test_memory_scrub(uvm, method):
     """
     microvm = uvm
     microvm.spawn()
-    microvm.basic_config(vcpu_count=2, mem_size_mib=256)
+    microvm.basic_config(vcpu_count=2)
     microvm.add_net_iface()
 
     free_page_reporting = method == "reporting"
