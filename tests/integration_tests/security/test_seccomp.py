@@ -8,7 +8,7 @@ import platform
 from pathlib import Path
 
 from framework import utils
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 
 ARCH = platform.machine()
 
@@ -163,7 +163,7 @@ def test_advanced_seccomp(bin_seccomp_paths, seccompiler):
     assert outcome.returncode == -31
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_no_seccomp(uvm):
     """
     Test that Firecracker --no-seccomp installs no filter.
@@ -176,7 +176,7 @@ def test_no_seccomp(uvm):
     utils.assert_seccomp_level(test_microvm.firecracker_pid, "0")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_default_seccomp_level(uvm):
     """
     Test that Firecracker installs a seccomp filter by default.

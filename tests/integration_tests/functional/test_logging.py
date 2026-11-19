@@ -14,7 +14,7 @@ from time import strptime
 
 import pytest
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 
 # Array of supported log levels of the current logging system.
 # Do not change order of values inside this array as logic depends on this.
@@ -75,7 +75,7 @@ def check_log_message_format(log_str, instance_id, level, show_level, show_origi
         assert tag_level_no <= configured_level_no
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_requests_logs(uvm):
     """
     Test that API requests are logged.
@@ -173,7 +173,7 @@ def test_api_requests_logs(uvm):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize(
     "log_level,show_level,show_origin",
     [

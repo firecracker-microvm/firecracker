@@ -13,7 +13,7 @@ import host_tools.drive as drive_tools
 from framework import utils, utils_wait
 from framework.artifacts import (
     ACPI_GUEST_KERNELS,
-    GUEST_KERNEL_DEFAULT,
+    GUEST_KERNELS_DEFAULT,
     pin_guest_kernel,
     pin_rootfs_mode,
 )
@@ -309,7 +309,7 @@ def test_device_reset(uvm, huge_pages):
     vm.ssh.check_output("umount /tmp")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_pmem_override_on_restore(uvm_configured, microvm_factory):
     """
     Test that we can restore a snapshot and point its pmem device to a
@@ -345,7 +345,7 @@ def test_pmem_override_on_restore(uvm_configured, microvm_factory):
     assert stdout == marker.decode()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_pmem_override_unknown_device(uvm_configured, microvm_factory):
     """
     Test that restoring a snapshot fails if a pmem override targets a pmem

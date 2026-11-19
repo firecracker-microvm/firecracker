@@ -14,7 +14,7 @@ import pytest
 from tenacity import Retrying, retry_if_exception_type, stop_after_delay, wait_fixed
 
 import host_tools.drive as drive_tools
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.defs import ARTIFACT_DIR
 from framework.enclave import DEFAULT_DMB_SIZE_MIB, write_eif
 from framework.guest_stats import MeminfoGuest
@@ -94,7 +94,7 @@ def uvm_booted(uvm_configured, cpu_overcommit, cpu_accounting, hotplug_mode):
     return uvm_configured
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_enclave_config_api(microvm_factory, guest_kernel):
     """Verify PUT /enclave is accepted pre-boot and returned by GET /enclave."""
     vm = microvm_factory.build(kernel=guest_kernel)
@@ -913,7 +913,7 @@ def test_enclave_numa_placement(uvm, layout, cpu_overcommit, cpu_accounting):
 
 
 @pytest.mark.repeat(3)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_enclave_create_vm_pending_signal(uvm):
     """NE_CREATE_VM2 must not fail the boot when a signal is pending.
 

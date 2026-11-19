@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel, pin_pci
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel, pin_pci
 from framework.utils import (
     get_stable_rss_mem,
     start_fast_page_fault_helper,
@@ -48,7 +48,7 @@ def get_page_fault_duration(vm):
     return wait_for_fast_page_fault_helper_output(vm.ssh)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("method", ["reporting", "hinting"])
 @pytest.mark.nonci
 def test_hinting_reporting_cpu(
@@ -121,7 +121,7 @@ def test_hinting_reporting_cpu(
             metrics.put_metric(f"cpu_utilization_{thread_name}", value, "Percent")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("sleep_duration", [0, 1, 5])
 @pytest.mark.nonci
 def test_hinting_fault_latency(

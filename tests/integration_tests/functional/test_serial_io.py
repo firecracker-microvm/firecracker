@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from framework import utils
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.microvm import Serial
 from framework.utils_cpu_templates import ALL_CPU_TEMPLATES, pin_cpu_template
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
@@ -23,7 +23,7 @@ PLATFORM = platform.machine()
 
 
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_serial_after_snapshot(uvm, microvm_factory):
     """
     Serial I/O after restoring from a snapshot.
@@ -66,7 +66,7 @@ def test_serial_after_snapshot(uvm, microvm_factory):
 
 # The VM can become unresponsive in the test due to the interrupt storm .
 @pytest.mark.flaky(reruns=2)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pin_vm_backend(VM_BACKEND_KVM)
 def test_serial_active_tx_snapshot(uvm, microvm_factory):
     """
@@ -153,7 +153,7 @@ KMSG_LINE_RE = re.compile(r"\[ *\d+\.\d+\] x+\r*\n")
 KMSG_MSG_LEN = 200
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 # KVM-only: exercises the emulated 8250 UART; enclaves use the info-page console.
 @pin_vm_backend(VM_BACKEND_KVM)
 def test_serial_input_during_console_printk(uvm):
@@ -335,7 +335,7 @@ REGISTER_FAILED_WARNING = "Failed to register serial input fd: event_manager: fa
 
 
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_no_serial_fd_error_when_daemonized(uvm):
     """
     Tests that when running firecracker daemonized, the serial device
@@ -375,7 +375,7 @@ def test_serial_file_output(uvm_any):
     assert b"hello" in uvm_any.serial_out_path.read_bytes()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_serial_rate_limiting(uvm):
     """Test that serial output is rate-limited when a rate limiter is configured."""
     microvm = uvm

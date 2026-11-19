@@ -124,15 +124,17 @@ def parse_vmlinux_name(name: str) -> tuple[str, bool, int] | None:
 
 
 def kernels(
-    glob, artifact_dir: Path = ARTIFACT_DIR, *, page_size: int = 4096
+    glob, artifact_dir: Path = ARTIFACT_DIR, *, page_size: int | None = None
 ) -> Iterator:
     """Yield artifact paths for guest kernels the suite supports.
 
     Supported means: a parseable ``vmlinux-<version>`` artifact, with a patch
     version, whose ``<major>.<minor>`` is in `SUPPORTED_KERNEL_VERSIONS` (and,
     for ``-no-acpi`` artifacts, in `NO_ACPI_KERNEL_VERSIONS`).
-    Select 4 KiB kernels by default; 64 KiB kernels are opt-in.
+    Select both page sizes on AArch64 and only 4 KiB elsewhere by default.
+    Pass `page_size` to restrict selection to one page size in bytes.
     """
+
     for kernel in sorted(artifact_dir.glob(glob)):
         parsed = parse_vmlinux_name(kernel.name)
         if parsed is None:
@@ -152,7 +154,9 @@ def kernels(
             raise ValueError(
                 f"Unsupported non-ACPI guest kernel version {version}: {kernel}"
             )
-        if kernel_page_size != page_size:
+        if kernel_page_size == 65536 and platform.machine() != "aarch64":
+            continue
+        if page_size is not None and kernel_page_size != page_size:
             continue
         yield kernel
 
@@ -181,9 +185,10 @@ def get_snapshot_dirs(*, all_artifacts=False):
 
 
 def kernel_params(
-    glob="vmlinux-*", select=kernels, artifact_dir=ARTIFACT_DIR, *, page_size=4096
+    glob="vmlinux-*", select=kernels, artifact_dir=ARTIFACT_DIR, *, page_size=None
 ) -> list:
     """Return supported kernels or a single None if no kernels are found"""
+
     return [
         pytest.param(kernel, id=kernel.pytest_id)
         for kernel in (
@@ -197,42 +202,52 @@ def kernel_params(
 # ids carry the kernel filename (e.g. "vmlinux-6.1.123") rather than "kernel0".
 ALL_GUEST_KERNELS = list(kernel_params("vmlinux-*"))
 ACPI_GUEST_KERNELS = [p for p in kernel_params("vmlinux-*") if "no-acpi" not in p.id]
-GUEST_KERNELS_5_10 = list(kernel_params("vmlinux-5.10*"))
-GUEST_KERNELS_6_1 = list(kernel_params("vmlinux-6.1*"))
+GUEST_KERNELS_5_10 = list(kernel_params("vmlinux-5.10.*"))
+GUEST_KERNELS_6_1 = list(kernel_params("vmlinux-6.1.*"))
 GUEST_KERNELS_6_1_DEBUG = list(
-    kernel_params("vmlinux-6.1*", artifact_dir=ARTIFACT_DIR / "debug")
+    kernel_params("vmlinux-6.1.*", artifact_dir=ARTIFACT_DIR / "debug")
 )
-# Additional ARM64 kernels for tests that explicitly cover 64 KiB pages.
+# ARM64-only catalogues for tests that specifically require 64 KiB pages.
 GUEST_KERNELS_64K = kernel_params(page_size=65536)
 GUEST_KERNELS_64K_DEBUG = kernel_params(
     artifact_dir=ARTIFACT_DIR / "debug", page_size=65536
 )
-# The single canonical kernel used when a test pins to one specific kernel
-# (e.g. tests of Firecracker functionality that don't depend on guest kernel).
-# Update here when the default version changes. Stored as a `pytest.param`
-# so the test id carries the kernel filename (e.g. "vmlinux-6.1.168").
-GUEST_KERNEL_DEFAULT = GUEST_KERNELS_6_1[0] if GUEST_KERNELS_6_1 else None
-GUEST_KERNEL_DEFAULT_DEBUG = (
-    GUEST_KERNELS_6_1_DEBUG[0] if GUEST_KERNELS_6_1_DEBUG else None
-)
+
+
+def _default_kernel_variants(catalogue):
+    """Return parameters for every page size of the first kernel release."""
+
+    kernel = catalogue[0].values[0]
+    if kernel is None:
+        return catalogue
+    return [param for param in catalogue if param.values[0].version == kernel.version]
+
+
+# Tests restricted to the default release still exercise both page sizes.
+GUEST_KERNELS_DEFAULT = _default_kernel_variants(GUEST_KERNELS_6_1)
+GUEST_KERNELS_DEFAULT_DEBUG = _default_kernel_variants(GUEST_KERNELS_6_1_DEBUG)
+# Retain single-kernel selections for callers that explicitly need one image.
+GUEST_KERNEL_DEFAULT = GUEST_KERNELS_DEFAULT[0]
+GUEST_KERNEL_DEFAULT_DEBUG = GUEST_KERNELS_DEFAULT_DEBUG[0]
 
 
 def pin_guest_kernel(kernels_or_param):
     """Convenience marker for pinning the `guest_kernel` dim.
 
     The default `guest_kernel` fixture parametrizes over ALL_GUEST_KERNELS;
-    use this helper to restrict to a single kernel or a smaller subset.
+    use this helper to restrict the kernel release or page sizes.
 
     Usage at module level:
         pytestmark = pin_guest_kernel(ACPI_GUEST_KERNELS)
 
     Usage at test level:
-        @pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+        @pin_guest_kernel(GUEST_KERNELS_DEFAULT)
         def test_foo(uvm): ...
 
     Accepts a kernel catalogue (e.g. ACPI_GUEST_KERNELS) or a single
     `pytest.param`.
     """
+
     # Wrap a single pytest.param into a list. A bare ParameterSet passed to
     # `parametrize` would be treated as a sequence of args and produce broken
     # parameterizations.

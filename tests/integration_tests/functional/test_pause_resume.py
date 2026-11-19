@@ -9,7 +9,7 @@ from subprocess import TimeoutExpired
 
 import pytest
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel, pin_pci
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel, pin_pci
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 # KVM-only: enclaves have no paused/resume lifecycle - the NE start ioctl
@@ -36,7 +36,7 @@ def verify_net_emulation_paused(metrics):
     print(net_metrics)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_pause_resume(uvm_configured):
     """
     Test scenario: boot/pause/resume.
@@ -87,7 +87,7 @@ def test_pause_resume(uvm_configured):
     microvm.kill()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_describe_instance(uvm_configured):
     """
     Test scenario: DescribeInstance different states.

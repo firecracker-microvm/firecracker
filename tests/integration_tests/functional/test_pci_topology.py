@@ -6,7 +6,7 @@ import pytest
 
 from framework.artifacts import (
     ACPI_GUEST_KERNELS,
-    GUEST_KERNEL_DEFAULT,
+    GUEST_KERNELS_DEFAULT,
     pin_guest_kernel,
     pin_hotplug_ports,
     pin_pci,
@@ -104,7 +104,7 @@ def test_root_ports_start_empty(microvm_factory, guest_kernel, rootfs):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_root_ports_exhaust_slots(microvm_factory, guest_kernel, rootfs):
     """
     Root ports take up root bus slots, so asking for every port leaves the

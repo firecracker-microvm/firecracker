@@ -12,7 +12,7 @@ from time import sleep
 
 import pytest
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel, pin_rootfs_mode
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel, pin_rootfs_mode
 from framework.http_api import Session
 from framework.utils_wait import wait_for_unix_socket_on_host
 
@@ -28,7 +28,7 @@ signum_str = {
 }
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize(
     "signum", [SIGBUS, SIGSEGV, SIGXFSZ, SIGXCPU, SIGPIPE, SIGHUP, SIGILL, SIGSYS]
 )
@@ -105,7 +105,7 @@ def test_sigpipe_from_log_write(microvm_factory, tmp_path):
         proc.wait()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pin_rootfs_mode("rw")
 def test_sigxfsz_handler(uvm):
     """
@@ -144,7 +144,7 @@ def test_sigxfsz_handler(uvm):
     assert metric_line["signals"]["sigxfsz"] == 1
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_handled_signals(uvm):
     """
     Test that handled signals don't kill the microVM.

@@ -8,7 +8,7 @@ import pytest
 
 import host_tools.cargo_build as host
 from framework import utils
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 pytestmark = pin_vm_backend(VM_BACKEND_KVM)
@@ -21,7 +21,7 @@ MIDR_EL1 = hex(0x603000000013C000)
     PLATFORM != "aarch64",
     reason="This is aarch64 specific test.",
 )
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_remove_regs(uvm_configured, microvm_factory):
     """
     This test verifies `remove-regs` method of `snapshot-editor`.
