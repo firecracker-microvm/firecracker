@@ -30,6 +30,7 @@ class CpuModel(str, Enum):
     ARM_NEOVERSE_V1 = "ARM_NEOVERSE_V1"
     ARM_NEOVERSE_V2 = "ARM_NEOVERSE_V2"
     ARM_NEOVERSE_V3 = "ARM_NEOVERSE_V3"
+    NVIDIA_OLYMPUS = "NVIDIA_OLYMPUS"
     INTEL_CASCADELAKE = "INTEL_CASCADELAKE"
     INTEL_ICELAKE = "INTEL_ICELAKE"
     INTEL_SAPPHIRE_RAPIDS = "INTEL_SAPPHIRE_RAPIDS"
@@ -46,12 +47,72 @@ CPU_DICT = {
     },
     CpuVendor.AMD: {"AMD EPYC 7R13": "AMD_MILAN", "AMD EPYC 9R14": "AMD_GENOA"},
     CpuVendor.ARM: {
-        "0xd0c": "ARM_NEOVERSE_N1",
-        "0xd40": "ARM_NEOVERSE_V1",
-        "0xd4f": "ARM_NEOVERSE_V2",
-        "0xd84": "ARM_NEOVERSE_V3",
+        (0x41, 0xD0C): "ARM_NEOVERSE_N1",
+        (0x41, 0xD40): "ARM_NEOVERSE_V1",
+        (0x41, 0xD4F): "ARM_NEOVERSE_V2",
+        (0x41, 0xD84): "ARM_NEOVERSE_V3",
+        (0x4E, 0x010): "NVIDIA_OLYMPUS",
     },
 }
+
+
+def parse_arm_cpu_model(cpuinfo: str) -> str:
+    """Return the CPU model from implementer and part fields in cpuinfo."""
+
+    implementers = {
+        int(value, 16)
+        for value in re.findall(
+            r"^CPU implementer\s*:\s*(0x[0-9a-fA-F]+)\s*$",
+            cpuinfo,
+            re.MULTILINE,
+        )
+    }
+    parts = {
+        int(value, 16)
+        for value in re.findall(
+            r"^CPU part\s*:\s*(0x[0-9a-fA-F]+)\s*$", cpuinfo, re.MULTILINE
+        )
+    }
+    if len(implementers) != 1 or len(parts) != 1:
+        return "Unknown"
+    key = (implementers.pop(), parts.pop())
+    return CPU_DICT[CpuVendor.ARM].get(key, "Unknown")
+
+
+OLYMPUS_HOST_ONLY_FEATURES = {
+    "paca",
+    "pacg",
+    "sve",
+    "sve2",
+    "sveaes",
+    "svebf16",
+    "svebitperm",
+    "svei8mm",
+    "svepmull",
+    "svesha3",
+    "svesm4",
+    "ls64",
+}
+
+
+def olympus_guest_cpu_features(kernel_version: tuple[int, ...]) -> set[str]:
+    """Return default Olympus guest features for a supported kernel release."""
+
+    features = set(
+        (
+            "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp "
+            "cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp "
+            "sha512 asimdfhm dit uscat ilrcpc flagm ssbs sb dcpodp flagm2 "
+            "frint i8mm bf16 dgh rng bti ecv afp"
+        ).split()
+    )
+    if kernel_version >= (5, 19):
+        features.add("wfxt")
+    if kernel_version >= (6, 18):
+        features.update(
+            ("fpmr lut faminmax f8cvt f8fma f8dp4 f8dp2 f8e4m3 f8e5m2").split()
+        )
+    return features
 
 
 def get_cpu_vendor():
@@ -68,7 +129,7 @@ def get_cpu_vendor():
 def get_cpu_model_name():
     """Return the CPU model name."""
     if platform.machine() == "aarch64":
-        _, stdout, _ = check_output("cat /proc/cpuinfo | grep 'CPU part' | uniq")
+        return parse_arm_cpu_model(check_output("cat /proc/cpuinfo").stdout)
     else:
         _, stdout, _ = check_output("cat /proc/cpuinfo | grep 'model name' | uniq")
     info = stdout.strip().split(sep=":")
@@ -76,7 +137,7 @@ def get_cpu_model_name():
     raw_cpu_model = info[1].strip()
     if platform.machine() == "x86_64":
         return raw_cpu_model
-    return CPU_DICT[CpuVendor.ARM].get(raw_cpu_model, "Unknown")
+    return "Unknown"
 
 
 def get_cpu_codename(default="Unknown"):
