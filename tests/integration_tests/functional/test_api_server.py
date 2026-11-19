@@ -4,11 +4,11 @@
 
 import socket
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.utils import check_output
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_socket_in_use(uvm):
     """
     Test error message when api socket is already in use.

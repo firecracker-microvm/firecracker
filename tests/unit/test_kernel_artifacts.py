@@ -4,8 +4,11 @@
 """Check kernel discovery without loading privileged integration fixtures."""
 
 import importlib.util
+import os
+import subprocess
 import sys
 import tempfile
+import textwrap
 import types
 import unittest
 from pathlib import Path
@@ -35,7 +38,7 @@ def load_artifacts(directory, arch="aarch64"):
 
 
 class KernelArtifactsTests(unittest.TestCase):
-    """Keep additional kernels separate from the default test matrix."""
+    """Check page-size coverage and architecture-specific kernel selection."""
 
     def setUp(self):
         """Create temporary kernel artefacts and load their catalogues."""
@@ -64,19 +67,56 @@ class KernelArtifactsTests(unittest.TestCase):
             (self.root / name).touch()
         self.artifacts = load_artifacts(self.root)
 
-    def test_default_catalogues_remain_4k(self):
-        """Keep 64 KiB kernels out of the default 4 KiB catalogues."""
+    def test_aarch64_catalogues_include_both_page_sizes(self):
+        """Include available 4 KiB and 64 KiB kernels in shared catalogues."""
 
         for catalogue in (
             self.artifacts.ALL_GUEST_KERNELS,
             self.artifacts.ACPI_GUEST_KERNELS,
             self.artifacts.GUEST_KERNELS_6_1,
             self.artifacts.GUEST_KERNELS_6_1_DEBUG,
+            self.artifacts.GUEST_KERNELS_DEFAULT,
+            self.artifacts.GUEST_KERNELS_DEFAULT_DEBUG,
         ):
-            with self.subTest(catalogue=catalogue):
-                self.assertTrue(catalogue)
-                self.assertTrue(all(p.values[0].page_size == 4096 for p in catalogue))
+            self.assertEqual(
+                {param.values[0].page_size for param in catalogue},
+                {4096, 65536},
+            )
         self.assertEqual(self.artifacts.GUEST_KERNEL_DEFAULT.id, "vmlinux-6.1.168")
+
+    def test_x86_catalogues_remain_4k(self):
+        """Ignore staged ARM64 kernels when collecting tests on x86_64."""
+
+        module = load_artifacts(self.root, arch="x86_64")
+        self.assertEqual(len(module.ALL_GUEST_KERNELS), 3)
+        self.assertEqual(len(module.ACPI_GUEST_KERNELS), 2)
+        for catalogue in (
+            module.ALL_GUEST_KERNELS,
+            module.ACPI_GUEST_KERNELS,
+            module.GUEST_KERNELS_6_1,
+            module.GUEST_KERNELS_6_1_DEBUG,
+            module.GUEST_KERNELS_DEFAULT,
+            module.GUEST_KERNELS_DEFAULT_DEBUG,
+        ):
+            self.assertEqual({param.values[0].page_size for param in catalogue}, {4096})
+        self.assertEqual(len(module.GUEST_KERNELS_DEFAULT), 1)
+        self.assertIsNone(module.GUEST_KERNELS_64K[0].values[0])
+        self.assertIsNone(module.GUEST_KERNELS_64K_DEBUG[0].values[0])
+
+    def test_explicit_page_size_filter(self):
+        """Allow callers to request either page size without extra variants."""
+
+        with patch.object(self.artifacts.platform, "machine", return_value="aarch64"):
+            for page_size, expected_count in ((4096, 3), (65536, 2)):
+                with self.subTest(page_size=page_size):
+                    params = self.artifacts.kernel_params(
+                        artifact_dir=self.root, page_size=page_size
+                    )
+                    self.assertEqual(len(params), expected_count)
+                    self.assertEqual(
+                        {param.values[0].page_size for param in params},
+                        {page_size},
+                    )
 
     def test_64k_catalogues_and_metadata(self):
         """Check normal and debug 64 KiB catalogues and kernel metadata."""
@@ -143,28 +183,154 @@ class KernelArtifactsTests(unittest.TestCase):
             path.unlink()
         module = load_artifacts(self.root)
         self.assertEqual(len(module.ALL_GUEST_KERNELS), 3)
+        self.assertEqual(len(module.GUEST_KERNELS_DEFAULT), 1)
+        self.assertEqual(len(module.GUEST_KERNELS_DEFAULT_DEBUG), 1)
         self.assertIsNone(module.GUEST_KERNELS_64K[0].values[0])
         self.assertIsNone(module.GUEST_KERNELS_64K_DEBUG[0].values[0])
 
     def test_default_catalogues(self):
         """Check the default catalogues and supported kernel metadata."""
 
-        self.assertEqual(len(self.artifacts.ALL_GUEST_KERNELS), 3)
-        self.assertEqual(len(self.artifacts.ACPI_GUEST_KERNELS), 2)
+        self.assertEqual(len(self.artifacts.ALL_GUEST_KERNELS), 5)
+        self.assertEqual(len(self.artifacts.ACPI_GUEST_KERNELS), 4)
+        self.assertEqual(len(self.artifacts.GUEST_KERNELS_5_10), 1)
         for catalogue, debug in (
             (self.artifacts.GUEST_KERNELS_6_1, False),
             (self.artifacts.GUEST_KERNELS_6_1_DEBUG, True),
+            (self.artifacts.GUEST_KERNELS_DEFAULT, False),
+            (self.artifacts.GUEST_KERNELS_DEFAULT_DEBUG, True),
         ):
             self.assertEqual(len(catalogue), 2)
             for param in catalogue:
                 kernel = param.values[0]
+                self.assertEqual(kernel.version, "6.1.168")
                 self.assertEqual(kernel.debug, debug)
                 self.assertTrue(kernel.acpi)
                 self.assertEqual(kernel.efi_image, kernel.vmlinux)
-                self.assertEqual(kernel.pytest_id, f"vmlinux-{kernel.version}")
+                suffix = "-64k" if kernel.page_size == 65536 else ""
+                self.assertEqual(kernel.pytest_id, f"vmlinux-{kernel.version}{suffix}")
                 major_minor = ".".join(kernel.version.split(".")[:2])
-                self.assertEqual(kernel.metric_id, f"linux-{major_minor}")
+                self.assertEqual(kernel.metric_id, f"linux-{major_minor}{suffix}")
         self.assertEqual(self.artifacts.GUEST_KERNEL_DEFAULT.id, "vmlinux-6.1.168")
+
+    def test_default_release_does_not_expand_to_other_patch_versions(self):
+        """Keep default-release tests on one release with both page sizes."""
+
+        for name in ("vmlinux-6.1.169", "vmlinux-6.1.169-64k"):
+            (self.root / name).touch()
+        module = load_artifacts(self.root)
+        self.assertEqual(len(module.GUEST_KERNELS_6_1), 4)
+        self.assertEqual(
+            [param.id for param in module.GUEST_KERNELS_DEFAULT],
+            ["vmlinux-6.1.168", "vmlinux-6.1.168-64k"],
+        )
+
+    def test_missing_kernels_preserve_failure_parameters(self):
+        """Keep a visible missing-kernel case instead of collecting no tests."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            module = load_artifacts(Path(directory))
+        for catalogue in (
+            module.ALL_GUEST_KERNELS,
+            module.ACPI_GUEST_KERNELS,
+            module.GUEST_KERNELS_DEFAULT,
+            module.GUEST_KERNELS_DEFAULT_DEBUG,
+        ):
+            self.assertEqual(len(catalogue), 1)
+            self.assertIsNone(catalogue[0].values[0])
+            self.assertEqual(catalogue[0].id, "no-kernel-found")
+
+    def test_pytest_collects_both_page_sizes(self):
+        """Collect defaults, module pins and function pins through real pytest."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            test_path = Path(directory) / "test_selection.py"
+            test_path.write_text(textwrap.dedent(f'''\
+                    import pytest
+                    from pathlib import Path
+                    from test_kernel_artifacts import load_artifacts
+
+                    artifacts = load_artifacts(Path({str(self.root)!r}))
+
+                    @pytest.fixture(params=artifacts.ALL_GUEST_KERNELS)
+                    def guest_kernel(request):
+                        """Return the selected guest kernel."""
+
+                        return request.param
+
+                    def test_unpinned(guest_kernel):
+                        """Use the shared default fixture catalogue."""
+
+                        assert guest_kernel is not None
+
+                    class TestModuleSelection:
+                        """Use the same pytestmark syntax as test modules."""
+
+                        pytestmark = artifacts.pin_guest_kernel(
+                            artifacts.ACPI_GUEST_KERNELS
+                        )
+
+                        def test_acpi(self, guest_kernel):
+                            """Use both page sizes with ACPI."""
+
+                            assert guest_kernel.acpi
+
+                    @artifacts.pin_guest_kernel(artifacts.GUEST_KERNELS_DEFAULT)
+                    def test_default_release(guest_kernel):
+                        """Use both page sizes of the default release."""
+
+                        assert guest_kernel.version == "6.1.168"
+                    '''))
+            module_path = Path(directory) / "test_module_selection.py"
+            module_path.write_text(textwrap.dedent('''\
+                    from test_selection import artifacts, guest_kernel
+
+                    pytestmark = artifacts.pin_guest_kernel(
+                        artifacts.GUEST_KERNELS_DEFAULT_DEBUG
+                    )
+
+                    def test_debug_default(guest_kernel):
+                        """Use both debug page sizes via a module marker."""
+
+                        assert guest_kernel.debug
+                    '''))
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-c",
+                    os.devnull,
+                    "--confcutdir",
+                    directory,
+                    "--collect-only",
+                    "-q",
+                    str(test_path),
+                    str(module_path),
+                ],
+                cwd=directory,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": str(Path(__file__).resolve().parent),
+                    "PYTEST_ADDOPTS": "",
+                    "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                },
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        node_ids = [line for line in result.stdout.splitlines() if "::test_" in line]
+        self.assertEqual(len(node_ids), 13, result.stdout)
+        self.assertEqual(sum("64k" in node_id for node_id in node_ids), 6)
+        for test_name, count in (
+            ("test_unpinned[", 5),
+            ("test_acpi[", 4),
+            ("test_default_release[", 2),
+            ("test_debug_default[", 2),
+        ):
+            self.assertEqual(sum(test_name in node_id for node_id in node_ids), count)
 
     def test_unsupported_versions_fail(self):
         """Reject unsupported versions and no-ACPI kernel combinations."""

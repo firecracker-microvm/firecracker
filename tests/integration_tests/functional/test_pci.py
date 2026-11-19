@@ -5,7 +5,7 @@
 import host_tools.drive as drive_tools
 from framework.artifacts import (
     ACPI_GUEST_KERNELS,
-    GUEST_KERNEL_DEFAULT,
+    GUEST_KERNELS_DEFAULT,
     pin_guest_kernel,
     pin_pci,
 )
@@ -215,7 +215,7 @@ def _reprogram_bar(vm, slot, base):
 
 
 @pin_pci(True)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_bar_relocation(uvm_configured, devmem_bin):
     """
     Test that reprogramming a virtio-pci BAR relocates the device's mmio
@@ -264,7 +264,7 @@ def test_bar_relocation(uvm_configured, devmem_bin):
 
 
 @pin_pci(True)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_bar_relocation_refused(uvm_configured, devmem_bin):
     """
     Test that Firecracker refuses to relocate a BAR outside the 32-bit MMIO
@@ -291,7 +291,7 @@ def test_bar_relocation_refused(uvm_configured, devmem_bin):
 
 
 @pin_pci(True)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_bar_relocation_snapshot(uvm_configured, microvm_factory, devmem_bin):
     """
     Test that a relocated BAR survives a snapshot/restore cycle.

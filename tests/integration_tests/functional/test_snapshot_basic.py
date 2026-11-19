@@ -23,7 +23,7 @@ import host_tools.cargo_build as host
 import host_tools.drive as drive_tools
 import host_tools.network as net_tools
 from framework import utils
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel, pin_rootfs_mode
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel, pin_rootfs_mode
 from framework.microvm import SnapshotType
 from framework.properties import global_props
 from framework.utils import check_filesystem, check_output
@@ -68,7 +68,7 @@ def _get_guest_drive_size(ssh_connection, guest_dev_name="/dev/vdb"):
     return lines[1].strip()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("resume_at_restore", [True, False])
 @pytest.mark.parametrize(
     "huge_pages",
@@ -98,7 +98,7 @@ def test_resume(uvm_configured, microvm_factory, resume_at_restore, huge_pages):
     restored_vm.ssh.check_output("true")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize(
     ("huge_pages", "restore_huge_pages"),
     [
@@ -132,7 +132,7 @@ def test_snapshot_huge_pages_override(
     restored_vm.ssh.check_output("true")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_sync_snapshot_files(uvm_configured, microvm_factory):
     """Tests that the `sync_snapshot_files` option does not change the snapshot contents.
 
@@ -184,7 +184,7 @@ def test_sync_snapshot_files(uvm_configured, microvm_factory):
         restored_vm.kill()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_snapshot_current_version(uvm_configured):
     """Tests taking a snapshot at the version specified in Cargo.toml
 
@@ -287,7 +287,7 @@ def test_cycled_snapshot_restore(
         check_filesystem(microvm.ssh, "squashfs", "/dev/vda")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_patch_drive_snapshot(uvm_configured, microvm_factory, io_engine):
     """
     Test that a patched drive is correctly used by guests loaded from snapshot.
@@ -331,7 +331,7 @@ def test_patch_drive_snapshot(uvm_configured, microvm_factory, io_engine):
     assert guest_drive_size == str(scratch_disk2.size())
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_load_snapshot_failure_handling(uvm):
     """
     Test error case of loading empty snapshot files.
@@ -393,7 +393,7 @@ def test_cmp_full_and_first_diff_mem(uvm):
     assert filecmp.cmp(full_snapshot.mem, diff_snapshot.mem, shallow=False)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_negative_postload_api(uvm, microvm_factory):
     """
     Test APIs fail after loading from snapshot.
@@ -419,7 +419,7 @@ def test_negative_postload_api(uvm, microvm_factory):
         microvm.basic_config()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pin_rootfs_mode("rw")
 def test_negative_snapshot_permissions(uvm, microvm_factory):
     """
@@ -492,7 +492,7 @@ def test_negative_snapshot_permissions(uvm, microvm_factory):
     microvm.mark_killed()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_negative_snapshot_create(uvm_configured):
     """
     Test create snapshot before pause.
@@ -506,7 +506,7 @@ def test_negative_snapshot_create(uvm_configured):
         )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_create_large_diff_snapshot(uvm):
     """
     Create large diff snapshot seccomp regression test.
@@ -666,7 +666,7 @@ def test_restore_mem_file_on_too_small_block_device(uvm, microvm_factory):
         check_output(f"losetup --detach {loop_device}")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_vmgenid(uvm, microvm_factory, snapshot_type):
     """
     Test VMGenID device upon snapshot resume
@@ -697,7 +697,7 @@ def test_vmgenid(uvm, microvm_factory, snapshot_type):
     ),
     reason="This test requires aarch64 and either kernel 6.4+ or Amazon Linux",
 )
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_physical_counter_reset_aarch64(uvm_configured):
     """
     Test that the guest's physical counter (CNTPCT_EL0) is reset on VM boot.
@@ -769,7 +769,7 @@ def test_physical_counter_reset_aarch64(uvm_configured):
     assert counters[virtual_id] < max_ticks
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_snapshot_rename_interface(uvm_configured, microvm_factory):
     """
     Test that we can restore a snapshot and point its interface to a
@@ -796,7 +796,7 @@ def test_snapshot_rename_interface(uvm_configured, microvm_factory):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_snapshot_rename_vsock(
     uvm_configured,
     microvm_factory,
@@ -819,7 +819,7 @@ def test_snapshot_rename_vsock(
     restored_vm.restore_from_snapshot(snapshot, vsock_override="/v.sock2", resume=True)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_snapshot_override_drives(uvm_configured, microvm_factory):
     """
     Test that we can restore a snapshot and point each of its drives to a
@@ -859,7 +859,7 @@ def test_snapshot_override_drives(uvm_configured, microvm_factory):
     assert stdout == marker.decode()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_snapshot_override_unknown_drive(uvm_configured, microvm_factory):
     """
     Test that restoring a snapshot fails if a drive override targets a drive

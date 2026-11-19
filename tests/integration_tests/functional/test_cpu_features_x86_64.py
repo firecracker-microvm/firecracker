@@ -20,8 +20,8 @@ import pytest
 import framework.utils_cpuid as cpuid_utils
 from framework import utils
 from framework.artifacts import (
-    GUEST_KERNEL_DEFAULT,
     GUEST_KERNELS_6_1,
+    GUEST_KERNELS_DEFAULT,
     pin_guest_kernel,
     pin_pci,
 )
@@ -418,7 +418,7 @@ def _get_cpuid_register(leaf, register):
     cpuid_utils.get_cpu_vendor() != cpuid_utils.CpuVendor.INTEL,
     reason="IA32_ARCH_CAPABILITIES is not exposed to AMD guests",
 )
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_cpu_template_msr_passthrough(
     msr_reader_bin,
     microvm_factory,
@@ -1470,7 +1470,7 @@ def test_intel_amx_reported_on_sapphire_rapids(microvm_factory, guest_kernel, ro
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_waitpkg_inaccessibility(uvm_configured, waitpkg_bin):
     """
     Verifies that attempting to use WAITPKG (UMONITOR / UMWAIT instructions)

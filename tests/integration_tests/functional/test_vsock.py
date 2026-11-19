@@ -28,7 +28,7 @@ from tenacity import Retrying, stop_after_delay, wait_fixed
 
 from framework.artifacts import (
     ACPI_GUEST_KERNELS,
-    GUEST_KERNEL_DEFAULT,
+    GUEST_KERNELS_DEFAULT,
     pin_guest_kernel,
 )
 from framework.utils_vsock import (
@@ -636,7 +636,7 @@ def test_vsock_post_restore_connect_storm(
 
 
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_snapshot_restore_with_inflight_vsock_tx(
     vsock_uvm, bin_vsock_path, tmp_path, microvm_factory
 ):

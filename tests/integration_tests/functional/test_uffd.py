@@ -8,7 +8,7 @@ import re
 import pytest
 import requests
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.utils import Timeout, check_output
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
@@ -39,7 +39,7 @@ def snapshot_fxt(microvm_factory, vm_backend, guest_kernel, rootfs):
     yield snapshot
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_bad_socket_path(uvm, snapshot):
     """
     Test error scenario when socket path does not exist.
@@ -62,7 +62,7 @@ def test_bad_socket_path(uvm, snapshot):
     vm.mark_killed()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_unbinded_socket(uvm, snapshot):
     """
     Test error scenario when PF handler has not yet called bind on socket.
@@ -89,7 +89,7 @@ def test_unbinded_socket(uvm, snapshot):
     vm.mark_killed()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_valid_handler(uvm, snapshot):
     """
     Test valid uffd handler scenario.
@@ -112,7 +112,7 @@ def test_valid_handler(uvm, snapshot):
     vm.ssh.check_output("true")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_malicious_handler(uvm, snapshot):
     """
     Test malicious uffd handler scenario.

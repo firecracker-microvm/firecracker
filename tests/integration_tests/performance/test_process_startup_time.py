@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from host_tools.cargo_build import run_seccompiler_bin
 
 ITERATIONS = 100
@@ -17,7 +17,7 @@ ITERATIONS = 100
 # cgroup, set its limits and move into it.
 CGROUPS_V2 = ["memory.max=1073741824", "cpu.weight=100"]
 
-pytestmark = pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+pytestmark = pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 
 
 @pytest.mark.nonci

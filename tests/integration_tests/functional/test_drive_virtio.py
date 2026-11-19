@@ -8,7 +8,7 @@ import pytest
 
 import host_tools.drive as drive_tools
 from framework import utils
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel, pin_rootfs_mode
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel, pin_rootfs_mode
 from framework.utils_drive import partuuid_and_disk_path
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
@@ -346,7 +346,7 @@ def test_no_flush(uvm, io_engine, num_queues):
     assert fc_metrics["block"]["flush_count"] == 0
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_discard(uvm, num_queues):
     """
     Verify discard is advertised and punches holes in a file-backed drive.
@@ -388,7 +388,7 @@ def test_discard(uvm, num_queues):
     assert blocks_after < blocks_before
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pin_rootfs_mode("rw")
 def test_flush(uvm, io_engine, num_queues):
     """

@@ -12,7 +12,7 @@ import pytest
 from tenacity import Retrying, retry_if_exception_type, stop_after_delay, wait_fixed
 
 import host_tools.drive as drive_tools
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.microvm import Microvm, SnapshotType
 from framework.utils import (
     start_fast_page_fault_helper,
@@ -27,7 +27,7 @@ ITERATIONS = 30
 POPULATION_ITERATIONS = 15
 
 pytestmark = [
-    pin_guest_kernel(GUEST_KERNEL_DEFAULT),
+    pin_guest_kernel(GUEST_KERNELS_DEFAULT),
     pin_vm_backend(VM_BACKEND_KVM),
 ]
 
@@ -118,7 +118,7 @@ def test_restore_latency(
     which resembles firecracker production setups. Also contains a test case for restoring a snapshot will all devices
     attached to it.
 
-    We only test a single guest kernel, as the guest kernel does not "participate" in snapshot restore.
+    Use the default kernel release with each available base page size.
     """
     vm = test_setup.boot_vm(microvm_factory, guest_kernel, rootfs, pci_enabled)
 

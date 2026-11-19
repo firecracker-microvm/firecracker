@@ -121,9 +121,12 @@ usual 4 KiB kernels are still built when building all kernels.
 Integration tests can select these images using
 `@pin_guest_kernel(GUEST_KERNELS_64K)` from `framework.artifacts`, or use
 `GUEST_KERNELS_64K_DEBUG` when debug information is needed. The `GuestKernel`
-object exposes `page_size` in bytes. The default test catalogues continue to
-select only 4 KiB kernels. Tests using the additional variants must be limited
-to aarch64. These test artefacts do not extend the supported configurations in
+object exposes `page_size` in bytes. The default test catalogues include both
+4 KiB and 64 KiB kernels on aarch64, and only 4 KiB kernels on x86_64. Tests
+pinned to `GUEST_KERNELS_DEFAULT` or `GUEST_KERNELS_DEFAULT_DEBUG` select both
+available page sizes of the default kernel release. Version-specific and ACPI
+catalogues retain those restrictions while including both page sizes. These
+test artefacts do not extend the supported configurations in
 the [kernel support policy](kernel-policy.md).
 
 After these artefacts are published to the CI bucket, the existing

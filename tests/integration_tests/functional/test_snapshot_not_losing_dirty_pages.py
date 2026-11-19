@@ -8,7 +8,7 @@ from pathlib import Path
 import psutil
 import pytest
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.microvm import SnapshotType
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
@@ -30,7 +30,7 @@ def mount_tmpfs_small(worker_id):
         mnt_path.rmdir()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("failed_snapshot_type", [SnapshotType.DIFF, SnapshotType.FULL])
 def test_diff_snapshot_works_after_error(
     microvm_factory, guest_kernel, rootfs, mount_tmpfs_small, failed_snapshot_type

@@ -5,7 +5,7 @@
 import pytest
 
 from framework import utils, utils_wait
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from host_tools import cpu_load
 
 # The iperf version to run this tests with
@@ -48,7 +48,7 @@ RATE_LIMITER_WITH_BURST = {
 MAX_RELATIVE_KBPS_CHANGE = 0.1
 MAX_TIME_DIFF = 25
 
-pytestmark = pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+pytestmark = pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 
 
 # Assumes it can do a fixed amount of work in a fixed time.

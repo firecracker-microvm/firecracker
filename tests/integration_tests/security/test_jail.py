@@ -14,7 +14,7 @@ import pytest
 import requests
 import urllib3
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.defs import FC_BINARY_NAME
 from framework.jailer import JailerContext
 from framework.kvm import default_boot_args
@@ -55,7 +55,7 @@ def check_stats(filepath, stats, uid, gid):
     assert st.st_mode ^ stats == 0
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_empty_jailer_id(uvm):
     """
     Test that the jailer ID cannot be empty.
@@ -78,7 +78,7 @@ def test_empty_jailer_id(uvm):
         test_microvm.spawn()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_exec_file_not_exist(uvm, tmp_path):
     """
     Test the jailer option `--exec-file`
@@ -112,7 +112,7 @@ def test_exec_file_not_exist(uvm, tmp_path):
         test_microvm.spawn()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_exec_destination_path_is_symlink(uvm):
     """
     Test the jailer correctly refuses to copy binary into symlink
@@ -132,7 +132,7 @@ def test_exec_destination_path_is_symlink(uvm):
         test_microvm.spawn()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_exec_destination_path_is_hardlink(uvm):
     """
     Test the jailer correctly refuses to copy binary into hardlink
@@ -152,7 +152,7 @@ def test_exec_destination_path_is_hardlink(uvm):
         test_microvm.spawn()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_default_chroot_hierarchy(uvm):
     """
     Test the folder hierarchy created by default by the jailer.
@@ -207,7 +207,7 @@ def test_default_chroot_hierarchy(uvm):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_arbitrary_usocket_location(uvm):
     """
     Test arbitrary location scenario for the api socket.
@@ -225,7 +225,7 @@ def test_arbitrary_usocket_location(uvm):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_jailer_bind_mount_propagation(uvm):
     """
     Test that host bind-mounts inside the chroot propagate into the jail.
@@ -394,7 +394,7 @@ def check_limits(pid, no_file, fsize):
     assert hard == fsize
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_cgroups(uvm, cgroups_info):
     """
     Test the cgroups are correctly set by the jailer.
@@ -423,7 +423,7 @@ def test_cgroups(uvm, cgroups_info):
         check_cgroups_v2(test_microvm)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_cgroups_custom_parent(uvm, cgroups_info):
     """
     Test cgroups when a custom parent cgroup is used.
@@ -456,7 +456,7 @@ def test_cgroups_custom_parent(uvm, cgroups_info):
         check_cgroups_v2(test_microvm)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_node_cgroups(uvm, cgroups_info):
     """
     Test the numa node cgroups are correctly set by the jailer.
@@ -478,7 +478,7 @@ def test_node_cgroups(uvm, cgroups_info):
         check_cgroups_v2(test_microvm)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_cgroups_without_numa(uvm, cgroups_info):
     """
     Test the cgroups are correctly set by the jailer, without numa assignment.
@@ -498,7 +498,7 @@ def test_cgroups_without_numa(uvm, cgroups_info):
         check_cgroups_v2(test_microvm)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_v1_default_cgroups(uvm, cgroups_info):
     """
     Test if the jailer is using cgroup-v1 by default.
@@ -511,7 +511,7 @@ def test_v1_default_cgroups(uvm, cgroups_info):
     check_cgroups_v1(test_microvm.jailer.cgroups, test_microvm.jailer.jailer_id)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize(
     "parent_exists,domain_controller_in_subtree",
     [(True, False), (True, True), (False, None)],
@@ -578,7 +578,7 @@ def test_cgroups_parent_cgroup_but_no_cgroup(
         assert not cg_parent.exists()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_args_default_resource_limits(uvm):
     """
     Test the default resource limits are correctly set by the jailer.
@@ -602,7 +602,7 @@ def test_args_default_resource_limits(uvm):
     assert hard == -1
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_args_resource_limits(uvm):
     """
     Test the resource limits are correctly set by the jailer.
@@ -618,7 +618,7 @@ def test_args_resource_limits(uvm):
     check_limits(pid, NOFILE, FSIZE)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 # The jailer limit under test doesn't depend on the backend, and 128 MiB is
 # below the enclave memory floor.
 @pin_vm_backend(VM_BACKEND_KVM)
@@ -639,7 +639,7 @@ def test_positive_file_size_limit(uvm):
     test_microvm.start()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 # Enclave VMs cannot be paused or snapshotted.
 @pin_vm_backend(VM_BACKEND_KVM)
 def test_negative_file_size_limit(uvm):
@@ -677,7 +677,7 @@ def test_negative_file_size_limit(uvm):
         assert False, "Negative test failed"
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_negative_no_file_limit(uvm):
     """
     Test microVM is killed when exceeding `no-file` limit.
@@ -696,7 +696,7 @@ def test_negative_no_file_limit(uvm):
         assert False, "Negative test failed"
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_new_pid_ns_resource_limits(uvm):
     """
     Test that Firecracker process inherits jailer resource limits.
@@ -712,7 +712,7 @@ def test_new_pid_ns_resource_limits(uvm):
     check_limits(fc_pid, NOFILE, FSIZE)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_new_pid_namespace(uvm):
     """
     Test that Firecracker is spawned in a new PID namespace if requested.
@@ -744,7 +744,7 @@ def test_new_pid_namespace(uvm):
     assert int(nstgid_list[0]) == fc_pid
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize(
     "daemonize",
     [True, False],
@@ -773,7 +773,7 @@ def test_firecracker_kill_by_pid(uvm, daemonize, new_pid_ns):
     microvm.kill()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_cgroupsv2_written_only_once(uvm, cgroups_info):
     """
     Test that we only write to cgroup.procs once when using CgroupsV2

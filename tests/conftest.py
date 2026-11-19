@@ -793,14 +793,16 @@ def vm_backend(request, record_property):
 def guest_kernel(request, record_property):
     """Logical guest kernel variant.
 
-    Default: parametrized over every supported kernel, so every test that
+    Default: parametrized over every available kernel for this architecture,
+    including both 4 KiB and 64 KiB variants on AArch64. Every test that
     requests this fixture (directly or via `uvm` etc.) runs once per kernel.
 
     Override with `@pin_guest_kernel(<catalogue or pytest.param>)` (from
-    `framework.artifacts`) to restrict to one kernel or a smaller subset —
-    e.g. for tests of Firecracker functionality that don't depend on the
-    guest kernel, use `@pin_guest_kernel(GUEST_KERNEL_DEFAULT)`.
+    `framework.artifacts`) to restrict to one kernel or a smaller subset.
+    Use `@pin_guest_kernel(GUEST_KERNELS_DEFAULT)` to select both page sizes
+    of the default kernel release on AArch64, or only 4 KiB on x86_64.
     """
+
     kernel = request.param
     if kernel is None:
         pytest.fail(f"No kernel artifacts found in {ARTIFACT_DIR}")
