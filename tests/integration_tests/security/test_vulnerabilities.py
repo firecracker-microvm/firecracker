@@ -19,6 +19,7 @@ from framework.artifacts import pin_pci
 from framework.microvm import MicroVMFactory
 from framework.properties import global_props
 from framework.utils_cpu_templates import ALL_CPU_TEMPLATES, pin_cpu_template
+from framework.utils_cpuid import CpuModel
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 from framework.vm_lifecycle import VmLifecycle
 
@@ -368,7 +369,14 @@ def test_spectre_meltdown_checker_on_guest(
 # erratum itself, while still seeing SSBS hardware support via the ID
 # registers KVM exposes.
 @pytest.mark.skipif(
-    global_props.cpu_architecture != "aarch64", reason="Only run in aarch64"
+    global_props.cpu_model
+    not in {
+        CpuModel.ARM_NEOVERSE_N1,
+        CpuModel.ARM_NEOVERSE_V1,
+        CpuModel.ARM_NEOVERSE_V2,
+        CpuModel.ARM_NEOVERSE_V3,
+    },
+    reason="SSBS erratum 3194386 test requires a supported Neoverse CPU",
 )
 def test_spec_store_bypass_mitigated(uvm_booted):
     """Check the guest kernel applies the SSBS erratum 3194386 workaround."""

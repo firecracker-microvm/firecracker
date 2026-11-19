@@ -6,7 +6,11 @@ import pytest
 
 from framework.properties import global_props
 from framework.utils_cpu_templates import ALL_CPU_TEMPLATES, pin_cpu_template
-from framework.utils_cpuid import CPU_FEATURES_CMD, CpuModel
+from framework.utils_cpuid import (
+    CPU_FEATURES_CMD,
+    CpuModel,
+    olympus_guest_cpu_features,
+)
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 pytestmark = [
@@ -67,6 +71,8 @@ def test_guest_cpu_features(uvm_any):
             expected_cpu_features = G5_FEATS
         case CpuModel.ARM_NEOVERSE_V3, "AARCH64_WITH_SVE_AND_PAC":
             expected_cpu_features = G5_FEATS | G5_SVE_AND_PAC
+        case CpuModel.NVIDIA_OLYMPUS, "None":
+            expected_cpu_features = olympus_guest_cpu_features(vm.guest_kernel_version)
 
     if (
         global_props.cpu_model == CpuModel.ARM_NEOVERSE_V3
