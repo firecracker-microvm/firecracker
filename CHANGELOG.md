@@ -278,6 +278,11 @@ and this project adheres to
   failure when creating a snapshot or dumping the CPU configuration on x86_64 if
   Firecracker needed to read 256 or more model-specific registers.
 
+- [#6477](https://github.com/firecracker-microvm/firecracker/pull/6477): Fixed
+  missing MSRs in snapshots of restored x86_64 microVMs. Firecracker previously
+  saved only MSRs from its filtered KVM list, which could drop MSRs set by a CPU
+  template or required by the guest CPUID.
+
 ## [1.18.0]
 
 ### Added
