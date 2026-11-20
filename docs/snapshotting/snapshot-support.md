@@ -721,6 +721,17 @@ notified about changes through an event loop.
 For reference, the C code used in our tests is available
 [here](https://github.com/firecracker-microvm/firecracker/blob/main/tests/host_tools/vmclock.c).
 
+On AArch64, newly created VMs reserve a 64 KiB-aligned, 64 KiB VMClock region.
+This allows Linux guests with 4 KiB, 16 KiB or 64 KiB pages to expose
+`/dev/vmclock0`. The guest kernel must enable `CONFIG_PTP_1588_CLOCK_VMCLOCK`
+and support the device discovery method used to boot it. Direct Arm boot uses
+the device tree and requires a VMClock driver with `amazon,vmclock` device-tree
+support; older drivers support only ACPI discovery.
+
+Snapshots retain their original VMClock address and region size. Restoring an
+older snapshot with a 4 KiB region does not enlarge it. On x86_64, new VMClock
+regions remain 4 KiB.
+
 > [!IMPORTANT]
 >
 > Support for `vm_generation_counter` and `poll()` is implemented in Linux

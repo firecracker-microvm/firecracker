@@ -20,7 +20,7 @@ use crate::arch::{
 };
 use crate::device_manager::DeviceManager;
 use crate::device_manager::mmio::MMIODeviceInfo;
-use crate::devices::acpi::vmclock::{VMCLOCK_SIZE, VmClock};
+use crate::devices::acpi::vmclock::VmClock;
 use crate::devices::acpi::vmgenid::{VMGENID_MEM_SIZE, VmGenId};
 use crate::devices::pci::PciSegment;
 use crate::initrd::InitrdConfig;
@@ -63,7 +63,8 @@ const GPIO_ACTIVE_HIGH: u32 = 0;
 pub enum FdtError {
     /// Create FDT error: {0}
     CreateFdt(#[from] VmFdtError),
-    /// Guest memory region of {0} bytes is smaller than the reserved system memory size of {1} bytes.
+    /// Guest memory region of {0} bytes is smaller than the reserved system memory size of {1}
+    /// bytes.
     GuestMemoryTooSmall(u64, u64),
     /// Read cache info error: {0}
     ReadCacheInfo(String),
@@ -312,7 +313,7 @@ fn create_vmgenid_node(fdt: &mut FdtWriter, vmgenid: &VmGenId) -> Result<(), Fdt
 fn create_vmclock_node(fdt: &mut FdtWriter, vmclock: &VmClock) -> Result<(), FdtError> {
     let vmclock_node = fdt.begin_node(&format!("ptp@{}", vmclock.guest_address.0))?;
     fdt.property_string("compatible", "amazon,vmclock")?;
-    fdt.property_array_u64("reg", &[vmclock.guest_address.0, VMCLOCK_SIZE as u64])?;
+    fdt.property_array_u64("reg", &[vmclock.guest_address.0, vmclock.region_size()])?;
     fdt.property_array_u32(
         "interrupts",
         &[GIC_FDT_IRQ_TYPE_SPI, vmclock.gsi, IRQ_TYPE_EDGE_RISING],
@@ -690,6 +691,26 @@ mod tests {
         )
         .unwrap();
         let generated_fdt = device_tree::DeviceTree::load(&dtb_bytes).unwrap();
+        let vmclock = device_manager.acpi_devices.vmclock();
+        let vmclock_node_name = format!("ptp@{}", vmclock.guest_address.0);
+        let vmclock_node = generated_fdt
+            .find(&format!("/{vmclock_node_name}"))
+            .unwrap();
+        let reg = &vmclock_node
+            .props
+            .iter()
+            .find(|(name, _)| name == "reg")
+            .unwrap()
+            .1;
+        assert_eq!(reg.len(), 16);
+        assert_eq!(
+            u64::from_be_bytes(reg[..8].try_into().unwrap()),
+            vmclock.guest_address.0
+        );
+        // Deliberately a literal: guards against the region size changing unnoticed.
+        assert_eq!(u64::from_be_bytes(reg[8..].try_into().unwrap()), 65536);
+        assert_eq!(vmclock.region_size(), 65536);
+        assert_eq!(vmclock.guest_address.0 % 65536, 0);
 
         let expected_root_nodes = [
             "cpus",
@@ -705,7 +726,7 @@ mod tests {
             "gpio-keys",
             "virtio_mmio@40004000",
             "vmgenid",
-            "ptp@2149572608",
+            &vmclock_node_name,
         ];
         let generated_root_names: Vec<_> = generated_fdt
             .root
