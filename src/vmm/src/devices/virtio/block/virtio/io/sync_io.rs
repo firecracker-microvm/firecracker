@@ -11,17 +11,20 @@ use vm_memory::{
     WriteVolatile,
 };
 
+use super::direct::DirectIo;
 use crate::utils::usize_to_u64;
-use crate::vstate::memory::{BitmapSlice, GuestAddress, GuestMemoryMmap};
+use crate::vstate::memory::{Bitmap, BitmapSlice, GuestAddress, GuestMemoryMmap};
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum SyncIoError {
     /// Discard: {0}
     Discard(std::io::Error),
+    /// Direct I/O: {0}
+    Direct(std::io::Error),
     /// Flush: {0}
     Flush(std::io::Error),
-    /// SyncAll: {0}
-    SyncAll(std::io::Error),
+    /// Sync backing: {0}
+    SyncBacking(std::io::Error),
     /// Transfer: {0}
     Transfer(GuestMemoryError),
 }
@@ -29,6 +32,7 @@ pub enum SyncIoError {
 #[derive(Debug)]
 pub struct SyncFileEngine {
     file: File,
+    pub(super) direct: Option<DirectIo>,
 }
 
 // SAFETY: `File` is send and ultimately a POD.
@@ -89,6 +93,11 @@ struct FileAt<'a> {
 }
 
 impl FileAt<'_> {
+    /// Each successful transfer advances by at most the remaining guest request length.
+    fn transferred(&self, start: u64) -> u32 {
+        u32::try_from(self.offset - start).expect("bounded by the u32 request length")
+    }
+
     fn raw_offset(&self) -> Result<libc::off_t, VolatileMemoryError> {
         libc::off_t::try_from(self.offset).map_err(|_| {
             VolatileMemoryError::IOError(std::io::Error::from_raw_os_error(libc::EOVERFLOW))
@@ -153,17 +162,38 @@ impl WriteVolatile for FileAt<'_> {
 }
 
 impl SyncFileEngine {
-    pub fn from_file(file: File) -> SyncFileEngine {
-        SyncFileEngine { file }
+    pub(super) fn from_file(file: File, direct: Option<DirectIo>) -> SyncFileEngine {
+        SyncFileEngine { file, direct }
     }
 
     pub fn file(&self) -> &File {
         &self.file
     }
 
-    /// Update the backing file of the engine
-    pub fn update_file(&mut self, file: File) {
-        self.file = file
+    // The caller has validated the full guest range, including for a chunked transfer.
+    fn bounce<B: BitmapSlice>(
+        &mut self,
+        write: bool,
+        offset: u64,
+        mem: &GuestMemoryMmap,
+        addr: GuestAddress,
+        count: u32,
+        slice: &VolatileSlice<B>,
+    ) -> Result<Option<u32>, SyncIoError> {
+        let Some(direct) = &mut self.direct else {
+            return Ok(None);
+        };
+        direct
+            .check_range(offset, count)
+            .map_err(SyncIoError::Direct)?;
+        let ptr = slice.ptr_guard().as_ptr() as usize;
+        if count == 0 || (direct.aligned_buffer(ptr) && direct.aligned_span(offset, count)) {
+            return Ok(None);
+        }
+        direct
+            .transfer(&self.file, write, offset, mem, addr, count)
+            .map(Some)
+            .map_err(SyncIoError::Direct)
     }
 
     pub fn read(
@@ -173,18 +203,36 @@ impl SyncFileEngine {
         addr: GuestAddress,
         count: u32,
     ) -> Result<u32, SyncIoError> {
+        let mut slice = mem
+            .get_slice(addr, count as usize)
+            .map_err(SyncIoError::Transfer)?;
+        if let Some(done) = self.bounce(false, offset, mem, addr, count, &slice)? {
+            return Ok(done);
+        }
         let mut file = FileAt {
             file: &self.file,
             offset,
         };
-        let mut slice = mem
-            .get_slice(addr, count as usize)
-            .map_err(SyncIoError::Transfer)?;
-        // The lint guards against `File`, which marks the whole slice dirty on a failed read.
-        // `FileAt` marks only what each read filled.
+        // FileAt marks the bytes returned by each pread, including a prefix before EOF.
         #[expect(clippy::disallowed_methods)]
-        file.read_exact_volatile(&mut slice)
-            .map_err(|err| SyncIoError::Transfer(err.into()))?;
+        if let Err(err) = file.read_exact_volatile(&mut slice) {
+            if self.direct.is_some() {
+                let read = file.transferred(offset);
+                // A failed direct read can modify its destination without returning a count.
+                // EOF, on the other hand, leaves the remaining pages untouched.
+                if let VolatileMemoryError::IOError(e) = &err
+                    && e.kind() != std::io::ErrorKind::UnexpectedEof
+                {
+                    slice
+                        .bitmap()
+                        .mark_dirty(read as usize, (count - read) as usize);
+                }
+                if read != 0 {
+                    return Ok(read);
+                }
+            }
+            return Err(SyncIoError::Transfer(err.into()));
+        }
         Ok(count)
     }
 
@@ -195,13 +243,26 @@ impl SyncFileEngine {
         addr: GuestAddress,
         count: u32,
     ) -> Result<u32, SyncIoError> {
+        let slice = mem
+            .get_slice(addr, count as usize)
+            .map_err(SyncIoError::Transfer)?;
+        if let Some(done) = self.bounce(true, offset, mem, addr, count, &slice)? {
+            return Ok(done);
+        }
         let mut file = FileAt {
             file: &self.file,
             offset,
         };
-        mem.get_slice(addr, count as usize)
-            .and_then(|slice| Ok(file.write_all_volatile(&slice)?))
-            .map_err(SyncIoError::Transfer)?;
+        let result = file.write_all_volatile(&slice);
+        if let Some(direct) = &self.direct
+            && (result.is_ok() || file.offset != offset)
+        {
+            // A short write also needs to commit its prefix in write-through mode.
+            return direct
+                .finish_write(&self.file, file.transferred(offset))
+                .map_err(SyncIoError::SyncBacking);
+        }
+        result.map_err(|err| SyncIoError::Transfer(err.into()))?;
         Ok(count)
     }
 
@@ -209,11 +270,17 @@ impl SyncFileEngine {
         // flush() first to force any cached data out of rust buffers.
         self.file.flush().map_err(SyncIoError::Flush)?;
         // Sync data out to physical media on host.
-        self.file.sync_all().map_err(SyncIoError::SyncAll)
+        self.file.sync_all().map_err(SyncIoError::SyncBacking)
     }
 
     pub fn discard(&mut self, range: (u64, u32)) -> Result<u32, SyncIoError> {
-        file_discard_range(&self.file, range).map_err(SyncIoError::Discard)
+        let discarded = file_discard_range(&self.file, range).map_err(SyncIoError::Discard)?;
+        if let Some(direct) = &self.direct {
+            return direct
+                .finish_write(&self.file, discarded)
+                .map_err(SyncIoError::SyncBacking);
+        }
+        Ok(discarded)
     }
 }
 
@@ -270,7 +337,7 @@ mod tests {
         let mut file = TempFile::new().unwrap().into_file();
         file.write_all(&[0u8; 1024]).unwrap();
         file.seek(SeekFrom::Start(7)).unwrap();
-        let mut engine = SyncFileEngine::from_file(file);
+        let mut engine = SyncFileEngine::from_file(file, None);
 
         mem.write_slice(&[0xab; 100], GuestAddress(0)).unwrap();
         assert_eq!(engine.write(512, &mem, GuestAddress(0), 100).unwrap(), 100);
@@ -292,7 +359,7 @@ mod tests {
         let mem = single_region_mem(4096);
         let temp_file = TempFile::new().unwrap();
         let read_only = File::open(temp_file.as_path()).unwrap();
-        let mut engine = SyncFileEngine::from_file(temp_file.into_file());
+        let mut engine = SyncFileEngine::from_file(temp_file.into_file(), None);
 
         // An offset that does not fit in `off_t` is rejected before any syscall.
         let err = engine.read(u64::MAX, &mem, GuestAddress(0), 100);
@@ -301,7 +368,7 @@ mod tests {
         assert_eq!(os_error(err.unwrap_err()), Some(libc::EOVERFLOW));
 
         // A failed `pwrite` is reported with its errno.
-        let mut engine = SyncFileEngine::from_file(read_only);
+        let mut engine = SyncFileEngine::from_file(read_only, None);
         let err = engine.write(0, &mem, GuestAddress(0), 100);
         assert_eq!(os_error(err.unwrap_err()), Some(libc::EBADF));
     }
@@ -320,7 +387,7 @@ mod tests {
         let threads: Vec<_> = [0u8, 1]
             .into_iter()
             .map(|id| {
-                let mut engine = SyncFileEngine::from_file(file.try_clone().unwrap());
+                let mut engine = SyncFileEngine::from_file(file.try_clone().unwrap(), None);
                 std::thread::spawn(move || {
                     let mem = single_region_mem(4096);
                     let offset = u64::from(id) * REGION;

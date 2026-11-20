@@ -24,7 +24,8 @@ pub use vm_memory::{
     MemoryRegionAddress, MmapRegion, address,
 };
 use vm_memory::{
-    GuestMemoryBackend, GuestMemoryError, GuestMemoryRegionBytes, VolatileSlice, WriteVolatile,
+    GuestMemoryBackend, GuestMemoryError, GuestMemoryRegionBytes, VolatileMemoryError,
+    VolatileSlice, WriteVolatile,
 };
 
 use crate::arch::host_page_size;
@@ -1423,6 +1424,36 @@ impl GuestMemoryExtension for GuestMemoryMmap {
             region.check_range_plugged(offset, chunk_len)
         })
     }
+}
+
+/// Perform a userspace copy within a single guest memory region while its slots stay plugged.
+pub(crate) fn with_plugged_slice(
+    mem: &GuestMemoryMmap,
+    addr: GuestAddress,
+    len: usize,
+    access: impl FnOnce(
+        VolatileSlice<'_, BS<'_, Option<AtomicBitmap>>>,
+    ) -> Result<(), VolatileMemoryError>,
+) -> Result<(), GuestMemoryError> {
+    let (region, offset) = mem
+        .to_region_addr(addr)
+        .ok_or(GuestMemoryError::InvalidGuestAddress(addr))?;
+    let slice = region.get_slice(offset, len)?;
+    // update_slot holds this same lock while changing the mapping's protection.
+    // Keep it until the entire copy finishes, even when it spans several slots.
+    let plugged = region.plugged.lock().unwrap();
+    if len != 0 {
+        // get_slice validated the entire range within this region.
+        let start = u64_to_usize(offset.raw_value());
+        let last = start + (len - 1);
+        if !plugged
+            .get(start / region.slot_size..=last / region.slot_size)
+            .is_some_and(|bits| bits.all())
+        {
+            return Err(GuestMemoryError::HostAddressNotAvailable);
+        }
+    }
+    access(slice).map_err(Into::into)
 }
 
 fn create_memfd(
@@ -2961,6 +2992,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_with_plugged_slice() {
+        let state = GuestMemoryRegionState {
+            base_address: 0x10_0000,
+            size: 0x2000,
+            region_type: GuestRegionType::Hotpluggable,
+            plugged: vec![true, false],
+        };
+        let regions = anonymous(
+            &[(GuestAddress(state.base_address), state.size)],
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        let region = regions.into_iter().next().unwrap();
+        let ext = GuestRegionMmapExt::from_state(region, &state, 0).unwrap();
+        let mem = GuestMemoryMmap::from_regions(vec![ext]).unwrap();
+        let addr = GuestAddress(0x10_0fff);
+        with_plugged_slice(&mem, addr, 1, |slice| {
+            assert!(matches!(
+                mem.find_region(addr).unwrap().plugged.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            slice.write_slice(&[0x2a], 0)
+        })
+        .unwrap();
+        assert_eq!(mem.read_obj::<u8>(addr).unwrap(), 0x2a);
+        // Crossing into an unplugged slot must reject the entire copy.
+        assert!(matches!(
+            with_plugged_slice(&mem, addr, 2, |_| unreachable!()),
+            Err(GuestMemoryError::HostAddressNotAvailable)
+        ));
     }
 
     #[test]

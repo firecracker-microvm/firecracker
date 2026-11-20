@@ -10,7 +10,17 @@ and this project adheres to
 
 ### Added
 
+- [#6459](https://github.com/firecracker-microvm/firecracker/pull/6459): Added
+  the optional `direct_io` drive setting for raw, single-queue virtio-block
+  devices using the Sync or Async IO engine. It opens the backing with
+  `O_DIRECT` for reads and writes. See the
+  [direct IO documentation](docs/api_requests/block-io-engine.md#direct-io).
+
 ### Changed
+
+- [#6459](https://github.com/firecracker-microvm/firecracker/pull/6459): The
+  snapshot version is `13.1.0`, which records the IO mode of saved virtio-block
+  drives.
 
 ### Deprecated
 
