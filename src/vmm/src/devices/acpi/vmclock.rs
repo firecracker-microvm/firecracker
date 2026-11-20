@@ -223,13 +223,14 @@ impl Aml for VmClock {
 
 #[cfg(test)]
 mod tests {
+    use vm_allocator::AllocPolicy;
     use vm_memory::{Bytes, GuestAddress};
 
     use crate::arch;
     use crate::devices::acpi::generated::vmclock_abi::vmclock_abi;
     use crate::devices::acpi::vmclock::{VMCLOCK_SIZE, VmClock};
     use crate::snapshot::Persist;
-    use crate::test_utils::single_region_mem;
+    use crate::test_utils::{single_region_mem, single_region_mem_at};
     use crate::utils::u64_to_usize;
     use crate::vstate::resources::ResourceAllocator;
 
@@ -240,6 +241,52 @@ mod tests {
     fn default_vmclock() -> VmClock {
         let mut resource_allocator = ResourceAllocator::new();
         VmClock::new(&mut resource_allocator).unwrap()
+    }
+
+    /// Check that neighbouring allocations cannot share the VMClock region.
+    #[test]
+    fn test_region_allocation() {
+        let mut allocator = ResourceAllocator::new();
+        let neighbour = allocator
+            .system_memory
+            .allocate(16, 16, AllocPolicy::LastMatch)
+            .unwrap();
+        let vmclock = VmClock::new(&mut allocator).unwrap();
+        let size = u64::from(vmclock.inner.size);
+
+        assert_eq!(vmclock.inner.size, VMCLOCK_SIZE);
+        assert_eq!(vmclock.guest_address.0 % size, 0);
+        assert!(vmclock.guest_address.0 >= arch::SYSTEM_MEM_START);
+        assert!(vmclock.guest_address.0 + size <= neighbour.start());
+        assert!(
+            allocator
+                .system_memory
+                .allocate(
+                    1,
+                    1,
+                    AllocPolicy::ExactMatch(vmclock.guest_address.0 + size - 1)
+                )
+                .is_err()
+        );
+    }
+
+    /// Keep the original address and ABI size when restoring a 4 KiB device.
+    #[test]
+    fn test_restore_legacy_region() {
+        let mut state = default_vmclock().save();
+        state.inner.size = 0x1000;
+        state.guest_address = arch::SYSTEM_MEM_START + arch::SYSTEM_MEM_SIZE - 0x2000;
+        let mem = single_region_mem_at(state.guest_address, 0x1000);
+        let mut vmclock = VmClock::restore((), &state).unwrap();
+
+        vmclock.activate(&mem).unwrap();
+        vmclock.do_post_restore(&mem).unwrap();
+
+        let guest_data: vmclock_abi = mem.read_obj(vmclock.guest_address).unwrap();
+        assert_eq!(guest_data.size, state.inner.size);
+        assert_eq!(vmclock.save().guest_address, state.guest_address);
+        assert_eq!(guest_data.vm_generation_counter, 1);
+        assert_eq!(guest_data.disruption_marker, 1);
     }
 
     #[test]
