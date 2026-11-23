@@ -12,7 +12,7 @@ name = "jailer"
 bench = false
 
 [features]
-tracing = ["log-instrument", "utils/tracing"]
+tracing = ["dep:log-instrument", "utils/tracing"]
 
 [dependencies]
 libc = "0.2.186"

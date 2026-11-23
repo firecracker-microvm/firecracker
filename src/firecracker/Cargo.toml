@@ -16,7 +16,7 @@ name = "firecracker"
 bench = false
 
 [features]
-tracing = ["log-instrument", "utils/tracing", "vmm/tracing"]
+tracing = ["dep:log-instrument", "utils/tracing", "vmm/tracing"]
 fuzzing = ["vmm/fuzzing"]
 gdb = ["vmm/gdb"]
 
