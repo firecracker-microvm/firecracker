@@ -64,6 +64,12 @@ and this project adheres to
 
 ### Changed
 
+- [#6365](https://github.com/firecracker-microvm/firecracker/pull/6365): Include
+  enabled build features as sorted, dot-separated SemVer build metadata in
+  `firecracker --version`, `jailer --version`, and the Firecracker API version.
+  Builds without enabled features keep their existing version format. See the
+  [getting started](docs/getting-started.md#display-firecracker-version) and
+  [jailer](docs/jailer.md#jailer-usage) documentation for examples.
 - [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228): Device
   hotplug now requires `pcie_hotplug_ports` to be set in the machine
   configuration, and only devices behind a PCIe root port can be hot-unplugged.

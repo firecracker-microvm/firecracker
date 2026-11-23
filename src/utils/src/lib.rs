@@ -4,3 +4,4 @@
 pub mod arg_parser;
 pub mod time;
 pub mod validators;
+pub mod version;
