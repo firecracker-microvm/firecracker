@@ -140,6 +140,18 @@ and this project adheres to
   snapshot now report the memory backend given to `PUT /snapshot/load` in the
   `mem_backend` field of the machine configuration, whatever its type (`File`
   for a restore with the deprecated `mem_file_path`).
+- [#6477](https://github.com/firecracker-microvm/firecracker/pull/6477): A
+  microVM restored from a snapshot now saves that snapshot's vCPU register set
+  in subsequent snapshots, whichever host it runs on: the same registers, in the
+  same order, and on aarch64 the same CPU feature ID register values. Previously
+  it saved the registers that its current host reports, so its snapshots could
+  include registers that the host the snapshot came from cannot restore, for
+  example after a move to a newer host kernel. Guest writes to registers that
+  only the current host reports may not survive a restore, and the original host
+  must still accept the saved values. Registers removed with
+  `snapshot-editor edit-vmstate remove-regs` now stay out of later snapshots
+  too. See
+  [Where can I resume my snapshots?](docs/snapshotting/snapshot-support.md#where-can-i-resume-my-snapshots).
 
 ### Deprecated
 

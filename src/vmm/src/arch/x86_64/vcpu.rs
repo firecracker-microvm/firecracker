@@ -28,7 +28,7 @@ use crate::arch::x86_64::msr::{MsrError, create_boot_msr_entries};
 use crate::arch::x86_64::regs::{SetupFpuError, SetupRegistersError, SetupSpecialRegistersError};
 use crate::cpu_config::x86_64::cpuid::common::{SHSTK_BITINDEX, cpuid_is_feature_set};
 use crate::cpu_config::x86_64::{CpuConfiguration, cpuid};
-use crate::logger::{IncMetric, METRICS, error, warn};
+use crate::logger::{IncMetric, METRICS, error, info, warn};
 use crate::vstate::bus::Bus;
 use crate::vstate::memory::GuestMemoryMmap;
 use crate::vstate::vcpu::{VcpuEmulation, VcpuError};
@@ -165,9 +165,8 @@ pub struct KvmVcpu {
     pub fd: VcpuFd,
     /// Vcpu peripherals, such as buses
     pub peripherals: Peripherals,
-    /// The list of MSRs to include in a VM snapshot: the ones KVM returned from
-    /// KVM_GET_MSR_INDEX_LIST, in the same order, followed by the ones this vCPU was booted or
-    /// restored with.
+    /// MSR indices to save, in order. Boot extends the host list with the MSRs that the CPU
+    /// template or guest CPUID add; restore replaces it with the snapshot's list.
     msrs_to_save: Vec<u32>,
     /// Size in bytes requiring to hold the dynamically-sized `kvm_xsave` struct.
     ///
@@ -664,18 +663,34 @@ impl KvmVcpu {
         Ok(msrs)
     }
 
-    /// Selects the MSR indices for subsequent snapshots of the restored vCPU.
+    /// Saves the snapshot's MSR indices, in the same order, in subsequent snapshots of the
+    /// restored vCPU.
     fn restore_msr_indices(&mut self, state: &VcpuState) {
-        let snapshot_indices = state
+        let snapshot_indices: Vec<u32> = state
             .saved_msrs
             .iter()
             .flat_map(|chunk| chunk.as_slice())
-            .map(|entry| entry.index);
+            .map(|entry| entry.index)
+            .collect();
 
-        // Keep host MSRs as well as template or CPUID MSRs that KVM didn't list.
-        let mut seen: HashSet<_> = self.msrs_to_save.iter().copied().collect();
-        self.msrs_to_save
-            .extend(snapshot_indices.filter(|id| seen.insert(*id)));
+        if self.index == 0 {
+            let pinned_indices: HashSet<_> = snapshot_indices.iter().copied().collect();
+            let omitted_indices: Vec<_> = self
+                .msrs_to_save
+                .iter()
+                .copied()
+                .filter(|index| !pinned_indices.contains(index))
+                .collect();
+            if !omitted_indices.is_empty() {
+                info!(
+                    "Snapshot omits {} MSRs that KVM reports on this host (hex): \
+                     {omitted_indices:x?}",
+                    omitted_indices.len()
+                );
+            }
+        }
+
+        self.msrs_to_save = snapshot_indices;
     }
 
     /// Save the KVM internal state.
@@ -1206,6 +1221,62 @@ pub(crate) mod tests {
         let (_vm, mut vcpu) = setup_vcpu(0x10000);
         vcpu.restore_state(&state).unwrap();
         assert_eq!(vcpu.save_state().unwrap().guest_ssp, state.guest_ssp);
+    }
+
+    #[test]
+    fn test_vcpu_save_restore_pinned_msr_indices() {
+        use crate::arch::x86_64::generated::msr_index::{MSR_CSTAR, MSR_LSTAR, MSR_STAR};
+
+        let (vm, mut vcpu) = setup_vcpu(0x10000);
+        configure_vcpu(
+            &vm,
+            &mut vcpu,
+            &CustomCpuTemplate::default(),
+            EntryPoint {
+                entry_addr: GuestAddress(0),
+                protocol: BootProtocol::LinuxBoot,
+                setup_header: None,
+            },
+        )
+        .unwrap();
+        let msr_indices = |state: &VcpuState| {
+            state
+                .saved_msrs
+                .iter()
+                .flat_map(|msrs| msrs.as_slice())
+                .map(|entry| entry.index)
+                .collect::<Vec<_>>()
+        };
+        let mut snapshot_state = vcpu.save_state().unwrap();
+        let mut filtered_host_indices = msr_indices(&snapshot_state);
+        filtered_host_indices.retain(|&index| index != MSR_STAR);
+
+        // STAR, LSTAR, and CSTAR are not deferred, so the trailing deferred chunk stays unchanged.
+        let chunk = snapshot_state
+            .saved_msrs
+            .iter_mut()
+            .find(|msrs| msrs.as_slice().iter().any(|entry| entry.index == MSR_STAR))
+            .unwrap();
+        let entries: Vec<_> = chunk
+            .as_slice()
+            .iter()
+            .filter(|entry| entry.index != MSR_STAR)
+            .map(|entry| (entry.index, entry.data))
+            .collect();
+        *chunk = msrs_from_entries(&entries);
+        let mut to_swap = snapshot_state
+            .saved_msrs
+            .iter_mut()
+            .flat_map(|msrs| msrs.as_mut_slice())
+            .filter(|entry| matches!(entry.index, MSR_LSTAR | MSR_CSTAR));
+        std::mem::swap(to_swap.next().unwrap(), to_swap.next().unwrap());
+        let snapshot_indices = msr_indices(&snapshot_state);
+        assert_ne!(snapshot_indices, filtered_host_indices);
+
+        let (_restored_vm, mut restored_vcpu) = setup_vcpu(0x10000);
+        restored_vcpu.restore_state(&snapshot_state).unwrap();
+        let restored_state = restored_vcpu.save_state().unwrap();
+        assert_eq!(msr_indices(&restored_state), snapshot_indices);
     }
 
     #[test]
