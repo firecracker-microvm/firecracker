@@ -23,5 +23,8 @@ vmm-sys-util = "0.15.0"
 
 utils = { path = "../utils" }
 
+[build-dependencies]
+utils = { path = "../utils" }
+
 [lints]
 workspace = true
