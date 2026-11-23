@@ -49,6 +49,9 @@ Firecracker snapshot consists of 2 files:
 > This command is used to remove specified registers from vcpu states inside
 > vmstate snapshot file.
 >
+> A microVM restored from the edited snapshot also leaves these registers out of
+> its later snapshots.
+>
 > Arguments:
 >
 > - `VMSTATE_PATH` - path to the `vmstate` file

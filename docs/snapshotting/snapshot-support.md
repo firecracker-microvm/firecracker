@@ -778,4 +778,14 @@ For example, a snapshot taken on a m6i.metal host (Intel Ice Lake) running a
 host kernel (but not vice versa), but could not be restored on a m5n.metal host
 (Intel Cascade Lake).
 
+A microVM restored from a snapshot saves the vCPU register set of that snapshot
+in each snapshot it takes: the same registers in the same order (the MSRs on
+x86_64). Registers that only the current host kernel exposes are not saved. On
+aarch64, its snapshots also keep the CPU feature ID register values of the
+loaded snapshot, without changing what the guest sees. A snapshot taken on an
+older host kernel, restored on a newer one and snapshotted again therefore keeps
+the register set of the older kernel. This alone does not make the new snapshot
+compatible with the older kernel: that kernel must still accept the saved
+values.
+
 [man mincore]: https://man7.org/linux/man-pages/man2/mincore.2.html
