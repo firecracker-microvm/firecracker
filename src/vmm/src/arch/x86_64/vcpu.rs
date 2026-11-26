@@ -10,9 +10,10 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use kvm_bindings::{
-    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_MAX_MSR_ENTRIES, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET,
-    KVMIO, Msrs, Xsave, kvm_debugregs, kvm_device_attr, kvm_lapic_state, kvm_mp_state, kvm_regs,
-    kvm_sregs, kvm_vcpu_events, kvm_xcrs, kvm_xsave, kvm_xsave2,
+    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_MAX_MSR_ENTRIES, KVM_REG_GUEST_SSP, KVM_VCPU_TSC_CTRL,
+    KVM_VCPU_TSC_OFFSET, KVMIO, Msrs, Xsave, kvm_debugregs, kvm_device_attr, kvm_lapic_state,
+    kvm_mp_state, kvm_regs, kvm_sregs, kvm_vcpu_events, kvm_x86_reg_kvm, kvm_xcrs, kvm_xsave,
+    kvm_xsave2,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADL
 use crate::arch::x86_64::interrupts;
 use crate::arch::x86_64::msr::{MsrError, create_boot_msr_entries};
 use crate::arch::x86_64::regs::{SetupFpuError, SetupRegistersError, SetupSpecialRegistersError};
+use crate::cpu_config::x86_64::cpuid::common::{SHSTK_BITINDEX, cpuid_is_feature_set};
 use crate::cpu_config::x86_64::{CpuConfiguration, cpuid};
 use crate::logger::{IncMetric, METRICS, error, warn};
 use crate::vstate::bus::Bus;
@@ -86,6 +88,8 @@ pub enum KvmVcpuError {
     VcpuGetSregs(kvm_ioctls::Error),
     /// Failed to get KVM vcpu event: {0}
     VcpuGetVcpuEvents(kvm_ioctls::Error),
+    /// Failed to get KVM vcpu shadow stack pointer: {0}
+    VcpuGetGuestSsp(errno::Error),
     /// Failed to get KVM vcpu xcrs: {0}
     VcpuGetXcrs(kvm_ioctls::Error),
     /// Failed to get KVM vcpu xsave via KVM_GET_XSAVE: {0}
@@ -114,6 +118,8 @@ pub enum KvmVcpuError {
     VcpuSetSregs(kvm_ioctls::Error),
     /// Failed to set KVM vcpu event: {0}
     VcpuSetVcpuEvents(kvm_ioctls::Error),
+    /// Failed to set KVM vcpu shadow stack pointer: {0}
+    VcpuSetGuestSsp(errno::Error),
     /// Failed to set KVM vcpu xcrs: {0}
     VcpuSetXcrs(kvm_ioctls::Error),
     /// Failed to set KVM vcpu xsave: {0}
@@ -446,6 +452,21 @@ impl KvmVcpu {
         Ok(())
     }
 
+    /// Reads the guest's shadow stack pointer (SSP). KVM only has it if the guest CPUID has SHSTK.
+    fn get_guest_ssp(&self) -> Result<u64, errno::Error> {
+        let mut ssp = [0_u8; 8];
+        self.fd
+            .get_one_reg(kvm_x86_reg_kvm(KVM_REG_GUEST_SSP), &mut ssp)?;
+        Ok(u64::from_le_bytes(ssp))
+    }
+
+    /// Sets the guest's shadow stack pointer (SSP) while the vCPU is not running.
+    fn set_guest_ssp(&self, ssp: u64) -> Result<(), errno::Error> {
+        self.fd
+            .set_one_reg(kvm_x86_reg_kvm(KVM_REG_GUEST_SSP), &ssp.to_le_bytes())?;
+        Ok(())
+    }
+
     /// Get CPUID for this vCPU.
     ///
     /// Opposed to KVM_GET_SUPPORTED_CPUID, KVM_GET_CPUID2 does not update "nent" with valid number
@@ -682,6 +703,16 @@ impl KvmVcpu {
         });
         let cpuid = self.get_cpuid()?;
         let saved_msrs = self.get_msr_chunks(self.msrs_to_save.iter().copied())?;
+        // While a task runs in user mode, the SSP register is the only copy of its shadow stack
+        // pointer: the CPU copies it to IA32_PL3_SSP only when the task enters the kernel.
+        let guest_ssp = if cpuid_is_feature_set!(cpuid, 0x7, 0, ecx, SHSTK_BITINDEX) {
+            Some(
+                self.get_guest_ssp()
+                    .map_err(KvmVcpuError::VcpuGetGuestSsp)?,
+            )
+        } else {
+            None
+        };
         let vcpu_events = self
             .fd
             .get_vcpu_events()
@@ -699,6 +730,7 @@ impl KvmVcpu {
             xcrs,
             xsave,
             tsc_khz,
+            guest_ssp,
         })
     }
 
@@ -797,6 +829,11 @@ impl KvmVcpu {
                 return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
             }
         }
+        // After CPUID: KVM only has the register if the guest CPUID has SHSTK.
+        if let Some(guest_ssp) = state.guest_ssp {
+            self.set_guest_ssp(guest_ssp)
+                .map_err(KvmVcpuError::VcpuSetGuestSsp)?;
+        }
         self.fd
             .set_vcpu_events(&state.vcpu_events)
             .map_err(KvmVcpuError::VcpuSetVcpuEvents)?;
@@ -870,6 +907,8 @@ pub struct VcpuState {
     pub xsave: Xsave,
     /// Tsc khz.
     pub tsc_khz: Option<u32>,
+    /// Shadow stack pointer, if the guest CPUID has SHSTK.
+    pub guest_ssp: Option<u64>,
 }
 
 impl Debug for VcpuState {
@@ -891,6 +930,7 @@ impl Debug for VcpuState {
             .field("xcrs", &self.xcrs)
             .field("xsave", &self.xsave)
             .field("tsc_khz", &self.tsc_khz)
+            .field("guest_ssp", &self.guest_ssp)
             .finish()
     }
 }
@@ -929,6 +969,7 @@ pub(crate) mod tests {
                 xcrs: Default::default(),
                 xsave: Xsave::new(0).unwrap(),
                 tsc_khz: Some(0),
+                guest_ssp: None,
             }
         }
     }
@@ -1131,6 +1172,25 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert!(leaf3.result.eax == 0x1234_5678);
+    }
+
+    #[test]
+    fn test_vcpu_guest_ssp_save_restore() {
+        let (vm, vcpu) = setup_vcpu(0x10000);
+        vcpu.fd.set_cpuid2(&vm.kvm().supported_cpuid).unwrap();
+
+        // Whether the guest has SHSTK depends on the host CPU and kernel.
+        let mut state = vcpu.save_state().unwrap();
+        let cpuid = &state.cpuid;
+        assert_eq!(
+            state.guest_ssp.is_some(),
+            cpuid_is_feature_set!(cpuid, 0x7, 0, ecx, SHSTK_BITINDEX)
+        );
+        state.guest_ssp = state.guest_ssp.map(|_| 0x1000);
+
+        let (_vm, vcpu) = setup_vcpu(0x10000);
+        vcpu.restore_state(&state).unwrap();
+        assert_eq!(vcpu.save_state().unwrap().guest_ssp, state.guest_ssp);
     }
 
     #[test]

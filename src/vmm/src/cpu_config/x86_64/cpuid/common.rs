@@ -62,6 +62,9 @@ pub fn get_vendor_id_from_host() -> Result<[u8; 12], GetCpuidError> {
     })
 }
 
+/// Shadow Stack
+pub(crate) const SHSTK_BITINDEX: u32 = 7;
+
 /// Scans through the CPUID and determines if a feature bit is set.
 // TODO: This currently involves a linear search which would be improved
 //       when we'll refactor the cpuid crate.
@@ -79,14 +82,12 @@ macro_rules! cpuid_is_feature_set {
         res
     }};
 }
+pub(crate) use cpuid_is_feature_set;
 
 /// Returns MSRs to be saved based on CPUID features that are enabled.
 pub(crate) fn msrs_to_save_by_cpuid(cpuid: &kvm_bindings::CpuId) -> Vec<u32> {
     /// Memory Protection Extensions
     const MPX_BITINDEX: u32 = 14;
-
-    /// Shadow Stack
-    const SHSTK_BITINDEX: u32 = 7;
 
     /// Indirect Branch Tracking
     const IBT_BITINDEX: u32 = 20;
