@@ -234,6 +234,8 @@ static SERIALIZABLE_MSR_RANGES: &[MsrRange] = &[
     // next context switch.
     MSR_RANGE!(MSR_IA32_XFD),
     MSR_RANGE!(MSR_IA32_XFD_ERR),
+    // Guest-writable where KVM advertises VIRT_SSBD. Safe here: KVM only lists it on AMD hosts.
+    MSR_RANGE!(MSR_AMD64_VIRT_SPEC_CTRL),
     MSR_RANGE!(
         MSR_KVM_RANGE_START,
         MSR_KVM_RANGE_END - MSR_KVM_RANGE_START + 1
