@@ -35,6 +35,7 @@ use crate::vmm_config::mmds::{MmdsConfig, MmdsConfigError};
 use crate::vmm_config::net::*;
 use crate::vmm_config::pmem::{PmemBuilder, PmemConfig, PmemConfigError};
 use crate::vmm_config::serial::SerialConfig;
+use crate::vmm_config::snapshot::MemBackendType;
 use crate::vmm_config::vsock::*;
 use crate::vstate::memory;
 use crate::vstate::memory::{GuestRegionMmap, MemfdBacking, MemoryError};
@@ -610,13 +611,19 @@ impl VmResources {
     /// reason, guest memory is only backed by a memfd when something outside of Firecracker
     /// has to see it: a vhost-user-blk device, or a memory backend configured in
     /// `machine-config`.
+    ///
+    /// This is for a boot. After a restore, `machine-config.mem_backend` reports the backend
+    /// of the restore, and only `SharedMemfd` means that memory is in a memfd.
     fn memfd_required(&self) -> bool {
-        self.machine_config.mem_backend.is_some()
-            || self
-                .block
-                .devices
-                .iter()
-                .any(|b| b.lock().expect("Poisoned lock").is_vhost_user())
+        if let Some(backend) = &self.machine_config.mem_backend
+            && backend.backend_type == MemBackendType::SharedMemfd
+        {
+            return true;
+        }
+        self.block
+            .devices
+            .iter()
+            .any(|b| b.lock().expect("Poisoned lock").is_vhost_user())
     }
 
     /// Total size in bytes of guest memory: the given DRAM regions plus the virtio-mem
@@ -761,7 +768,6 @@ mod tests {
         HugePageConfig, MAX_PCIE_HOTPLUG_PORTS, MachineConfig, MachineConfigError,
     };
     use crate::vmm_config::net::{NetBuilder, NetworkInterfaceConfig};
-    use crate::vmm_config::snapshot::MemBackendType;
     use crate::vmm_config::vsock::tests::default_config;
     use crate::vstate::vm::MAX_SUPPORTED_KVM_VCPUS;
 
