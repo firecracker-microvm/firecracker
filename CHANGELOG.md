@@ -261,6 +261,11 @@ and this project adheres to
   connection, and closes it once the response has been acknowledged. Data the
   guest sends after that resets the connection.
 
+- [#6501](https://github.com/firecracker-microvm/firecracker/pull/6501): Fixed
+  snapshots not saving guest CET state. After a restore, a guest using IBT or
+  shadow stacks ran without it enforced. Only hosts running Linux 6.18 or later
+  let guests use CET.
+
 ## [1.18.0]
 
 ### Added
