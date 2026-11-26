@@ -270,7 +270,9 @@ and this project adheres to
 - [#6501](https://github.com/firecracker-microvm/firecracker/pull/6501): Fixed
   snapshots not saving guest CET state. After a restore, a guest using IBT or
   shadow stacks ran without it enforced. Only hosts running Linux 6.18 or later
-  let guests use CET.
+  let guests use CET. Snapshots also did not save the `AMD64_VIRT_SPEC_CTRL` MSR
+  on AMD hosts, so after a restore it read back as 0 instead of the value the
+  guest had written.
 
 ## [1.18.0]
 
