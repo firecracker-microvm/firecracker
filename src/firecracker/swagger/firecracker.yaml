@@ -2237,6 +2237,16 @@ definitions:
           memory-mapping behavior. Explicit hugetlbfs (`2M`) pages require the
           `Uffd` or `SharedMemfd` memory backend. With either of them, the
           effectiveness of transparent huge pages may be limited.
+      mem_file_layers:
+        type: array
+        items:
+          type: string
+        description:
+          Diff snapshot memory files to layer over the File backend's memory
+          file, oldest first. Each guest page is mapped, privately, from the
+          newest file holding data for it, so a chain of diff snapshots can be
+          restored without merging it first. Requires the File memory backend
+          without hugetlbfs pages, and memory files that keep their holes.
 
 
   TokenBucket:
