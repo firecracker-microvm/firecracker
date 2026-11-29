@@ -1643,6 +1643,81 @@ pub(crate) mod tests {
         );
     }
 
+    fn check_diff_snapshot_preserves_balloon_discards(track_dirty_pages: bool) {
+        use std::fs;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::utils::mib_to_bytes;
+        use crate::vmm_config::machine_config::HugePageConfig;
+        use crate::vmm_config::snapshot::SnapshotType;
+        use crate::vstate::memory::anonymous;
+        use crate::vstate::vm::tests::setup_vm;
+
+        let mut vm = setup_vm();
+        let regions = anonymous(
+            &[(GuestAddress(0), mib_to_bytes(2))],
+            track_dirty_pages,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        vm.register_dram_memory_regions(regions).unwrap();
+        let mem = vm.guest_memory();
+        let mut th =
+            VirtioTestHelper::<Balloon>::new(mem, Balloon::new(0, true, 0, false, true).unwrap());
+        th.activate_device(mem);
+
+        let page_size = host_page_size();
+        let start = align_up!(th.data_address(), page_size as u64);
+        let discard_addr = start + page_size as u64;
+        mem.write_slice(&vec![0xa5; 3 * page_size], GuestAddress(start))
+            .unwrap();
+
+        let base = TempFile::new().unwrap();
+        vm.snapshot_memory_to_path(base.as_path(), SnapshotType::Full, false)
+            .unwrap();
+
+        let reporting_idx = th.device().free_page_reporting_idx();
+        th.add_scatter_gather(
+            reporting_idx,
+            &[(0, discard_addr, u32::try_from(page_size).unwrap(), 0)],
+        );
+        invoke_handler_for_queue_event(&mut th.device(), reporting_idx);
+        th.device().commit_dirty();
+
+        // Merge the diff directly into the base, then compare it to a fresh full snapshot.
+        vm.snapshot_memory_to_path(base.as_path(), SnapshotType::Diff, false)
+            .unwrap();
+        let full = TempFile::new().unwrap();
+        vm.snapshot_memory_to_path(full.as_path(), SnapshotType::Full, false)
+            .unwrap();
+        let merged = fs::read(base.as_path()).unwrap();
+        let full = fs::read(full.as_path()).unwrap();
+        let discard_offset = usize::try_from(discard_addr).unwrap();
+        assert_eq!(full[discard_offset], 0);
+        assert_eq!(
+            merged[discard_offset], 0,
+            "merged diff kept pre-discard data"
+        );
+        assert_eq!(merged[discard_offset - 1], 0xa5);
+        assert_eq!(merged[discard_offset + page_size], 0xa5);
+        assert_eq!(
+            merged.iter().zip(&full).position(|(a, b)| a != b),
+            None,
+            "merged diff differs from the full snapshot"
+        );
+    }
+
+    #[test]
+    fn test_diff_snapshot_preserves_balloon_discards_with_dirty_tracking() {
+        check_diff_snapshot_preserves_balloon_discards(true);
+    }
+
+    #[test]
+    fn test_diff_snapshot_preserves_balloon_discards_without_dirty_tracking() {
+        check_diff_snapshot_preserves_balloon_discards(false);
+    }
+
     struct HintingTestHelper<'a> {
         mem: &'a GuestMemoryMmap,
         th: VirtioTestHelper<'a, Balloon>,

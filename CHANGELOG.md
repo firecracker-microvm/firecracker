@@ -130,6 +130,10 @@ and this project adheres to
 
 ### Fixed
 
+- [#6494](https://github.com/firecracker-microvm/firecracker/issues/6494): Diff
+  snapshots now include pages discarded by the balloon device with or without
+  dirty page tracking enabled.
+
 - [#6302](https://github.com/firecracker-microvm/firecracker/issues/6302): Fixed
   AMX tile state being lost after a snapshot restore. The IA32_XFD and
   IA32_XFD_ERR MSRs are now saved in snapshots. Without them a restored guest

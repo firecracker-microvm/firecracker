@@ -327,6 +327,8 @@ pub struct GuestRegionMmap {
     /// Held for its `Drop` impl which unmaps the guest memory region.
     _region: RawGuestRegionMmap,
     proxy: vm_memory::GuestRegionMmap<Option<AtomicBitmap>>,
+    // Without dirty tracking, mincore cannot see pages that a discard made nonresident.
+    discarded: Option<AtomicBitmap>,
 }
 
 impl Deref for GuestRegionMmap {
@@ -387,6 +389,7 @@ impl GuestRegionMmap {
             _region: region,
             proxy: vm_memory::GuestRegionMmap::new(mmap_region, guest_base)
                 .ok_or(MemoryError::VmMemoryError)?,
+            discarded: (!track_dirty_pages).then(|| AtomicBitmap::with_len(size)),
         })
     }
 }
@@ -534,6 +537,15 @@ impl<'a> GuestMemorySlot<'a> {
 }
 
 impl GuestRegionMmapExt {
+    /// Host changes to include in the next snapshot, including discards in either mode.
+    fn snapshot_bitmap(&self) -> &AtomicBitmap {
+        (**self)
+            .bitmap()
+            .as_ref()
+            .or(self.inner.discarded.as_ref())
+            .expect("guest memory must track either dirty pages or discards")
+    }
+
     /// Whether the mapping is `MAP_SHARED`, so another mapping of the same
     /// file sees the same pages.
     pub fn is_shared(&self) -> bool {
@@ -787,6 +799,8 @@ impl GuestRegionMmapExt {
                 libc::MADV_DONTNEED,
             )?,
         }
+        self.snapshot_bitmap()
+            .mark_dirty(u64_to_usize(backing_aligned_start), backing_aligned_len);
 
         for (edge_start, edge_end) in [(start, backing_aligned_start), (backing_aligned_end, end)] {
             let edge_addr = MemoryRegionAddress(edge_start);
@@ -799,6 +813,8 @@ impl GuestRegionMmapExt {
             // SAFETY: `get_slice` bounds `edge` within this region's mapping,
             // and plugged memory is writable.
             unsafe { std::ptr::write_bytes(edge.ptr_guard_mut().as_ptr(), 0, edge.len()) };
+            self.snapshot_bitmap()
+                .mark_dirty(u64_to_usize(edge_start), edge_len);
         }
         Ok(())
     }
@@ -1192,8 +1208,8 @@ where
         dirty_bitmap: &DirtyBitmap,
     ) -> Result<(), MemoryError>;
 
-    /// Takes Firecracker's dirty bits, one bitmap per region, clearing them. Every region must
-    /// track dirty pages.
+    /// Takes Firecracker's dirty bits, one bitmap per region, clearing them. When dirty page
+    /// tracking is disabled, these bits cover discards only.
     #[must_use]
     fn take_dirty(&self) -> DirtyBitmap;
 
@@ -1334,17 +1350,9 @@ impl GuestMemoryExtension for GuestMemoryMmap {
         Ok(())
     }
 
-    /// Takes Firecracker's dirty bits, one bitmap per region, clearing them. Every region must
-    /// track dirty pages.
     fn take_dirty(&self) -> DirtyBitmap {
         self.iter()
-            .map(|region| {
-                (**region)
-                    .bitmap()
-                    .as_ref()
-                    .expect("region should track dirty pages")
-                    .get_and_reset()
-            })
+            .map(|region| region.snapshot_bitmap().get_and_reset())
             .collect()
     }
 
@@ -1386,9 +1394,7 @@ impl GuestMemoryExtension for GuestMemoryMmap {
     /// Marks dirty again every page set in `dirty_bitmap`.
     fn store_dirty_bitmap(&self, dirty_bitmap: &DirtyBitmap) {
         for (region, region_bitmap) in self.iter().zip(dirty_bitmap) {
-            if let Some(bitmap) = (**region).bitmap() {
-                set_bits(bitmap, region_bitmap);
-            }
+            set_bits(region.snapshot_bitmap(), region_bitmap);
         }
     }
 

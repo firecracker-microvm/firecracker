@@ -331,15 +331,16 @@ For creating a diff snapshot, you should use the same API command, but with
 
 Diff snapshots come in two flavors. If `track_dirty_pages` was set to `true`
 when configuring the `/machine-config` resource or when restoring from a
-snapshot via `/snapshot/load`, Firecracker will use KVM's dirty page log runtime
-functionality to ensure the diff snapshot only contains exactly pages that were
-written to since boot / snapshot restoration. If `track_dirty_pages` is not
-enabled, Firecracker uses the [`mincore(2)`][man mincore] syscall to determine
-which pages to include in the snapshot. As such, this mode of snapshot taking
-will only work _if swap is disabled_, as mincore does not consider pages written
-to swap to be "in core". This potentially results in bigger memory files
-(although they are still sparse), but avoids the runtime overhead of dirty page
-logging.
+snapshot via `/snapshot/load`, Firecracker uses KVM's dirty page log and its own
+dirty bitmap to find pages that changed since the last snapshot or since boot or
+snapshot restoration. With dirty page tracking disabled, Firecracker uses the
+[`mincore(2)`][man mincore] syscall to find resident pages and separately tracks
+pages it discarded. This mode requires swap to be disabled because mincore omits
+swapped-out pages. It can produce larger sparse memory files and avoids the
+runtime overhead of dirty page logging.
+
+Both modes include pages discarded by the balloon device, so applying the diff
+overwrites the corresponding data in the base memory file.
 
 > [!NOTE]
 >
@@ -351,10 +352,8 @@ logging.
 - _on success_:
   - The file indicated by `snapshot_path` contains the devices' model state and
     emulation state, same as when creating a full snapshot. The one indicated by
-    `mem_file_path` contains this time a **diff copy** of the guest memory; the
-    diff consists of the memory pages which have been dirtied since the last
-    snapshot creation or since the creation of the microVM, whichever of these
-    events was the most recent.
+    `mem_file_path` contains a **diff copy** of the guest memory using the page
+    selection rules described above.
   - All the other effects mentioned in the **Effects** paragraph from **Creating
     full snapshots** section apply here.
 - _on failure_: no side-effects.

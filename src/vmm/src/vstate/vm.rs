@@ -710,9 +710,8 @@ impl KvmVm {
         self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
     }
 
-    /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty pages it
-    /// covers, then flushes it and, if asked, syncs it. If any of that fails, the pages taken are
-    /// marked dirty again.
+    /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking dirty or discarded
+    /// pages, then flushes it and, if asked, syncs it. On failure, it restores the bits it took.
     fn snapshot_memory_to_file<F: MemoryFile>(
         &self,
         file: &mut F,
@@ -722,15 +721,30 @@ impl KvmVm {
         use self::CreateSnapshotError::{Memory, MemoryBackingFile};
 
         let guest_memory = self.guest_memory();
-        let dirty_bitmap = match (snapshot_type, self.tracks_dirty_pages()) {
-            (_, true) => self.take_dirty_bitmap()?,
-            (SnapshotType::Diff, false) => self.resident_pages()?,
-            (SnapshotType::Full, false) => DirtyBitmap::new(),
+        let track_dirty_pages = self.tracks_dirty_pages();
+        let mut resident = if snapshot_type == SnapshotType::Diff && !track_dirty_pages {
+            Some(self.resident_pages()?)
+        } else {
+            None
+        };
+        let dirty_bitmap = if track_dirty_pages {
+            self.take_dirty_bitmap()?
+        } else {
+            guest_memory.take_dirty()
         };
         let put_back = |_: &CreateSnapshotError| guest_memory.store_dirty_bitmap(&dirty_bitmap);
 
+        if let Some(resident) = &mut resident {
+            for (region, discarded) in resident.iter_mut().zip(&dirty_bitmap) {
+                for (word, bits) in region.iter_mut().zip(discarded) {
+                    *word |= bits;
+                }
+            }
+        }
         match snapshot_type {
-            SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap),
+            SnapshotType::Diff => {
+                guest_memory.dump_dirty(file, resident.as_ref().unwrap_or(&dirty_bitmap))
+            }
             SnapshotType::Full => guest_memory.dump(file),
         }
         .map_err(Memory)
@@ -1031,6 +1045,51 @@ pub(crate) mod tests {
             vm.snapshot_memory_to_file(&mut file, snapshot_type, true)
                 .unwrap();
             assert!(!is_dirty(), "{snapshot_type:?} succeeded");
+        }
+    }
+
+    #[test]
+    fn test_failed_memory_snapshot_keeps_discarded_pages() {
+        use std::os::unix::fs::FileExt;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::Bytes;
+
+        let page_size = host_page_size();
+        let addr = GuestAddress(page_size as u64);
+        for track_dirty_pages in [false, true] {
+            let mut vm = setup_vm();
+            let regions = anonymous(
+                &[(GuestAddress(0), 4 * page_size)],
+                track_dirty_pages,
+                HugePageConfig::None,
+            )
+            .unwrap();
+            vm.register_dram_memory_regions(regions).unwrap();
+            let memory = vm.guest_memory();
+            memory.write_obj(1u8, addr).unwrap();
+
+            let mut base = TempFile::new().unwrap().into_file();
+            vm.snapshot_memory_to_file(&mut base, SnapshotType::Full, false)
+                .unwrap();
+            memory.discard_range(addr, page_size).unwrap();
+
+            for fails in ["write", "flush", "sync"] {
+                let mut file = TestMemoryFile {
+                    file: TempFile::new().unwrap().into_file(),
+                    state: TestMemoryFileState::Fails(fails),
+                };
+                vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, true)
+                    .unwrap_err();
+            }
+
+            base.rewind().unwrap();
+            vm.snapshot_memory_to_file(&mut base, SnapshotType::Diff, true)
+                .unwrap();
+            let mut byte = [1];
+            base.read_exact_at(&mut byte, addr.0).unwrap();
+            assert_eq!(byte, [0], "track_dirty_pages={track_dirty_pages}");
         }
     }
 
