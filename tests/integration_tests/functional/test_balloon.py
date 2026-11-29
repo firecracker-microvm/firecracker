@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for guest-side operations on /balloon resources."""
 
+import filecmp
 import signal
 import time
 
@@ -651,6 +652,75 @@ def test_memory_scrub(uvm, method):
 
     microvm.ssh.check_output("/usr/local/bin/readmem {} {}".format(60, 1))
     check_guest_dmesg_for_stalls(microvm.ssh)
+
+
+@pytest.mark.parametrize("method", ["traditional", "hinting", "reporting"])
+def test_diff_snapshot_after_discard(uvm, method):
+    """
+    Test that a diff snapshot stores the memory that the balloon discarded.
+
+    A diff snapshot merged onto its base must give the same memory file as a
+    full snapshot taken at the same moment, after a discard and after the
+    guest has written to the discarded memory again.
+    """
+    microvm = uvm
+    microvm.spawn()
+    # Free page reporting and hinting fragment guest memory VMAs
+    # making it harder to identify them in the memory monitor.
+    microvm.memory_monitor = None
+    microvm.basic_config(vcpu_count=2, mem_size_mib=256, track_dirty_pages=True)
+    microvm.add_net_iface()
+
+    microvm.api.balloon.put(
+        amount_mib=0,
+        deflate_on_oom=True,
+        stats_polling_interval_s=STATS_POLLING_INTERVAL_S,
+        free_page_reporting=method == "reporting",
+        free_page_hinting=method == "hinting",
+    )
+
+    microvm.start()
+
+    # Blocks until the helper has touched its 128 MiB and is waiting in sigwait.
+    pid = start_fast_page_fault_helper(microvm.ssh)
+    rss_before = get_stable_rss_mem(microvm)
+
+    base = microvm.snapshot_full(mem_path="mem_base", vmstate_path="vmstate_base")
+    microvm.resume()
+
+    # SIGKILL frees the helper's memory without another write to it, so only
+    # the discard changes these pages after the base snapshot.
+    microvm.ssh.check_output(f"kill -s {signal.SIGKILL} {pid}")
+
+    if method == "traditional":
+        microvm.api.balloon.patch(amount_mib=RSS_TEST_BALLOON_SIZE_MIB)
+        wait_for_balloon_actual(microvm, RSS_TEST_BALLOON_SIZE_MIB)
+    elif method == "hinting":
+        time.sleep(1)
+        microvm.api.balloon_hinting_start.patch()
+    elif method == "reporting":
+        # Reporting can take up to 2 seconds to complete
+        time.sleep(2)
+
+    assert rss_before > get_stable_rss_mem(microvm)
+
+    diff = microvm.snapshot_diff(mem_path="mem_diff", vmstate_path="vmstate_diff")
+    full = microvm.snapshot_full(mem_path="mem_full", vmstate_path="vmstate_full")
+
+    merged = diff.rebase_snapshot(base, use_snapshot_editor=True)
+    assert filecmp.cmp(merged.mem, full.mem, shallow=False)
+
+    microvm.resume()
+    if method == "traditional":
+        microvm.api.balloon.patch(amount_mib=0)
+        wait_for_balloon_actual(microvm, 0)
+    start_fast_page_fault_helper(microvm.ssh)
+
+    diff = microvm.snapshot_diff(mem_path="mem_diff2", vmstate_path="vmstate_diff2")
+    full = microvm.snapshot_full(mem_path="mem_full2", vmstate_path="vmstate_full2")
+
+    merged = diff.rebase_snapshot(merged, use_snapshot_editor=True)
+    assert filecmp.cmp(merged.mem, full.mem, shallow=False)
 
 
 def test_device_reset(uvm):
