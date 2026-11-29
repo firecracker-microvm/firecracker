@@ -781,6 +781,49 @@ mod tests {
     }
 
     #[test]
+    fn test_qcow2_v2_discard_keeps_explicit_backing_hidden() {
+        use std::os::unix::fs::FileExt;
+        use vmm_sys_util::tempfile::TempFile;
+
+        let file = create_test_qcow2();
+        file.as_file().write_all_at(&2u32.to_be_bytes(), 4).unwrap();
+        let backing = TempFile::new().unwrap();
+        backing.as_file().set_len(2 * 1024 * 1024).unwrap();
+        backing
+            .as_file()
+            .write_all_at(&vec![0x77; 2 * IO_BUFFER_SIZE], 0)
+            .unwrap();
+        let mem = single_region_mem_dirty_tracking(4096);
+        for discard in [true, false] {
+            let mut engine = Qcow2FileEngine::from_file_with_engine(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(file.as_path())
+                    .unwrap(),
+                file.as_path(),
+                false,
+                FileEngineType::Sync,
+                None,
+                Some(backing.as_path().to_str().unwrap()),
+            )
+            .unwrap();
+            if discard {
+                engine
+                    .discard((512, u32::try_from(IO_BUFFER_SIZE).unwrap()))
+                    .unwrap();
+                engine.flush().unwrap();
+            }
+            for (offset, byte) in [(0, 0x77), (512, 0), (65536, 0), (66048, 0x77)] {
+                engine.read(offset, &mem, GuestAddress(0), 512).unwrap();
+                let mut actual = [0; 512];
+                mem.read_slice(&mut actual, GuestAddress(0)).unwrap();
+                assert_eq!(actual, [byte; 512]);
+            }
+        }
+    }
+
+    #[test]
     fn test_qcow2_async_failed_registration_releases_lock() {
         use std::os::unix::fs::FileExt;
 

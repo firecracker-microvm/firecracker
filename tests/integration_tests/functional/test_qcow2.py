@@ -166,6 +166,40 @@ def test_qcow2_discard_storage_failure(uvm, io_engine, num_queues):
     assert json.loads(result.stdout).get("corruptions", 0) == 0
 
 
+@pin_pci(False)
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_qcow2_cow_sync_failure(uvm, io_engine, num_queues):
+    """Failed COW preservation keeps the old mapping and allows further requests."""
+    _deny_storage_syscall(uvm)
+    uvm.spawn()
+    uvm.basic_config()
+    uvm.add_net_iface()
+    image, expected = _image(uvm, "cow-sync-error")
+    uvm.add_drive(
+        "qcow2",
+        image,
+        image_format="Qcow2",
+        io_engine=io_engine,
+        num_queues=num_queues,
+        cache_type="Writeback",
+    )
+    uvm.start()
+    source = Path(uvm.fsfiles) / "cow-write.bin"
+    source.write_bytes(bytes([0xA7]) * 4096)
+    uvm.ssh.scp_put(str(source), "/dev/shm/cow-write")
+    for _ in range(2):
+        rc, _, _ = uvm.ssh.run(
+            "dd if=/dev/shm/cow-write of=/dev/vdb bs=512 seek=769 count=8 "
+            "oflag=direct conv=notrunc status=none"
+        )
+        assert rc != 0
+        _assert_guest_data(uvm, expected)
+    uvm.kill()
+    result = run_cmd(["qemu-img", "check", "-f", "qcow2", "--output=json", str(image)])
+    assert result.returncode in (0, 3), (result.stdout, result.stderr)
+    assert json.loads(result.stdout).get("corruptions", 0) == 0
+
+
 def _assert_queue_mode(vm, num_queues, drive_id="qcow2", *, io_engine=None):
     assert (f"fc_q0_{drive_id}" in get_threads(vm.firecracker_pid)) == (
         num_queues is not None
