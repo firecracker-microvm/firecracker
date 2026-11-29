@@ -130,6 +130,13 @@ and this project adheres to
 
 ### Fixed
 
+- [#6494](https://github.com/firecracker-microvm/firecracker/issues/6494): Fixed
+  diff snapshots keeping the old contents of memory that the balloon device
+  discarded. A discarded range reads as zeroes in the guest, but it was not
+  recorded as written, so a diff snapshot taken with `track_dirty_pages` left it
+  out, and a memory file merged from the base snapshot and the diff still held
+  what the guest had there before. Discarded ranges are now marked dirty.
+
 - [#6302](https://github.com/firecracker-microvm/firecracker/issues/6302): Fixed
   AMX tile state being lost after a snapshot restore. The IA32_XFD and
   IA32_XFD_ERR MSRs are now saved in snapshots. Without them a restored guest
