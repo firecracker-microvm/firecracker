@@ -759,6 +759,20 @@ impl GuestRegionMmapExt {
             ));
         };
 
+        let discarded = self.discard_checked_range(start, end);
+        // The range reads as zeroes from here on, whether its pages were freed or zeroed.
+        // Record it as written, so that a diff snapshot stores the zeroes. Otherwise the diff
+        // leaves the range out, and a memory file made from an older snapshot and this diff
+        // still holds what the guest had there before the discard. As for any other write, the
+        // mark is set after the change. It is also set if the discard failed, because a part of
+        // the range may have been discarded by then.
+        self.bitmap().mark_dirty(u64_to_usize(start), len);
+        discarded
+    }
+
+    /// Discards `[start, end)` of this region. The caller has checked that the range is host
+    /// page aligned and inside the region.
+    fn discard_checked_range(&self, start: u64, end: u64) -> Result<(), GuestMemoryError> {
         // Only whole backing pages can be freed. With hugetlbfs, the partial huge pages at either
         // end of the range are zeroed instead, which allocates them if they were not backed yet.
         // Linux guests inflate the traditional balloon at most 1 MiB at a time, so with
@@ -2338,6 +2352,93 @@ mod tests {
                 .unwrap_err(),
             GuestMemoryError::InvalidGuestAddress(_)
         );
+    }
+
+    #[test]
+    fn test_discard_range_marks_dirty() {
+        let page_size = host_page_size();
+        let regions = vec![(GuestAddress(0), 4 * page_size)];
+        let mem = into_region_ext(anonymous(&regions, true, HugePageConfig::None).unwrap());
+        let dirty_at = |page: usize| {
+            mem.get_slices(GuestAddress((page * page_size) as u64), 1)
+                .flatten()
+                .all(|slice| slice.bitmap().dirty_at(0))
+        };
+        assert!(!(0..4).any(dirty_at));
+
+        // A discard changes what the guest reads in its range, so the range counts as written.
+        mem.discard_range(GuestAddress(page_size as u64), 2 * page_size)
+            .unwrap();
+        assert!(!dirty_at(0));
+        assert!(dirty_at(1));
+        assert!(dirty_at(2));
+        assert!(!dirty_at(3));
+
+        // A discard that is rejected marks nothing.
+        mem.reset_dirty();
+        let region = mem.iter().next().unwrap();
+        region
+            .discard_range(MemoryRegionAddress(0x20), page_size)
+            .unwrap_err();
+        region
+            .discard_range(MemoryRegionAddress(page_size as u64), 4 * page_size)
+            .unwrap_err();
+        assert!(!(0..4).any(dirty_at));
+    }
+
+    #[test]
+    fn test_dump_dirty_after_discard() {
+        let page_size = host_page_size();
+        let regions = [(GuestAddress(0), 2 * page_size)];
+        let guest_memory =
+            into_region_ext(anonymous(&regions, true, HugePageConfig::None).unwrap());
+        let ones = vec![1u8; page_size];
+        let zeros = vec![0u8; page_size];
+
+        // Only Firecracker's own bitmap is at work here: the guest (KVM's log) writes nothing.
+        let take = || {
+            let mut dirty_bitmap = guest_memory.take_dirty();
+            guest_memory
+                .merge_slot_kvm_dirty_logs(&mut dirty_bitmap, |_| Ok::<_, ()>(vec![0]))
+                .unwrap();
+            dirty_bitmap
+        };
+
+        // A first dump holds both pages.
+        guest_memory
+            .write(
+                &[ones.as_slice(), ones.as_slice()].concat(),
+                GuestAddress(0),
+            )
+            .unwrap();
+        let mut file = TempFile::new().unwrap().into_file();
+        guest_memory.dump_dirty(&mut file, &take()).unwrap();
+
+        // The first page is discarded, and the guest does not touch it again.
+        guest_memory
+            .discard_range(GuestAddress(0), page_size)
+            .unwrap();
+
+        // A second dump goes on top of the first one, the way a diff snapshot is merged into
+        // the snapshot that it is based on.
+        file.seek(SeekFrom::Start(0)).unwrap();
+        guest_memory.dump_dirty(&mut file, &take()).unwrap();
+
+        // The merged file holds what the guest reads now: zeroes in the discarded page.
+        let mut merged = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut merged).unwrap();
+        assert_eq!([zeros.as_slice(), ones.as_slice()].concat(), merged);
+
+        // The discarded page is written again. A third dump on top holds the new content.
+        let twos = vec![2u8; page_size];
+        guest_memory.write(&twos, GuestAddress(0)).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        guest_memory.dump_dirty(&mut file, &take()).unwrap();
+        merged.clear();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut merged).unwrap();
+        assert_eq!([twos.as_slice(), ones.as_slice()].concat(), merged);
     }
 
     #[test]
