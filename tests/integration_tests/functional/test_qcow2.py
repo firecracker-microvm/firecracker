@@ -491,9 +491,10 @@ def test_qcow2_snapshot_sync_failure(uvm, io_engine, num_queues):
         connection.settimeout(5)
         connection.sendall(b"x")
         assert connection.recv(1) == b"x"
+        # Keep writes allocated: this fault targets snapshot sync, not COW preservation.
         for attempt in range(2):
             _write_pattern(
-                uvm, expected, (6 + attempt) * CLUSTER_SIZE + 512, 4096, 23, flush=False
+                uvm, expected, attempt * CLUSTER_SIZE + 512, 4096, 23, flush=False
             )
             uvm.pause()
             with pytest.raises(
@@ -546,7 +547,8 @@ def test_qcow2_force_unplug_sync_failure(uvm, io_engine, num_queues):
             )
             assert rc == 0
     _assert_queue_mode(uvm, num_queues, io_engine=io_engine)
-    _write_pattern(uvm, expected, 6 * CLUSTER_SIZE + 512, 4096, 73, flush=False)
+    # Keep writes allocated so only unplug encounters the injected synchronization failure.
+    _write_pattern(uvm, expected, 512, 4096, 73, flush=False)
     config = uvm.api.vm_config.get().json()
     assert uvm.state == "Running"
 
@@ -564,7 +566,7 @@ def test_qcow2_force_unplug_sync_failure(uvm, io_engine, num_queues):
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _assert_guest_data(uvm, expected)
         _write_pattern(
-            uvm, expected, (8 + attempt) * CLUSTER_SIZE + 512, 4096, 47, flush=False
+            uvm, expected, attempt * CLUSTER_SIZE + 512, 4096, 47, flush=False
         )
         _assert_guest_data(uvm, expected)
     uvm.kill()
@@ -736,7 +738,7 @@ def test_qcow2_rejects_unsupported_images(uvm, io_engine, num_queues, feature):
         ),
         "encrypted": (
             "encrypt.format=luks,encrypt.key-secret=key,encrypt.iter-time=1",
-            "qcow2 encryption method 2 is not supported",
+            "Encrypted qcow2 images are not supported",
         ),
         "extended-l2": ("extended_l2=on", "Unrecognized incompatible feature"),
     }[feature]

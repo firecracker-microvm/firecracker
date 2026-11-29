@@ -1,17 +1,15 @@
 // Copyright (c) 2026 Tencent. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::any::Any;
-use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::{fmt, io};
 
 use imago::file::File as ImagoFile;
 use imago::format::access::FormatAccess;
-use imago::format::drivers::PreparedDataMapping;
+use imago::format::drivers::{FormatDriverInstance, PreparedDataMapping};
 use imago::qcow2::Qcow2;
 use imago::raw::Raw;
 use imago::{Mapping, Storage, StorageExt, StorageOpenOptions};
@@ -101,7 +99,6 @@ struct AsyncRequest {
     write: bool,
     chunk_len: u32,
     host_offset: u64,
-    mapping_state: Option<Box<dyn Any + Send>>,
 }
 
 impl fmt::Debug for AsyncRequest {
@@ -126,6 +123,8 @@ impl Qcow2FileEngine {
 
     /// Open an image with synchronous metadata and optional io_uring payload transfers.
     /// A replacement may reuse the previously registered completion event.
+    /// New/COW mappings complete their payload on this worker before committing; existing
+    /// mappings retain deferred io_uring completion.
     pub fn from_file_with_engine(
         file: File,
         path: &Path,
@@ -150,6 +149,7 @@ impl Qcow2FileEngine {
             file.try_lock()
         }
         .map_err(|err| Qcow2IoError::Open(err.into()))?;
+        let probe_file = file.try_clone().map_err(Qcow2IoError::Open)?;
         let async_io = if engine == FileEngineType::Async {
             let completion_evt = match completion_evt {
                 Some(evt) => evt,
@@ -224,8 +224,14 @@ impl Qcow2FileEngine {
             .transpose()
             .map_err(Qcow2IoError::Open)?;
         let backing_size = backing.as_ref().map(FormatAccess::size);
-        let mut qcow2 =
-            Qcow2::<ImagoFile>::open_image(storage, !read_only).map_err(Qcow2IoError::Open)?;
+        // ponytail: Probe under the same lock before writable open can clear autoclear bits.
+        // Re-reading metadata at writable open avoids a separate header-validation API.
+        let probe = ImagoFile::from_open_file(
+            probe_file,
+            StorageOpenOptions::new().filename(path).direct(false),
+        )
+        .map_err(Qcow2IoError::Open)?;
+        let qcow2 = Qcow2::<ImagoFile>::open_image(probe, false).map_err(Qcow2IoError::Open)?;
         if qcow2.implicit_backing_file().is_some() || qcow2.requires_external_data_file() {
             let message = if qcow2.requires_external_data_file() {
                 "qcow2 external data files are not permitted"
@@ -242,15 +248,18 @@ impl Qcow2FileEngine {
                 .validate_active_metadata()
                 .map_err(Qcow2IoError::Open)?;
         }
-        qcow2.set_backing(backing);
-        qcow2.set_discard_passthrough(true);
-        let access = FormatAccess::new(qcow2);
-        if backing_size.is_some_and(|size| size != access.size() || size % 512 != 0) {
+        if backing_size.is_some_and(|size| size != qcow2.size() || size % 512 != 0) {
             return Err(Qcow2IoError::Open(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Raw backing size must equal the QCOW2 virtual size and be sector aligned",
             )));
         }
+        drop(qcow2);
+        let mut qcow2 =
+            Qcow2::<ImagoFile>::open_image(storage, !read_only).map_err(Qcow2IoError::Open)?;
+        qcow2.set_backing(backing);
+        qcow2.set_discard_passthrough(true);
+        let access = FormatAccess::new(qcow2);
 
         log_dev_preview_warning("QCOW2 disk images", None);
         Ok(Self {
@@ -307,7 +316,6 @@ impl Qcow2FileEngine {
             write,
             chunk_len: 0,
             host_offset: 0,
-            mapping_state: None,
         };
         if offset.checked_add(u64::from(count)).is_none() {
             let error = Self::transfer_error(&request, io::ErrorKind::InvalidInput.into());
@@ -345,6 +353,7 @@ impl Qcow2FileEngine {
             let offset = request.offset + u64::from(request.completed);
             let len = (request.count - request.completed)
                 .min(u32::try_from(IO_BUFFER_SIZE).expect("64 KiB fits in u32"));
+            let mut mapping_state = None;
             let prepared = if request.write {
                 self.access
                     .prepare_data_mapping(offset, u64::from(len), true)
@@ -362,7 +371,7 @@ impl Qcow2FileEngine {
                         request.host_offset = mapping.offset();
                         request.chunk_len = u32::try_from(mapping.length())
                             .expect("Prepared mapping is bounded by chunk length");
-                        request.mapping_state = mapping.into_state();
+                        mapping_state = mapping.into_state();
                         Ok(true)
                     })
             } else {
@@ -431,10 +440,52 @@ impl Qcow2FileEngine {
                 )
             };
             let state = self.async_io.as_mut().expect("Async request owns a ring");
-            match state.ring.push(operation) {
-                Ok(()) => state.active = Some(request),
-                Err((err, ())) => self.finish_request(request, Err(Qcow2IoError::IoUring(err))),
+            if let Err((err, ())) = state.ring.push(operation) {
+                self.finish_request(request, Err(Qcow2IoError::IoUring(err)));
+                return;
             }
+            if let Some(mapping_state) = mapping_state {
+                // ponytail: New mappings wait on this worker so imago's non-Send lock guard
+                // never escapes this call. A thread-affine executor is the upgrade path if
+                // allocating-write latency requires pipelining. Existing mappings stay async.
+                state.ring.submit_and_wait_all().unwrap_or_else(|err| {
+                    // The kernel may still own the buffer and allocation; dropping either is
+                    // unsafe.
+                    crate::logger::error!("Failed to stop allocating QCOW2 payload: {err}");
+                    std::process::abort();
+                });
+                let result = state
+                    .ring
+                    .pop()
+                    .map_err(Qcow2IoError::IoUring)
+                    .and_then(|completion| {
+                        completion
+                            .expect("Sole allocating payload completed")
+                            .result()
+                            .map_err(Qcow2IoError::Write)
+                    })
+                    .and_then(|count| {
+                        if count != request.chunk_len {
+                            return Err(Qcow2IoError::Write(io::ErrorKind::WriteZero.into()));
+                        }
+                        let storage = self.access.inner().collect_storage_dependencies()[0];
+                        self.access
+                            .commit_data_mapping(PreparedDataMapping::to_commit(
+                                storage,
+                                request.host_offset,
+                                u64::from(request.chunk_len),
+                                mapping_state,
+                            ))
+                            .map_err(Qcow2IoError::Write)
+                    });
+                if let Err(err) = result {
+                    self.finish_request(request, Err(err));
+                    return;
+                }
+                request.completed += request.chunk_len;
+                continue;
+            }
+            state.active = Some(request);
             return;
         }
         let count = request.count;
@@ -470,7 +521,7 @@ impl Qcow2FileEngine {
                 .submit_and_wait_all()
                 .map_err(Qcow2IoError::IoUring)?;
             while state.ring.pop().map_err(Qcow2IoError::IoUring)?.is_some() {}
-            // Dropping a prepared mapping defers its allocations' release without metadata I/O.
+            // No prepared mapping escapes advance_request; later chunks remain unallocated.
             state.active.take();
             state.completed.take();
         }
@@ -501,24 +552,8 @@ impl Qcow2FileEngine {
                 .into())
             }
         });
-        let result = result.and_then(|()| {
-            if request.write {
-                let storage = self.access.inner().collect_storage_dependencies()[0];
-                let mapping = match request.mapping_state.take() {
-                    Some(state) => PreparedDataMapping::to_commit(
-                        storage,
-                        request.host_offset,
-                        u64::from(request.chunk_len),
-                        state,
-                    ),
-                    None => PreparedDataMapping::existing(
-                        storage,
-                        request.host_offset,
-                        u64::from(request.chunk_len),
-                    ),
-                };
-                self.access.commit_data_mapping(mapping)
-            } else {
+        let result = result.map(|()| {
+            if !request.write {
                 request
                     .mem
                     .get_slice(request.addr, request.count as usize)
@@ -526,7 +561,6 @@ impl Qcow2FileEngine {
                     .subslice(request.completed as usize, request.chunk_len as usize)
                     .expect("Mapping is bounded by remaining request bytes")
                     .copy_from(&self.io_buffer[..request.chunk_len as usize]);
-                Ok(())
             }
         });
         if let Err(err) = result {
@@ -655,9 +689,30 @@ impl Qcow2FileEngine {
 
     /// Zero the guest range and reclaim unreferenced data where storage permits.
     pub fn discard(&mut self, range: (u64, u32)) -> Result<u32, Qcow2IoError> {
-        self.access
-            .discard_to_zero(range.0, u64::from(range.1))
-            .map_err(Qcow2IoError::Discard)?;
+        let result = self.access.discard_to_zero(range.0, u64::from(range.1));
+        if result
+            .as_ref()
+            .is_err_and(|err| err.kind() == io::ErrorKind::Unsupported)
+        {
+            // ponytail: v2 zeroes the range before generic discard, trading extra I/O for
+            // simple handling. A format-native zero-discard could avoid the full-range write.
+            self.io_buffer.fill(0);
+            for completed in (0..range.1).step_by(IO_BUFFER_SIZE) {
+                let len = ((range.1 - completed) as usize).min(IO_BUFFER_SIZE);
+                self.access
+                    .write(&self.io_buffer[..len], range.0 + u64::from(completed))
+                    .map_err(Qcow2IoError::Discard)?;
+            }
+            // Header backing is rejected at open. Only discard to implicit zeroes when no
+            // explicit backing is attached; otherwise that would reveal its original data.
+            if self.access.inner().collect_storage_dependencies().len() == 1 {
+                self.access
+                    .discard_to_backing(range.0, u64::from(range.1))
+                    .map_err(Qcow2IoError::Discard)?;
+            }
+        } else {
+            result.map_err(Qcow2IoError::Discard)?;
+        }
         Ok(range.1)
     }
 
@@ -674,8 +729,8 @@ impl Qcow2FileEngine {
 impl Drop for Qcow2FileEngine {
     fn drop(&mut self) {
         if let Err(err) = self.drain(true) {
-            // Kernel I/O may still own the staging buffer and a prepared mapping.
-            // Continuing teardown would free memory or recycle clusters under that I/O.
+            // Kernel I/O may still own the staging buffer.
+            // Continuing teardown would free memory under that I/O.
             crate::logger::error!("Failed to stop QCOW2 I/O during teardown: {err}");
             std::process::abort();
         }
@@ -827,6 +882,9 @@ mod tests {
                     None,
                 )
                 .unwrap();
+                // Keep this a deferred mapped write so the injected enter failure exercises
+                // kick_submission_queue rather than the allocating-write completion path.
+                engine.write(512, &mem, GuestAddress(0), 512).unwrap();
                 engine
                     .start_request(
                         512,
@@ -989,7 +1047,7 @@ mod tests {
     #[test]
     fn test_qcow2_async_failed_and_cancelled_payload_preserves_mapping() {
         let file = create_test_qcow2();
-        let mem = single_region_mem_dirty_tracking(4096);
+        let mem = single_region_mem_dirty_tracking(IO_BUFFER_SIZE + 4096);
         mem.write_slice(&[0xa7; 512], GuestAddress(0)).unwrap();
         let mut engine = Qcow2FileEngine::from_file_with_engine(
             std::fs::OpenOptions::new()
@@ -1028,14 +1086,8 @@ mod tests {
                 true,
             )
             .unwrap();
-        let failed_host_offset = engine
-            .async_io
-            .as_ref()
-            .unwrap()
-            .active
-            .as_ref()
-            .unwrap()
-            .host_offset;
+        // Allocating writes have already consumed their CQE, without retaining a mapping guard.
+        assert!(engine.async_io.as_ref().unwrap().active.is_none());
         engine.drain(false).unwrap();
         let Err(Qcow2IoError::Write(error)) = engine.pop().unwrap().unwrap().1 else {
             panic!("Expected write failure");
@@ -1071,39 +1123,36 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(
-            engine
-                .async_io
-                .as_ref()
-                .unwrap()
-                .active
-                .as_ref()
-                .unwrap()
-                .host_offset,
-            failed_host_offset
-        );
+        // An engine may move to another worker after its non-Send mapping has been committed.
+        let mut engine = std::thread::spawn(move || engine).join().unwrap();
         engine.drain(false).unwrap();
         assert_eq!(engine.pop().unwrap().unwrap().1.unwrap(), 512);
-        let cancelled_offset = 2 * IO_BUFFER_SIZE as u64;
-        mem.write_slice(&[0xa7; 512], GuestAddress(0)).unwrap();
+        let mapped_offset = 2 * IO_BUFFER_SIZE as u64;
+        let cancelled_offset = mapped_offset + IO_BUFFER_SIZE as u64;
+        mem.write_slice(&vec![0; IO_BUFFER_SIZE], GuestAddress(0))
+            .unwrap();
         engine
-            .start_request(
-                cancelled_offset,
+            .write(
+                mapped_offset,
                 &mem,
                 GuestAddress(0),
-                512,
+                u32::try_from(IO_BUFFER_SIZE).unwrap(),
+            )
+            .unwrap();
+        mem.write_slice(&vec![0xa7; IO_BUFFER_SIZE + 512], GuestAddress(0))
+            .unwrap();
+        engine
+            .start_request(
+                mapped_offset,
+                &mem,
+                GuestAddress(0),
+                u32::try_from(IO_BUFFER_SIZE + 512).unwrap(),
                 PendingRequest::default(),
                 true,
             )
             .unwrap();
-        let cancelled_host = engine
-            .async_io
-            .as_ref()
-            .unwrap()
-            .active
-            .as_ref()
-            .unwrap()
-            .host_offset;
+        // The first mapped chunk is in flight; cancellation must not allocate the later chunk.
+        assert!(engine.async_io.as_ref().unwrap().active.is_some());
         engine.cancel().unwrap();
         engine
             .read(cancelled_offset, &mem, GuestAddress(0), 512)
@@ -1122,17 +1171,6 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(
-            engine
-                .async_io
-                .as_ref()
-                .unwrap()
-                .active
-                .as_ref()
-                .unwrap()
-                .host_offset,
-            cancelled_host
-        );
         engine.drain(false).unwrap();
         assert_eq!(engine.pop().unwrap().unwrap().1.unwrap(), 512);
         engine

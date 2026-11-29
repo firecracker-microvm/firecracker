@@ -147,6 +147,10 @@
                 "comment": "Needed for vsock"
             },
             {
+                "syscall": "fstatfs",
+                "comment": "Query filesystem alignment when opening buffered QCOW2 storage"
+            },
+            {
                 "syscall": "fstat",
                 "comment": "Used for drive patching & rescanning, for reading the local timezone from /etc/localtime"
             },
@@ -2016,6 +2020,10 @@
                         "comment": "F_DUPFD_CLOEXEC"
                     }
                 ]
+            },
+            {
+                "syscall": "fstatfs",
+                "comment": "Query filesystem alignment when opening buffered QCOW2 storage"
             },
             {
                 "syscall": "fstat",

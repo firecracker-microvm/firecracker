@@ -1851,15 +1851,25 @@ mod tests {
         let request_len = u32::try_from(count).unwrap();
         let addr = GuestAddress(0x6000);
         let mem = single_region_mem_dirty_tracking(0x40000);
+        let first_chunk = 65536;
+        let FileEngine::Qcow2(engine) = &mut block.resources_mut()[0].disk.file_engine else {
+            unreachable!()
+        };
+        engine
+            .write(0, &mem, addr, u32::try_from(first_chunk).unwrap())
+            .unwrap();
         mem.write_slice(&vec![0xa7; count], addr).unwrap();
         let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
         set_queue(&mut block, 0, vq.create_queue());
         let chain = RequestDescriptorChain::new(&vq);
-        chain.set_header(RequestHeader::new(VIRTIO_BLK_T_OUT, 1));
+        chain.set_header(RequestHeader::new(VIRTIO_BLK_T_OUT, 0));
         chain.data_desc.flags.set(VIRTQ_DESC_F_NEXT);
         chain.data_desc.addr.set(addr.raw_value());
         chain.data_desc.len.set(request_len);
-        block.activate(mem.clone(), default_interrupt()).unwrap();
+        // Keep the final IRQ reference on this unfiltered thread: debug OwnedFd drop checks
+        // use fcntl(F_GETFD), which the production vCPU filter intentionally does not allow.
+        let interrupt = default_interrupt();
+        block.activate(mem.clone(), interrupt.clone()).unwrap();
         simulate_queue_event(&mut block, None);
         assert!(block.resources()[0].disk.file_engine.is_busy());
         assert_eq!(vq.used.idx.get(), 0);
@@ -1881,11 +1891,12 @@ mod tests {
         let FileEngine::Qcow2(engine) = &mut block.resources_mut()[0].disk.file_engine else {
             unreachable!()
         };
-        engine.read(512, &mem, addr, request_len).unwrap();
+        engine.read(0, &mem, addr, request_len).unwrap();
         let mut actual = vec![0; count];
         mem.read_slice(&mut actual, addr).unwrap();
-        // The kernel payload finished, but its mapping was never published by reset.
-        assert!(actual.iter().all(|byte| *byte == 0));
+        // Reset drains the existing mapped chunk but must not allocate the later chunks.
+        assert!(actual[..first_chunk].iter().all(|byte| *byte == 0xa7));
+        assert!(actual[first_chunk..].iter().all(|byte| *byte == 0));
 
         mem.write_slice(&vec![0x5d; count], addr).unwrap();
         set_queue(&mut block, 0, vq.create_queue());
@@ -1910,7 +1921,7 @@ mod tests {
             true,
         )
         .unwrap();
-        reader.read(512, &mem, addr, request_len).unwrap();
+        reader.read(0, &mem, addr, request_len).unwrap();
         mem.read_slice(&mut actual, addr).unwrap();
         assert!(actual.iter().all(|byte| *byte == 0x5d));
     }
@@ -2870,14 +2881,6 @@ mod tests {
             );
             assert_eq!(block.lock_rate_limiter().ops().unwrap().budget(), ops - 1);
             assert_eq!(block.metrics.rate_limiter_throttled_events.count(), 1);
-            // Consume the software notification for the completion already handled above.
-            block.resources()[0]
-                .disk
-                .file_engine
-                .completion_evt()
-                .unwrap()
-                .read()
-                .unwrap();
 
             clock.advance(Duration::from_millis(100));
             block.process_rate_limiter_event();

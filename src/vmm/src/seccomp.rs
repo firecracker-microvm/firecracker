@@ -154,18 +154,21 @@ mod tests {
             include_str!("../../../resources/seccomp/aarch64-unknown-linux-musl.json"),
         ] {
             let filters: serde_json::Value = serde_json::from_str(policy).unwrap();
+            for thread in ["api", "vcpu"] {
+                let rules = filters[thread]["filter"].as_array().unwrap();
+                assert!(rules.iter().all(|rule| rule["syscall"] != "fstatfs"));
+            }
             for thread in ["vmm", "blk_worker"] {
                 let filter = &filters[thread];
                 assert_eq!(filter["filter_action"], "allow");
                 let rules = filter["filter"].as_array().unwrap();
-                for syscall in ["preadv", "pwritev", "fsync", "ftruncate"] {
+                for syscall in ["preadv", "pwritev", "fsync", "ftruncate", "fstatfs"] {
                     assert!(
                         rules
                             .iter()
                             .any(|rule| rule["syscall"] == syscall && rule.get("args").is_none())
                     );
                 }
-                assert!(rules.iter().all(|rule| rule["syscall"] != "fstatfs"));
                 for syscall in ["flock", "fcntl"] {
                     assert!(
                         rules

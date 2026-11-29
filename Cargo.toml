@@ -16,8 +16,7 @@ default-members = [
 resolver = "2"
 
 [patch.crates-io]
-# QCOW2 durability and validation fixes are pending an imago registry release.
-imago = { git = "https://github.com/ChengyuZhu6/imago.git", rev = "3c1a2c55e64a8ede5bee753fc453b68f28426b19" }
+imago = { git = "https://github.com/ChengyuZhu6/imago.git", rev = "2fb6a349f3982cc21ea55a1236e0ce1a34bc5d1e" }
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
