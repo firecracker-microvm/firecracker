@@ -140,7 +140,7 @@ The guest kernel image format is the one difference; for what each needs, see
 | ----------------------------- | ---------------------------------------------------------------- |
 | vCPUs per sandbox             | up to the parent's vCPU count, and at most 1024                  |
 | vCPU count granularity        | whole cores with dedicated CPUs, any count with `cpu_overcommit` |
-| Memory size                   | at least 64 MiB, a multiple of 2 MiB                             |
+| Memory size                   | at least 64 MiB, a multiple of 2 MiB; 256 MiB or more suggested  |
 | Per-NUMA-node memory slice    | a multiple of 128 MiB, except the highest `parent_numa`          |
 | Devices per sandbox           | 32, including hotplugged devices                                 |
 | Per-device DMB (confidential) | 2 to 256 MiB, a multiple of 2 MiB                                |
