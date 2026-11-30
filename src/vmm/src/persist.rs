@@ -139,6 +139,8 @@ pub enum CreateSnapshotError {
     SerializeMicrovmState(#[from] crate::snapshot::SnapshotError),
     /// Cannot perform {0} on the snapshot backing file: {1}
     SnapshotBackingFile(&'static str, io::Error),
+    /// `mem_file_path` is required for `Full` and `Diff` snapshots.
+    MissingMemFilePath,
 }
 
 /// Snapshot version
@@ -150,6 +152,10 @@ pub fn create_snapshot(
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
 ) -> Result<(), CreateSnapshotError> {
+    let Some(mem_file_path) = &params.mem_file_path else {
+        return Err(CreateSnapshotError::MissingMemFilePath);
+    };
+
     vmm.can_snapshot(params.snapshot_type)
         .map_err(CreateSnapshotError::MicrovmState)?;
 
@@ -173,7 +179,7 @@ pub fn create_snapshot(
     vmm.device_manager.commit_dirty();
 
     kvm_vm.snapshot_memory_to_path(
-        &params.mem_file_path,
+        mem_file_path,
         params.snapshot_type,
         params.sync_snapshot_files,
     )?;
@@ -1029,7 +1035,7 @@ mod tests {
         let mut params = CreateSnapshotParams {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: snapshot_file.as_path().to_path_buf(),
-            mem_file_path: mem_file.as_path().to_path_buf(),
+            mem_file_path: Some(mem_file.as_path().to_path_buf()),
             sync_snapshot_files: false,
         };
         let diff_rejected = |vmm: &mut Vmm, params: &CreateSnapshotParams| {
@@ -1046,16 +1052,40 @@ mod tests {
 
         // A failed Full snapshot does not count
         params.snapshot_type = SnapshotType::Full;
-        params.mem_file_path = "/nonexistent/mem".into();
+        params.mem_file_path = Some("/nonexistent/mem".into());
         create_snapshot(&mut vmm, &vm_info, &params).unwrap_err();
         params.snapshot_type = SnapshotType::Diff;
-        params.mem_file_path = mem_file.as_path().to_path_buf();
+        params.mem_file_path = Some(mem_file.as_path().to_path_buf());
         assert!(diff_rejected(&mut vmm, &params));
 
         params.snapshot_type = SnapshotType::Full;
         create_snapshot(&mut vmm, &vm_info, &params).unwrap();
         params.snapshot_type = SnapshotType::Diff;
         create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+    }
+
+    #[test]
+    fn test_snapshot_without_mem_file_path() {
+        let mut vmm = default_vmm();
+        vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
+        let vm_info = VmInfo::from(&vmm);
+        let snapshot_file = TempFile::new().unwrap();
+
+        // Full and Diff snapshots write guest memory to `mem_file_path`. A request without it is
+        // rejected before the microVM state is written.
+        for snapshot_type in [SnapshotType::Full, SnapshotType::Diff] {
+            let params = CreateSnapshotParams {
+                snapshot_type,
+                snapshot_path: snapshot_file.as_path().to_path_buf(),
+                mem_file_path: None,
+                sync_snapshot_files: false,
+            };
+            assert!(matches!(
+                create_snapshot(&mut vmm, &vm_info, &params),
+                Err(CreateSnapshotError::MissingMemFilePath)
+            ));
+        }
+        assert_eq!(snapshot_file.as_file().metadata().unwrap().len(), 0);
     }
 
     /// Restoring with `SharedMemfd` hands the handler the uffd and then the memfd, one memfd
