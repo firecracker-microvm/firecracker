@@ -488,7 +488,7 @@ enum NeDeviceError {
     NE_ERR_INFO_VECTORS_EXHAUSTED,
     /// the per-instance enclave quota has been reached
     NE_ERR_ENCLAVE_LIMIT,
-    /// the per-NUMA-node memory budget is exhausted
+    /// no enclave slot is left on a requested NUMA node
     NE_ERR_NO_MEM_SLOTS_ON_NODE,
     /// Exclusive upper bound; append new enclave-device codes immediately above
     /// this line.
