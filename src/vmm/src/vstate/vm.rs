@@ -596,14 +596,20 @@ impl KvmVm {
 
     /// Whether a vhost-user backend can map this VM's guest memory.
     ///
-    /// Guest memory is a shared memfd mapping only when a vhost-user device is
-    /// configured before boot. Otherwise it is anonymous, or a private mapping
-    /// of a read-only snapshot file, which a backend cannot map at all.
+    /// Guest memory is a shared memfd mapping when a vhost-user device or a
+    /// memory backend is configured before boot, or when it is restored with
+    /// `SharedMemfd`. Anonymous memory and a private mapping of a read-only
+    /// snapshot file cannot be mapped by a backend at all. Memory served by a
+    /// page fault handler is rejected too: a vhost-user backend maps the memfd
+    /// without the userfaultfd, so it would read holes where pages have not
+    /// been populated yet.
     pub fn vhost_user_memory_shareable(&self) -> bool {
         // Never empty after boot, so `all` cannot pass vacuously.
-        self.guest_memory()
-            .iter()
-            .all(|r| r.is_shared() && r.file_offset().is_some())
+        self.common.uffd.is_none()
+            && self
+                .guest_memory()
+                .iter()
+                .all(|r| r.is_shared() && r.file_offset().is_some())
     }
 
     /// Gets a mutable reference to this [`KvmVm`]'s [`ResourceAllocator`] object
@@ -835,11 +841,9 @@ impl KvmVm {
 
         let page_size = host_page_size();
         for region in guest_memory.iter() {
-            // Explicit hugetlbfs pages (MAP_HUGETLB) cannot be swapped out by Linux. On a
-            // non-UFFD, non-file-backed (or shared memfd) mapping, `mincore(2)` accurately reports
-            // every allocated huge page without reading untouched pages (which would otherwise
-            // allocate real 2 MiB huge pages, since huge pages have no shared zero page).
-            let use_mincore = region.is_hugetlb()
+            // Reading an untouched hugetlb page through the mapping allocates a huge page.
+            // A page fault handler, if present, must still supply missing pages on restore.
+            let skip_unallocated = region.is_hugetlb()
                 && !has_uffd
                 && (region.file_offset().is_none() || region.is_shared());
 
@@ -849,11 +853,21 @@ impl KvmVm {
                         .map_err(|_| Memory(MemoryError::SlotSizeTooLarge))?;
                     file.seek(SeekFrom::Current(ilen))
                         .map_err(|err| Memory(MemoryError::SeekError(err)))?;
-                } else if use_mincore {
-                    let slot_bitmap = mincore_bitmap(
-                        mem_slot.slice.ptr_guard_mut().as_ptr(),
-                        mem_slot.slice.len(),
-                    )?;
+                } else if skip_unallocated {
+                    let slot_bitmap = if let Some(backing) = region.file_offset() {
+                        // mincore can miss huge pages populated only in the backend's mapping.
+                        let offset =
+                            backing.start() + (mem_slot.guest_addr.0 - region.start_addr().0);
+                        mem_slot
+                            .hugetlb_memfd_bitmap(backing.file(), offset)
+                            .map_err(|err| CreateSnapshotError::MemoryBackingFile("read", err))?
+                    } else {
+                        // Linux cannot swap out anonymous hugetlb pages.
+                        mincore_bitmap(
+                            mem_slot.slice.ptr_guard_mut().as_ptr(),
+                            mem_slot.slice.len(),
+                        )?
+                    };
                     mem_slot
                         .dump_dirty(file, &slot_bitmap, page_size)
                         .map_err(Memory)?;
@@ -1510,6 +1524,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_full_snapshot_preserves_backend_writes_to_shared_huge_pages() {
+        use std::os::unix::fs::FileExt;
+
+        use vm_memory::{FileOffset, MmapRegion, VolatileMemory};
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::{Bytes, MemfdBacking};
+
+        if crate::vstate::memory::tests::free_hugepages_2m() < 4 {
+            println!("Skipping: fewer than four free 2 MiB huge pages available");
+            return;
+        }
+
+        let huge_pages = HugePageConfig::Hugetlbfs2M;
+        let size = huge_pages.page_size();
+        let mut backing = MemfdBacking::new(4 * size as u64, huge_pages).unwrap();
+        // Leave the first region untouched. The second starts at a different guest
+        // address than its offset in the memfd.
+        let layout = [
+            (GuestAddress(0), size),
+            (GuestAddress(2 * size as u64), 3 * size),
+        ];
+        let regions = backing.allocate(&layout, false, huge_pages).unwrap();
+        let mut vm = setup_vm();
+        vm.register_dram_memory_regions(regions).unwrap();
+
+        // Populate the neighboring page table entries in Firecracker. Only the backend
+        // faults in the middle page, so its entry in Firecracker's mapping can be empty.
+        for addr in [2 * size, 4 * size] {
+            vm.guest_memory()
+                .write_slice(&[1], GuestAddress(addr as u64))
+                .unwrap();
+        }
+        let offset = FileOffset::from_arc(Arc::clone(&backing.file), 2 * size as u64);
+        let backend = MmapRegion::<()>::from_file(offset, size).unwrap();
+        backend.get_slice(size - 1, 1).unwrap().copy_from(&[0xAAu8]);
+
+        let blocks = backing.file.metadata().unwrap().st_blocks();
+        let snap = TempFile::new().unwrap();
+        vm.snapshot_memory_to_path(snap.as_path(), SnapshotType::Full, false)
+            .unwrap();
+        let mut byte = [0];
+        snap.as_file()
+            .read_exact_at(&mut byte, (3 * size - 1) as u64)
+            .unwrap();
+        assert_eq!(byte, [0xAA]);
+        assert_eq!(backing.file.metadata().unwrap().st_blocks(), blocks);
+    }
+
+    #[test]
     fn test_failed_dirty_log_read_keeps_firecracker_marks() {
         use crate::vstate::memory::{Bitmap, Bytes};
 
@@ -1569,6 +1633,17 @@ pub(crate) mod tests {
             .allocate(&regions, false, HugePageConfig::None)
             .unwrap();
         vm.register_dram_memory_regions(gm).unwrap();
+        assert!(vm.vhost_user_memory_shareable());
+
+        // The same memory restored with `SharedMemfd`: a page fault handler serves
+        // it, so a vhost-user backend would read unpopulated pages as holes.
+        let uffd = userfaultfd::UffdBuilder::new()
+            .user_mode_only(false)
+            .create()
+            .unwrap();
+        vm.set_uffd(Some(uffd));
+        assert!(!vm.vhost_user_memory_shareable());
+        vm.set_uffd(None);
         assert!(vm.vhost_user_memory_shareable());
 
         // A snapshot file is mapped private: it has a descriptor and must still be

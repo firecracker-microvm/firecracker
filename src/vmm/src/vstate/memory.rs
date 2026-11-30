@@ -59,6 +59,8 @@ pub enum MemoryError {
     MemfdSetLen(std::io::Error),
     /// Total sum of memory regions exceeds largest possible file offset
     OffsetTooLarge,
+    /// Memory region at {0:#x} starts below the end of the previous one at {1:#x}
+    RegionsOutOfOrder(u64, u64),
     /// Memory region has zero size
     ZeroSize,
     /// Guest memory size of {0} bytes exceeds the architectural maximum of {1} bytes
@@ -438,6 +440,27 @@ impl From<&GuestMemorySlot<'_>> for kvm_userspace_memory_region {
 }
 
 impl<'a> GuestMemorySlot<'a> {
+    /// Find this slot's nonzero pages in a shared hugetlb memfd, including backend writes.
+    /// Reading the file returns zeros for holes without allocating huge pages.
+    pub(super) fn hugetlb_memfd_bitmap(&self, file: &File, offset: u64) -> io::Result<Vec<u64>> {
+        use std::os::unix::fs::FileExt;
+
+        let page_size = host_page_size();
+        let mut bitmap = vec![0; (self.slice.len() / page_size).div_ceil(64)];
+        let mut buf = vec![0; 64 * page_size];
+        for (i, word) in bitmap.iter_mut().enumerate() {
+            let start = i * buf.len();
+            let len = buf.len().min(self.slice.len() - start);
+            file.read_exact_at(&mut buf[..len], offset + start as u64)?;
+            for (bit, page) in buf[..len].chunks_exact(page_size).enumerate() {
+                if !is_buf_zero(page) {
+                    *word |= 1 << bit;
+                }
+            }
+        }
+        Ok(bitmap)
+    }
+
     /// Dumps the dirty pages in this slot onto the writer
     // Inlined into a large caller, this per-page loop runs out of registers and slows down.
     #[inline(never)]
@@ -1144,12 +1167,9 @@ impl MemfdBacking {
     }
 
     /// Maps `regions` `MAP_SHARED` from the memfd, one after the other, right after the regions
-    /// allocated so far. Fails if they do not fit in what is left of the memfd.
-    ///
-    /// # Panics
-    ///
-    /// If `regions` are not in increasing guest address order, or if any of them starts below the
-    /// end of a previously allocated region.
+    /// allocated so far. Fails if they do not fit in what is left of the memfd, if they are not in
+    /// increasing guest address order, or if any of them starts below the end of a previously
+    /// allocated region.
     pub fn allocate(
         &mut self,
         regions: &[(GuestAddress, usize)],
@@ -1158,13 +1178,9 @@ impl MemfdBacking {
     ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
         let mut next_guest_addr = self.next_guest_addr;
         for &(start, size) in regions {
-            assert!(
-                start >= next_guest_addr,
-                "memfd-backed region at {:#x} allocated after a region ending at {:#x}:\
-                 regions should be allocated in increasing order.",
-                start.0,
-                next_guest_addr.0
-            );
+            if start < next_guest_addr {
+                return Err(MemoryError::RegionsOutOfOrder(start.0, next_guest_addr.0));
+            }
             next_guest_addr = start
                 .checked_add(size as u64)
                 .ok_or(MemoryError::OffsetTooLarge)?;
@@ -1724,41 +1740,47 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "regions should be allocated in increasing order")]
     fn test_memfd_backing_guest_address_order_across_calls() {
         let page_size = host_page_size();
         let mut backing = MemfdBacking::new(2 * page_size as u64, HugePageConfig::None).unwrap();
 
         backing
             .allocate(
-                &[(GuestAddress(0x2000), page_size)],
+                &[(GuestAddress(2 * page_size as u64), page_size)],
                 false,
                 HugePageConfig::None,
             )
             .unwrap();
         // Starts below the end of the previous region.
-        let _ = backing.allocate(
-            &[(GuestAddress(0x1000), page_size)],
-            false,
-            HugePageConfig::None,
-        );
+        assert!(matches!(
+            backing.allocate(
+                &[(GuestAddress(page_size as u64), page_size)],
+                false,
+                HugePageConfig::None,
+            ),
+            Err(MemoryError::RegionsOutOfOrder(start, prev_end))
+                if start == page_size as u64 && prev_end == 3 * page_size as u64
+        ));
     }
 
     #[test]
-    #[should_panic(expected = "regions should be allocated in increasing order")]
     fn test_memfd_backing_guest_address_order_single_call() {
         let page_size = host_page_size();
         let mut backing = MemfdBacking::new(2 * page_size as u64, HugePageConfig::None).unwrap();
 
         // Out of order within a single call.
-        let _ = backing.allocate(
-            &[
-                (GuestAddress(0x2000), page_size),
-                (GuestAddress(0x1000), page_size),
-            ],
-            false,
-            HugePageConfig::None,
-        );
+        assert!(matches!(
+            backing.allocate(
+                &[
+                    (GuestAddress(2 * page_size as u64), page_size),
+                    (GuestAddress(page_size as u64), page_size),
+                ],
+                false,
+                HugePageConfig::None,
+            ),
+            Err(MemoryError::RegionsOutOfOrder(start, prev_end))
+                if start == page_size as u64 && prev_end == 3 * page_size as u64
+        ));
     }
 
     #[test]
