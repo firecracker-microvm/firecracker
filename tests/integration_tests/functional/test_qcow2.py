@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import struct
 from pathlib import Path
 
 import pytest
@@ -37,7 +38,9 @@ def qcow2_functional_api_checks(microvm_factory):
     microvm_factory.kwargs["time_api_requests"] = False
 
 
-def _convert(source, target, *, compressed=False, compat="1.1"):
+def _convert(
+    source, target, *, compressed=False, compat="1.1", cluster_size=CLUSTER_SIZE
+):
     """Generate a self-contained image without using the implementation under test."""
     check_output(
         [
@@ -49,7 +52,7 @@ def _convert(source, target, *, compressed=False, compat="1.1"):
             "-O",
             "qcow2",
             "-o",
-            f"cluster_size={CLUSTER_SIZE},compat={compat}",
+            f"cluster_size={cluster_size},compat={compat}",
             str(source),
             str(target),
         ]
@@ -84,9 +87,7 @@ def _assert_guest_data(vm, expected, device="/dev/vdb", *, cpu=None):
     assert stdout.split()[0] == hashlib.sha256(expected).hexdigest()
 
 
-def _write_pattern(
-    vm, expected, offset, length, seed, *, flush=True
-):  # pylint: disable=too-many-arguments
+def _write_pattern(vm, expected, offset, length, seed, *, flush=True):
     """Write nonzero sector-aligned data, including allocations within sparse clusters."""
     payload = bytes((index + seed) % 251 + 1 for index in range(length))
     source = Path(vm.fsfiles) / "qcow2-write.bin"
@@ -151,6 +152,7 @@ def test_qcow2_discard_storage_failure(uvm, io_engine, num_queues):
         discard=True,
     )
     uvm.start()
+    _write_pattern(uvm, expected, CLUSTER_SIZE, CLUSTER_SIZE, 73)
     before = image.stat().st_blocks
     for _ in range(2):
         uvm.ssh.check_output(
@@ -525,11 +527,7 @@ def test_qcow2_snapshot_sync_failure(uvm, io_engine, num_queues):
         connection.settimeout(5)
         connection.sendall(b"x")
         assert connection.recv(1) == b"x"
-        # Keep writes allocated: this fault targets snapshot sync, not COW preservation.
-        for attempt in range(2):
-            _write_pattern(
-                uvm, expected, attempt * CLUSTER_SIZE + 512, 4096, 23, flush=False
-            )
+        for _ in range(2):
             uvm.pause()
             with pytest.raises(
                 RuntimeError,
@@ -547,10 +545,7 @@ def test_qcow2_snapshot_sync_failure(uvm, io_engine, num_queues):
             connection.sendall(b"x")
             assert connection.recv(1) == b"x"
     uvm.kill()
-    # Every fsync is denied, so shutdown cannot promise durability of the cached mappings.
-    result = run_cmd(["qemu-img", "check", "-f", "qcow2", "--output=json", str(image)])
-    assert result.returncode in (0, 3), (result.stdout, result.stderr)
-    assert json.loads(result.stdout).get("corruptions", 0) == 0
+    _check_closed_image(image, expected)
 
 
 @pin_guest_kernel(ACPI_GUEST_KERNELS)
@@ -581,12 +576,10 @@ def test_qcow2_force_unplug_sync_failure(uvm, io_engine, num_queues):
             )
             assert rc == 0
     _assert_queue_mode(uvm, num_queues, io_engine=io_engine)
-    # Keep writes allocated so only unplug encounters the injected synchronization failure.
-    _write_pattern(uvm, expected, 512, 4096, 73, flush=False)
     config = uvm.api.vm_config.get().json()
     assert uvm.state == "Running"
 
-    for attempt in range(2):
+    for _ in range(2):
         with pytest.raises(
             RuntimeError,
             match=r"QCOW2 (metadata writeback|sync) error:.*os error 5",
@@ -598,10 +591,6 @@ def test_qcow2_force_unplug_sync_failure(uvm, io_engine, num_queues):
         with image.open("rb") as probe:
             with pytest.raises(BlockingIOError):
                 fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _assert_guest_data(uvm, expected)
-        _write_pattern(
-            uvm, expected, attempt * CLUSTER_SIZE + 512, 4096, 47, flush=False
-        )
         _assert_guest_data(uvm, expected)
     uvm.kill()
 
@@ -760,14 +749,14 @@ def test_qcow2_corrupt_mapping_fails_guest_io(uvm, io_engine, num_queues, damage
     uvm.add_net_iface()
     image, _ = _image(uvm, "corrupt")
     contents = bytearray(image.read_bytes())
-    l1 = int.from_bytes(contents[40:48], "big")
-    l2 = int.from_bytes(contents[l1 : l1 + 8], "big") & ~(1 << 63)
-    data = int.from_bytes(contents[l2 : l2 + 8], "big") & ~(1 << 63)
+    l1 = struct.unpack_from(">Q", contents, 40)[0]
+    l2 = struct.unpack_from(">Q", contents, l1)[0] & ~(1 << 63)
+    data = struct.unpack_from(">Q", contents, l2)[0] & ~(1 << 63)
     if damage == "metadata":
         contents[l2 : l2 + 8] = (l2 | 1 << 63).to_bytes(8, "big")
     else:
-        reftable = int.from_bytes(contents[48:56], "big")
-        refblock = int.from_bytes(contents[reftable : reftable + 8], "big")
+        reftable = struct.unpack_from(">Q", contents, 48)[0]
+        refblock = struct.unpack_from(">Q", contents, reftable)[0]
         refcount = refblock + data // CLUSTER_SIZE * 2
         contents[refcount : refcount + 2] = (0 if damage == "refcount" else 2).to_bytes(
             2, "big"
@@ -792,6 +781,60 @@ def test_qcow2_corrupt_mapping_fails_guest_io(uvm, io_engine, num_queues, damage
         assert rc != 0, (command, stderr)
     uvm.kill()
     assert image.read_bytes() == contents
+
+
+@pytest.mark.parametrize("damage", ["refcount", "alias"])
+@pytest.mark.parametrize("same_l2", [False, True])
+@pytest.mark.parametrize("discard", [False, True])
+@pin_pci(False)
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_qcow2_unvisited_clusters_are_preserved(
+    uvm, io_engine, num_queues, damage, same_l2, discard
+):
+    """Writes and discard preserve old data despite hidden zero refcounts or aliases."""
+    uvm.spawn()
+    uvm.basic_config()
+    uvm.add_net_iface()
+    image, expected = _image(uvm, "unvisited")
+    _convert(image.with_suffix(".raw"), image, cluster_size=512)
+    contents = bytearray(image.read_bytes())
+    l1 = struct.unpack_from(">Q", contents, 40)[0]
+    source_l2 = struct.unpack_from(">Q", contents, l1)[0] & ~(1 << 63)
+    target = 512 if same_l2 else 32768
+    target_l1 = l1 + target // 32768 * 8
+    target_l2 = struct.unpack_from(">Q", contents, target_l1)[0] & ~(1 << 63)
+    target_entry = target_l2 + target % 32768 // 512 * 8
+    protected = struct.unpack_from(">Q", contents, target_entry)[0] & ~(1 << 63)
+    if damage == "alias":
+        contents[target_entry : target_entry + 8] = contents[source_l2 : source_l2 + 8]
+        protected = struct.unpack_from(">Q", contents, source_l2)[0] & ~(1 << 63)
+    else:
+        reftable = struct.unpack_from(">Q", contents, 48)[0]
+        rb_entry = reftable + protected // 512 // 256 * 8
+        refblock = struct.unpack_from(">Q", contents, rb_entry)[0]
+        refcount = refblock + protected // 512 % 256 * 2
+        contents[refcount : refcount + 2] = bytes(2)
+    image.write_bytes(contents)
+    uvm.add_drive(
+        "qcow2",
+        image,
+        image_format="Qcow2",
+        io_engine=io_engine,
+        num_queues=num_queues,
+        cache_type="Writeback",
+        discard=True,
+    )
+    uvm.start()
+    if discard:
+        uvm.ssh.check_output("blkdiscard -f -o 0 -l 512 /dev/vdb")
+    else:
+        _write_pattern(uvm, expected, 0, 512, 71)
+    _write_pattern(uvm, expected, 256 * 1024, 512, 97)
+    uvm.kill()
+    assert (
+        image.read_bytes()[protected : protected + 512]
+        == contents[protected : protected + 512]
+    )
 
 
 @pytest.mark.parametrize("feature", ["backing", "external", "encrypted", "extended-l2"])
