@@ -141,6 +141,8 @@ pub enum CreateSnapshotError {
     SnapshotBackingFile(&'static str, io::Error),
     /// `mem_file_path` is required for `Full` and `Diff` snapshots.
     MissingMemFilePath,
+    /// Guest memory is too large for an `External` snapshot.
+    MemoryTooLarge,
 }
 
 /// Snapshot version
