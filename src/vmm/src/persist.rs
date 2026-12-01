@@ -183,8 +183,10 @@ pub fn create_snapshot(
         params.snapshot_type,
         params.sync_snapshot_files,
     )?;
-    // The memory file now holds all of the guest memory, so Diff snapshots can build on it
-    vmm.can_create_diff_snapshots = true;
+    // The memory file now holds all of the guest memory, whatever wrote it, so Diff snapshots
+    // can build on it
+    vmm.vhost_user_hotplugged = false;
+    vmm.passthrough_hotplugged = false;
 
     Ok(())
 }
@@ -1046,22 +1048,29 @@ mod tests {
             )
         };
 
-        // As if a passthrough device was hot-plugged and unplugged
-        vmm.can_create_diff_snapshots = false;
-        assert!(diff_rejected(&mut vmm, &params));
+        let hotplug: [fn(&mut Vmm); 2] = [
+            |vmm| vmm.vhost_user_hotplugged = true,
+            |vmm| vmm.passthrough_hotplugged = true,
+        ];
+        for hotplug in hotplug {
+            // As if such a device was hot-plugged and unplugged
+            hotplug(&mut vmm);
+            assert!(diff_rejected(&mut vmm, &params));
 
-        // A failed Full snapshot does not count
-        params.snapshot_type = SnapshotType::Full;
-        params.mem_file_path = Some("/nonexistent/mem".into());
-        create_snapshot(&mut vmm, &vm_info, &params).unwrap_err();
-        params.snapshot_type = SnapshotType::Diff;
-        params.mem_file_path = Some(mem_file.as_path().to_path_buf());
-        assert!(diff_rejected(&mut vmm, &params));
+            // A failed Full snapshot does not count
+            params.snapshot_type = SnapshotType::Full;
+            params.mem_file_path = Some("/nonexistent/mem".into());
+            create_snapshot(&mut vmm, &vm_info, &params).unwrap_err();
+            params.snapshot_type = SnapshotType::Diff;
+            params.mem_file_path = Some(mem_file.as_path().to_path_buf());
+            assert!(diff_rejected(&mut vmm, &params));
 
-        params.snapshot_type = SnapshotType::Full;
-        create_snapshot(&mut vmm, &vm_info, &params).unwrap();
-        params.snapshot_type = SnapshotType::Diff;
-        create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+            params.snapshot_type = SnapshotType::Full;
+            create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+            assert!(!vmm.vhost_user_hotplugged && !vmm.passthrough_hotplugged);
+            params.snapshot_type = SnapshotType::Diff;
+            create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+        }
     }
 
     #[test]

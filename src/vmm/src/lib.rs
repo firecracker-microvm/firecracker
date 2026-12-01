@@ -323,8 +323,12 @@ pub struct Vmm {
     pub vm: Vm,
     // Device manager
     device_manager: DeviceManager,
-    // Cleared once a device writing guest memory without dirty tracking is hot-plugged
-    can_create_diff_snapshots: bool,
+    // Whether a vhost-user device was hot-plugged since the last Full snapshot. Such a device
+    // writes guest memory without dirty tracking.
+    vhost_user_hotplugged: bool,
+    // Whether a passthrough device was hot-plugged since the last Full snapshot. Such a device
+    // writes guest memory without dirty tracking.
+    passthrough_hotplugged: bool,
 }
 
 impl Vmm {
@@ -509,7 +513,9 @@ impl Vmm {
             ));
         }
 
-        if snapshot_type == SnapshotType::Diff && !self.can_create_diff_snapshots {
+        if snapshot_type == SnapshotType::Diff
+            && (self.vhost_user_hotplugged || self.passthrough_hotplugged)
+        {
             return Err(MicrovmStateError::NotAllowed(
                 "Diff snapshots are not allowed after hot-plugging passthrough or vhost-user \
                  devices until a Full snapshot is taken"
@@ -815,7 +821,7 @@ impl Vmm {
             .hotplug_device(&self.vm, config, event_manager)?;
 
         if is_vhost_user {
-            self.can_create_diff_snapshots = false;
+            self.vhost_user_hotplugged = true;
         }
         Ok(())
     }
@@ -833,7 +839,7 @@ impl Vmm {
         self.device_manager
             .hotplug_passthrough_device(kvm_vm, config)?;
 
-        self.can_create_diff_snapshots = false;
+        self.passthrough_hotplugged = true;
         Ok(())
     }
 
