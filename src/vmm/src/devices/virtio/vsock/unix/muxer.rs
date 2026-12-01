@@ -35,6 +35,7 @@ use std::fmt::Debug;
 use std::io::Read;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
 
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 
@@ -44,7 +45,7 @@ use super::super::{VsockBackend, VsockChannel, VsockEpollListener, VsockError};
 use super::muxer_killq::MuxerKillQ;
 use super::muxer_rxq::MuxerRxQ;
 use super::{MuxerConnection, VsockUnixBackendError, defs};
-use crate::devices::virtio::vsock::metrics::METRICS;
+use crate::devices::virtio::vsock::metrics::{self, VsockDeviceMetrics};
 use crate::devices::virtio::vsock::packet::{VsockPacketRx, VsockPacketTx};
 use crate::logger::{IncMetric, debug, error, info, warn};
 use crate::vstate::memory::GuestMemoryMmap;
@@ -302,7 +303,7 @@ impl VsockEpollListener for VsockMuxer {
             Ok(ev_cnt) => self.handle_ready_events(ev_cnt),
             Err(err) => {
                 warn!("vsock: failed to consume muxer epoll event: {}", err);
-                METRICS.muxer_event_fails.inc();
+                self.metrics.muxer_event_fails.inc();
             }
         }
     }
@@ -332,6 +333,10 @@ impl VsockBackend for VsockMuxer {
         self.local_port_set.clear();
         self.local_port_last = (1u32 << 30) - 1;
     }
+
+    fn metrics(&self) -> Arc<VsockDeviceMetrics> {
+        self.metrics.clone()
+    }
 }
 
 impl VsockMuxer {
@@ -342,6 +347,10 @@ impl VsockMuxer {
         let host_sock = UnixListener::bind(&host_sock_path)
             .and_then(|sock| sock.set_nonblocking(true).map(|_| sock))
             .map_err(VsockUnixBackendError::UnixBind)?;
+
+        // The muxer creates the metrics instance for the vsock device and publishes it
+        // globally, so that the logger can serialize it on flush.
+        let metrics = metrics::register();
 
         let muxer = Self {
             cid,
@@ -436,6 +445,7 @@ impl VsockMuxer {
                                     self.cid,
                                     local_port,
                                     peer_port,
+                                    self.metrics.clone(),
                                 ),
                             )
                         })
@@ -450,7 +460,7 @@ impl VsockMuxer {
                     "vsock: unexpected event: fd={:?}, evset={:?}",
                     fd, event_set
                 );
-                METRICS.muxer_event_fails.inc();
+                self.metrics.muxer_event_fails.inc();
             }
         }
     }
@@ -540,7 +550,7 @@ impl VsockMuxer {
                 self.rxq.push(MuxerRx::ConnRx(key));
             }
             self.conn_map.insert(key, conn);
-            METRICS.conns_added.inc();
+            self.metrics.conns_added.inc();
         })
     }
 
@@ -585,7 +595,7 @@ impl VsockMuxer {
     fn remove_connection(&mut self, key: ConnMapKey) {
         if let Some(conn) = self.conn_map.remove(&key) {
             self.remove_listener(conn.as_raw_fd());
-            METRICS.conns_removed.inc();
+            self.metrics.conns_removed.inc();
         }
         self.free_local_port(key.local_port);
     }
@@ -595,7 +605,7 @@ impl VsockMuxer {
     /// it an RST packet.
     fn kill_connection(&mut self, key: ConnMapKey) {
         let mut had_rx = false;
-        METRICS.conns_killed.inc();
+        self.metrics.conns_killed.inc();
 
         self.conn_map.entry(key).and_modify(|conn| {
             had_rx = conn.has_pending_rx();
@@ -772,6 +782,7 @@ impl VsockMuxer {
                             pkt.hdr.dst_port(),
                             pkt.hdr.src_port(),
                             pkt.hdr.buf_alloc(),
+                            self.metrics.clone(),
                         ),
                     )
                 })
@@ -861,7 +872,7 @@ impl VsockMuxer {
                                 "vsock: error updating epoll listener for (lp={}, pp={}): {:?}",
                                 key.local_port, key.peer_port, err
                             );
-                            METRICS.muxer_event_fails.inc();
+                            self.metrics.muxer_event_fails.inc();
                         });
                 }
             } else {
@@ -880,7 +891,7 @@ impl VsockMuxer {
                         "vsock: error updating epoll listener for (lp={}, pp={}): {:?}",
                         key.local_port, key.peer_port, err
                     );
-                    METRICS.muxer_event_fails.inc();
+                    self.metrics.muxer_event_fails.inc();
                 });
             }
         }
@@ -904,7 +915,7 @@ impl VsockMuxer {
 
         if self.killq.is_empty() && !self.killq.is_synced() {
             self.killq = MuxerKillQ::from_conn_map(&self.conn_map);
-            METRICS.killq_resync.inc();
+            self.metrics.killq_resync.inc();
             // If we've just re-created the kill queue, we can sweep it again; maybe there's
             // more to kill.
             self.sweep_killq();
@@ -1188,13 +1199,13 @@ mod tests {
 
         assert_eq!(conn.get_polled_evset(), EventSet::IN);
 
-        assert_eq!(METRICS.conn_event_fails.count(), 0);
+        assert_eq!(ctx.muxer.metrics.conn_event_fails.count(), 0);
 
         let conn_eventfd = conn.as_raw_fd();
 
         ctx.muxer.handle_event(conn_eventfd, EventSet::OUT);
 
-        assert_eq!(METRICS.conn_event_fails.count(), 1);
+        assert_eq!(ctx.muxer.metrics.conn_event_fails.count(), 1);
     }
 
     #[test]
@@ -1695,12 +1706,6 @@ mod tests {
         let peer_port_last = peer_port_first + defs::MUXER_KILLQ_SIZE;
         let mut listener = ctx.create_local_listener(local_port);
 
-        // Save metrics relevant for this test.
-        let conns_added = METRICS.conns_added.count();
-        let conns_killed = METRICS.conns_killed.count();
-        let conns_removed = METRICS.conns_removed.count();
-        let killq_resync = METRICS.killq_resync.count();
-
         for peer_port in peer_port_first..=peer_port_last {
             ctx.init_tx_pkt(local_port, peer_port, uapi::VSOCK_OP_REQUEST);
             ctx.send();
@@ -1740,19 +1745,16 @@ mod tests {
         // Check that MUXER_KILLQ_SIZE + 2 connections were added
         // We count +2, because there are two extra connections being
         // done outside of the loop.
-        assert_eq!(
-            METRICS.conns_added.count(),
-            conns_added + u64::from(defs::MUXER_KILLQ_SIZE) + 2
-        );
+        assert_eq!(ctx.muxer.metrics.conns_added.count(), 130);
         // Check that MUXER_KILLQ_SIZE connections were killed
         assert_eq!(
-            METRICS.conns_killed.count(),
-            conns_killed + u64::from(defs::MUXER_KILLQ_SIZE)
+            ctx.muxer.metrics.conns_killed.count(),
+            u64::from(defs::MUXER_KILLQ_SIZE)
         );
         // No connections should be removed at this point.
-        assert_eq!(METRICS.conns_removed.count(), conns_removed);
+        assert_eq!(ctx.muxer.metrics.conns_removed.count(), 0);
 
-        assert_eq!(METRICS.killq_resync.count(), killq_resync + 1);
+        assert_eq!(ctx.muxer.metrics.killq_resync.count(), 1);
         // After sweeping the kill queue, it should now be synced (assuming the RX queue is larger
         // than the kill queue, since an RST packet will be queued for each killed connection).
         assert!(ctx.muxer.killq.is_synced());
@@ -1767,8 +1769,8 @@ mod tests {
 
         // The connections should have been removed here.
         assert_eq!(
-            METRICS.conns_removed.count(),
-            conns_removed + u64::from(defs::MUXER_KILLQ_SIZE)
+            ctx.muxer.metrics.conns_removed.count(),
+            u64::from(defs::MUXER_KILLQ_SIZE)
         );
 
         // There should be one more packet in the RX queue: the connection response our request
@@ -1841,35 +1843,24 @@ mod tests {
 
     #[test]
     fn test_vsock_basic_metrics() {
-        // Save the metrics values that we need tested.
-        let mut tx_packets_count = METRICS.tx_packets_count.count();
-        let mut rx_packets_count = METRICS.rx_packets_count.count();
-
-        let tx_bytes_count = METRICS.tx_bytes_count.count();
-        let rx_bytes_count = METRICS.rx_bytes_count.count();
-
-        let conns_added = METRICS.conns_added.count();
-        let conns_removed = METRICS.conns_removed.count();
+        let mut ctx = MuxerTestContext::new("vsock_basic_metrics");
 
         // Create a basic connection.
-        let mut ctx = MuxerTestContext::new("vsock_basic_metrics");
         let peer_port = 1025;
         let (mut stream, local_port) = ctx.local_connect(peer_port);
 
         // Once the handshake is done, we check that the TX bytes count has
         // not been increased.
-        assert_eq!(METRICS.tx_bytes_count.count(), tx_bytes_count);
+        assert_eq!(ctx.muxer.metrics.tx_bytes_count.count(), 0);
 
         // Check that one packet was sent through the handshake.
-        assert_eq!(METRICS.tx_packets_count.count(), tx_packets_count + 1);
-        tx_packets_count = METRICS.tx_packets_count.count();
+        assert_eq!(ctx.muxer.metrics.tx_packets_count.count(), 1);
 
         // Check that one packet was received through the handshake.
-        assert_eq!(METRICS.rx_packets_count.count(), rx_packets_count + 1);
-        rx_packets_count = METRICS.rx_packets_count.count();
+        assert_eq!(ctx.muxer.metrics.rx_packets_count.count(), 1);
 
         // Check that a new connection was added.
-        assert_eq!(METRICS.conns_added.count(), conns_added + 1);
+        assert_eq!(ctx.muxer.metrics.conns_added.count(), 1);
 
         // Send some data from guest to host.
         let data = [1, 2, 3, 4];
@@ -1877,13 +1868,10 @@ mod tests {
         ctx.send();
 
         // Check that tx_bytes was incremented.
-        assert_eq!(
-            METRICS.tx_bytes_count.count(),
-            tx_bytes_count + data.len() as u64
-        );
+        assert_eq!(ctx.muxer.metrics.tx_bytes_count.count(), data.len() as u64);
 
         // Check that one packet was accounted for.
-        assert_eq!(METRICS.tx_packets_count.count(), tx_packets_count + 1);
+        assert_eq!(ctx.muxer.metrics.tx_packets_count.count(), 2);
 
         // Send some data from the host to the guest.
         let data = [1, 2, 3, 4, 5, 6];
@@ -1892,20 +1880,193 @@ mod tests {
         ctx.recv();
 
         // Check that a packet was received.
-        assert_eq!(METRICS.rx_packets_count.count(), rx_packets_count + 1);
+        assert_eq!(ctx.muxer.metrics.rx_packets_count.count(), 2);
 
         // Check that the 6 bytes have been received.
-        assert_eq!(
-            METRICS.rx_bytes_count.count(),
-            rx_bytes_count + data.len() as u64
-        );
+        assert_eq!(ctx.muxer.metrics.rx_bytes_count.count(), data.len() as u64);
 
         // Send a connection reset.
         ctx.init_tx_pkt(local_port, peer_port, uapi::VSOCK_OP_RST);
         ctx.send();
 
-        // Check that the connection was removed.
-        assert_eq!(METRICS.conns_removed.count(), conns_removed + 1);
+        // Check that the connection was removed due to sending a rst packet.
+        assert_eq!(ctx.muxer.metrics.conns_removed.count(), 1);
+    }
+
+    #[test]
+    fn test_pending_connections_evict_oldest() {
+        // Fill every slot with host sockets that have not sent CONNECT.
+        let mut ctx = MuxerTestContext::new("pending_evict_oldest");
+        ctx.muxer.max_connections = TEST_MAX_CONNECTIONS;
+        let mut clients: Vec<_> = (0..TEST_MAX_CONNECTIONS)
+            .map(|_| ctx.pending_connect().0)
+            .collect();
+        assert_eq!(ctx.muxer.pending_connections.len(), TEST_MAX_CONNECTIONS);
+        assert!(ctx.muxer.conn_map.is_empty());
+
+        // One more host socket closes only the oldest pending one.
+        let (mut newest, newest_fd) = ctx.pending_connect();
+        assert_socket_closed(&mut clients[0]);
+        for client in &mut clients[1..] {
+            assert_socket_open(client);
+        }
+        assert_eq!(ctx.muxer.pending_connections.len(), TEST_MAX_CONNECTIONS);
+        assert_eq!(ctx.muxer.pending_connections.back(), Some(&newest_fd));
+
+        // Promoting a pending socket into a vsock connection needs no additional slot.
+        newest.write_all(b"CONNECT 52\n").unwrap();
+        ctx.notify_muxer();
+        assert_eq!(ctx.muxer.conn_map.len(), 1);
+        assert_eq!(
+            ctx.muxer.pending_connections.len(),
+            TEST_MAX_CONNECTIONS - 1
+        );
+        assert_socket_open(&mut clients[1]);
+    }
+
+    #[test]
+    fn test_peer_connection_evicts_oldest_pending() {
+        const LOCAL_PORT: u32 = 1026;
+        const PEER_PORT: u32 = 1025;
+
+        // Fill the limit with one established connection and pending host sockets.
+        let mut ctx = MuxerTestContext::new("peer_evicts_pending");
+        ctx.muxer.max_connections = TEST_MAX_CONNECTIONS;
+        let (mut established, _) = ctx.local_connect(52);
+        let mut clients: Vec<_> = (0..TEST_MAX_CONNECTIONS - 1)
+            .map(|_| ctx.pending_connect().0)
+            .collect();
+
+        // A guest-initiated connection closes the oldest pending socket, not the
+        // established connection.
+        let mut listener = ctx.create_local_listener(LOCAL_PORT);
+        ctx.init_tx_pkt(LOCAL_PORT, PEER_PORT, uapi::VSOCK_OP_REQUEST);
+        ctx.send();
+        let _stream = listener.accept();
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RESPONSE);
+        assert_eq!(ctx.muxer.conn_map.len(), 2);
+        assert_eq!(
+            ctx.muxer.pending_connections.len(),
+            TEST_MAX_CONNECTIONS - 2
+        );
+        assert_socket_closed(&mut clients[0]);
+        assert_socket_open(&mut clients[1]);
+        assert_socket_open(&mut established);
+    }
+
+    #[test]
+    fn test_connection_limit_without_pending_sockets() {
+        const LOCAL_PORT: u32 = 1026;
+        const PEER_PORT: u32 = 1025;
+
+        // Fill the limit with guest-initiated vsock connections only.
+        let mut ctx = MuxerTestContext::new("connection_limit");
+        ctx.muxer.max_connections = TEST_MAX_CONNECTIONS;
+        let mut listener = ctx.create_local_listener(LOCAL_PORT);
+        let mut streams = Vec::new();
+        for offset in 0..u32::try_from(TEST_MAX_CONNECTIONS).unwrap() {
+            ctx.init_tx_pkt(LOCAL_PORT, PEER_PORT + offset, uapi::VSOCK_OP_REQUEST);
+            ctx.send();
+            streams.push(listener.accept());
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RESPONSE);
+        }
+        assert!(ctx.muxer.pending_connections.is_empty());
+
+        // An incoming host connection is refused without dropping any vsock connection.
+        let mut client = UnixStream::connect(ctx.muxer.host_sock_path()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        assert_socket_closed(&mut client);
+        assert!(ctx.muxer.pending_connections.is_empty());
+
+        // Guest-initiated connections are refused as well.
+        ctx.init_tx_pkt(LOCAL_PORT, PEER_PORT - 1, uapi::VSOCK_OP_REQUEST);
+        ctx.send();
+        let mut rejected = listener.accept();
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+        assert_eq!(ctx.muxer.conn_map.len(), TEST_MAX_CONNECTIONS);
+        assert_socket_closed(&mut rejected);
+        for stream in &mut streams {
+            assert_socket_open(stream);
+        }
+    }
+
+    #[test]
+    fn test_evicted_socket_stale_event() {
+        // Fill every slot with host sockets that have not sent CONNECT, and have the oldest
+        // one send CONNECT just as a new host socket arrives.
+        let mut ctx = MuxerTestContext::new("evicted_stale_event");
+        ctx.muxer.max_connections = TEST_MAX_CONNECTIONS;
+        let (mut oldest, oldest_fd) = ctx.pending_connect();
+        let _clients: Vec<_> = (1..TEST_MAX_CONNECTIONS)
+            .map(|_| ctx.pending_connect().0)
+            .collect();
+        oldest.write_all(b"CONNECT 52\n").unwrap();
+        let mut newest = UnixStream::connect(ctx.muxer.host_sock_path()).unwrap();
+        newest.set_nonblocking(true).unwrap();
+
+        // `epoll_wait` does not guarantee event order, so build the batch by hand: the new
+        // host socket is accepted first, evicting the oldest socket, whose FD the new socket
+        // usually reuses.
+        let host_sock_fd = ctx.muxer.host_sock.as_raw_fd();
+        ctx.muxer.ready_events[0] =
+            EpollEvent::new(EventSet::IN, u64::try_from(host_sock_fd).unwrap());
+        ctx.muxer.ready_events[1] =
+            EpollEvent::new(EventSet::IN, u64::try_from(oldest_fd).unwrap());
+        ctx.muxer.handle_ready_events(2);
+
+        // The evicted socket's event is dropped instead of reaching the new socket.
+        assert_eq!(ctx.muxer.ready_events[1].events(), 0);
+        // The muxer closed the oldest socket with its CONNECT command unread, so the client
+        // sees a reset rather than EOF.
+        assert_eq!(
+            oldest.read(&mut [0u8; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        assert!(ctx.muxer.conn_map.is_empty());
+        assert_eq!(ctx.muxer.pending_connections.len(), TEST_MAX_CONNECTIONS);
+        let newest_fd = *ctx.muxer.pending_connections.back().unwrap();
+        assert!(matches!(
+            ctx.muxer.listener_map.get(&newest_fd),
+            Some(EpollListener::LocalStream(_))
+        ));
+        assert_socket_open(&mut newest);
+    }
+
+    #[test]
+    fn test_pending_connections_cleanup_and_reset() {
+        // Each way a pending socket leaves the queue: a valid CONNECT, an invalid
+        // command, and the client closing its end.
+        let mut ctx = MuxerTestContext::new("pending_cleanup");
+        let (mut valid, _) = ctx.pending_connect();
+        let (mut invalid, _) = ctx.pending_connect();
+        let (closed, _) = ctx.pending_connect();
+        valid.write_all(b"CONNECT 52\n").unwrap();
+        ctx.notify_muxer();
+        assert_eq!(ctx.muxer.pending_connections.len(), 2);
+        assert_eq!(ctx.muxer.conn_map.len(), 1);
+        invalid.write_all(b"INVALID 52\n").unwrap();
+        ctx.notify_muxer();
+        assert_socket_closed(&mut invalid);
+        assert_eq!(ctx.muxer.pending_connections.len(), 1);
+        drop(closed);
+        ctx.notify_muxer();
+        assert!(ctx.muxer.pending_connections.is_empty());
+
+        // Reset closes pending sockets and clears the queue, and the muxer accepts new
+        // host sockets after reactivation.
+        let (mut pending, _) = ctx.pending_connect();
+        ctx.muxer.reset();
+        assert!(ctx.muxer.pending_connections.is_empty());
+        assert!(ctx.muxer.conn_map.is_empty());
+        assert!(ctx.muxer.listener_map.is_empty());
+        assert_socket_closed(&mut pending);
+        ctx.muxer.activate().unwrap();
+        let (_client, _) = ctx.pending_connect();
+        assert_eq!(ctx.muxer.pending_connections.len(), 1);
     }
 
     #[test]

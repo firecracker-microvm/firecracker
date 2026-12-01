@@ -58,6 +58,8 @@ pub enum MemoryError {
     MemfdSetLen(std::io::Error),
     /// Total sum of memory regions exceeds largest possible file offset
     OffsetTooLarge,
+    /// Memory region at {0:#x} starts below the end of the previous one at {1:#x}
+    RegionsOutOfOrder(u64, u64),
     /// Memory region has zero size
     ZeroSize,
     /// Guest memory size of {0} bytes exceeds the architectural maximum of {1} bytes
@@ -446,67 +448,55 @@ impl<'a> GuestMemorySlot<'a> {
         dirty_bitmap: &[u64],
         page_size: usize,
     ) -> Result<(), MemoryError> {
-        let mut write_size = 0;
-        let mut skip_size = 0;
-        let mut dirty_batch_start = 0;
+        // A slot is a whole number of pages: KVM rejects any other size.
+        let pages = self.slice.len() / page_size;
+        assert_eq!(dirty_bitmap.len(), pages.div_ceil(64));
 
-        assert_eq!(
-            dirty_bitmap.len(),
-            (self.slice.len() / page_size).div_ceil(64)
-        );
-
-        for (i, v) in dirty_bitmap.iter().enumerate() {
-            for j in 0..64 {
-                let is_page_dirty = ((v >> j) & 1u64) != 0u64;
-                let page_offset = ((i * 64) + j) * page_size;
-
-                // We process 64 pages at a time, however the number of pages
-                // in the slot might not be a multiple of 64. We need to break
-                // once we go past the last page that is actually part of the
-                // region.
-                if page_offset >= self.slice.len() {
-                    break;
-                }
-
-                if is_page_dirty {
-                    // We are at the start of a new batch of dirty pages.
-                    if skip_size > 0 {
-                        // Seek forward over the unmodified pages.
-                        let offset = skip_size
-                            .try_into()
-                            .map_err(|_| MemoryError::SlotSizeTooLarge)?;
-                        writer
-                            .seek(SeekFrom::Current(offset))
-                            .map_err(MemoryError::SeekError)?;
-                        dirty_batch_start = page_offset;
-                        skip_size = 0;
-                    }
-                    write_size += page_size;
-                } else {
-                    // We are at the end of a batch of dirty pages.
-                    if write_size > 0 {
-                        // Dump the dirty pages.
-                        let slice = &self.slice.subslice(dirty_batch_start, write_size)?;
-                        writer.write_all_volatile(slice)?;
-                        write_size = 0;
-                    }
-                    skip_size += page_size;
-                }
+        // The first page at or after `page` whose bit is `dirty`, or `pages` if there is none. A
+        // clean page is a set bit in the inverted word.
+        let next = |page: usize, dirty: bool| {
+            if page >= pages {
+                return pages;
             }
-        }
-
-        if write_size > 0 {
-            writer.write_all_volatile(&self.slice.subslice(dirty_batch_start, write_size)?)?;
-        }
-
-        // Advance the cursor even if the trailing pages are clean, so that the
-        // next slot starts writing at the correct offset.
-        if skip_size > 0 {
+            let invert = if dirty { 0 } else { u64::MAX };
+            let mut word = page / 64;
+            let mut bits = (dirty_bitmap[word] ^ invert) & (u64::MAX << (page % 64));
+            while bits == 0 {
+                word += 1;
+                if word * 64 >= pages {
+                    return pages;
+                }
+                bits = dirty_bitmap[word] ^ invert;
+            }
+            (word * 64 + bits.trailing_zeros() as usize).min(pages)
+        };
+        let seek = |writer: &mut T, count: usize| -> Result<(), MemoryError> {
+            let offset =
+                i64::try_from(count * page_size).map_err(|_| MemoryError::SlotSizeTooLarge)?;
             writer
-                .seek(SeekFrom::Current(skip_size.try_into().unwrap()))
+                .seek(SeekFrom::Current(offset))
                 .map_err(MemoryError::SeekError)?;
-        }
+            Ok(())
+        };
 
+        // Write each run of dirty pages in one call and seek over the clean pages, including the
+        // trailing ones, so that the next slot starts writing at the correct offset.
+        let mut position = 0;
+        loop {
+            let start = next(position, true);
+            if start > position {
+                seek(writer, start - position)?;
+            }
+            if start == pages {
+                break;
+            }
+            let end = next(start, false);
+            let run = self
+                .slice
+                .subslice(start * page_size, (end - start) * page_size)?;
+            writer.write_all_volatile(&run)?;
+            position = end;
+        }
         Ok(())
     }
 
@@ -1075,12 +1065,9 @@ impl MemfdBacking {
     }
 
     /// Maps `regions` `MAP_SHARED` from the memfd, one after the other, right after the regions
-    /// allocated so far. Fails if they do not fit in what is left of the memfd.
-    ///
-    /// # Panics
-    ///
-    /// If `regions` are not in increasing guest address order, or if any of them starts below the
-    /// end of a previously allocated region.
+    /// allocated so far. Fails if they do not fit in what is left of the memfd, if they are not in
+    /// increasing guest address order, or if any of them starts below the end of a previously
+    /// allocated region.
     pub fn allocate(
         &mut self,
         regions: &[(GuestAddress, usize)],
@@ -1089,13 +1076,9 @@ impl MemfdBacking {
     ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
         let mut next_guest_addr = self.next_guest_addr;
         for &(start, size) in regions {
-            assert!(
-                start >= next_guest_addr,
-                "memfd-backed region at {:#x} allocated after a region ending at {:#x}:\
-                 regions should be allocated in increasing order.",
-                start.0,
-                next_guest_addr.0
-            );
+            if start < next_guest_addr {
+                return Err(MemoryError::RegionsOutOfOrder(start.0, next_guest_addr.0));
+            }
             next_guest_addr = start
                 .checked_add(size as u64)
                 .ok_or(MemoryError::OffsetTooLarge)?;
@@ -1583,41 +1566,47 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "regions should be allocated in increasing order")]
     fn test_memfd_backing_guest_address_order_across_calls() {
         let page_size = host_page_size();
         let mut backing = MemfdBacking::new(2 * page_size as u64, HugePageConfig::None).unwrap();
 
         backing
             .allocate(
-                &[(GuestAddress(0x2000), page_size)],
+                &[(GuestAddress(2 * page_size as u64), page_size)],
                 false,
                 HugePageConfig::None,
             )
             .unwrap();
         // Starts below the end of the previous region.
-        let _ = backing.allocate(
-            &[(GuestAddress(0x1000), page_size)],
-            false,
-            HugePageConfig::None,
-        );
+        assert!(matches!(
+            backing.allocate(
+                &[(GuestAddress(page_size as u64), page_size)],
+                false,
+                HugePageConfig::None,
+            ),
+            Err(MemoryError::RegionsOutOfOrder(start, prev_end))
+                if start == page_size as u64 && prev_end == 3 * page_size as u64
+        ));
     }
 
     #[test]
-    #[should_panic(expected = "regions should be allocated in increasing order")]
     fn test_memfd_backing_guest_address_order_single_call() {
         let page_size = host_page_size();
         let mut backing = MemfdBacking::new(2 * page_size as u64, HugePageConfig::None).unwrap();
 
         // Out of order within a single call.
-        let _ = backing.allocate(
-            &[
-                (GuestAddress(0x2000), page_size),
-                (GuestAddress(0x1000), page_size),
-            ],
-            false,
-            HugePageConfig::None,
-        );
+        assert!(matches!(
+            backing.allocate(
+                &[
+                    (GuestAddress(2 * page_size as u64), page_size),
+                    (GuestAddress(page_size as u64), page_size),
+                ],
+                false,
+                HugePageConfig::None,
+            ),
+            Err(MemoryError::RegionsOutOfOrder(start, prev_end))
+                if start == page_size as u64 && prev_end == 3 * page_size as u64
+        ));
     }
 
     #[test]
@@ -2661,17 +2650,27 @@ mod tests {
             dirty_count
         }
 
-        /// Generate a KVM dirty bitmap for a slot of `num_pages` pages.
+        /// Generate a KVM dirty bitmap for a slot of `num_pages` pages. Words are often all clean
+        /// or all dirty, so that dump_dirty skips whole words.
         fn kvm_bitmap_for(num_pages: usize) -> impl Strategy<Value = Vec<u64>> {
             let num_u64s = num_pages.div_ceil(64);
             let last_chunk_valid_bits = num_pages % 64;
+            let word = prop_oneof![Just(0u64), Just(u64::MAX), any::<u64>()];
 
-            proptest::collection::vec(any::<u64>(), num_u64s).prop_map(move |mut bm| {
+            proptest::collection::vec(word, num_u64s).prop_map(move |mut bm| {
                 if last_chunk_valid_bits > 0 {
                     let last = bm.len() - 1;
                     bm[last] &= (1u64 << last_chunk_valid_bits) - 1;
                 }
                 bm
+            })
+        }
+
+        /// Generate the pages Firecracker dirties in a slot of `num_pages` pages: few, so that
+        /// whole words can stay clean, or about half.
+        fn fc_dirty_pages_for(num_pages: usize) -> impl Strategy<Value = Vec<bool>> {
+            prop_oneof![Just(0.02), Just(0.5)].prop_flat_map(move |probability| {
+                proptest::collection::vec(proptest::bool::weighted(probability), num_pages)
             })
         }
 
@@ -2700,10 +2699,10 @@ mod tests {
         fn region_spec() -> impl Strategy<Value = RegionSpec> {
             prop_oneof![
                 // Dram: 1 slot, always plugged
-                (0usize..=8, 1usize..=128).prop_flat_map(|(gap_pages, pages_per_slot)| {
+                (0usize..=8, 1usize..=256).prop_flat_map(|(gap_pages, pages_per_slot)| {
                     (
                         kvm_bitmap_for(pages_per_slot),
-                        proptest::collection::vec(any::<bool>(), pages_per_slot),
+                        fc_dirty_pages_for(pages_per_slot),
                     )
                         .prop_map(move |(bm, fc)| RegionSpec {
                             gap_pages,
@@ -2722,7 +2721,7 @@ mod tests {
                             proptest::collection::vec(any::<bool>(), num_slots),
                             proptest::collection::vec(kvm_bitmap_for(pages_per_slot), num_slots),
                             proptest::collection::vec(
-                                proptest::collection::vec(any::<bool>(), pages_per_slot),
+                                fc_dirty_pages_for(pages_per_slot),
                                 num_slots,
                             ),
                         )

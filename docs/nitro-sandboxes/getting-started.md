@@ -66,22 +66,21 @@ $ echo $(( $(cat mem_pool/free) / 1048576 ))  # MiB left in the reserved pool
   `nitro_enclaves.ne_cpus=<cpu-list>`, listing both SMT siblings of every core
   and leaving out CPU 0's core. Sandboxes with `cpu_overcommit` do not touch
   this pool.
-- **Memory pool.** Donated memory comes from physically contiguous memory the
-  driver reserves, accounted per NUMA node. Reserve a pool at boot with the
-  `nitro_enclaves.mempool=` kernel parameter, which takes absolute sizes,
-  percentages of a node's memory, and per-node placement, for example
-  `nitro_enclaves.mempool=4G`, `=50%`, or `=4G@0,4G@1`. Without a reservation
-  the driver allocates contiguous memory from general parent memory on each
-  launch; a reservation makes the allocation deterministic and is what the
-  `mem_pool/` counters report.
+- **Memory pool.** Donated memory comes from a pool of physically contiguous
+  memory that the driver reserves at boot, accounted per NUMA node. The pool is
+  required to launch sandboxes. Reserve it with the `nitro_enclaves.mempool=`
+  kernel parameter, which takes absolute sizes, percentages of a node's memory,
+  and per-node placement, for example `nitro_enclaves.mempool=4G`, `=50%`, or
+  `=4G@0,4G@1`. For how to size the pool, see
+  [Prepare the parent instance](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nitro-sandboxes-run-firecracker.html#nitro-sandboxes-prepare-parent)
+  in the Amazon EC2 User Guide.
 
 ### Slot budget
 
 Besides the CPU and memory pools, the slot budget bounds how many sandboxes the
 parent can hold at once. Each sandbox occupies one slot from creation until it
 exits; the driver calls them PCIe slots. A freshly booted parent starts with a
-base budget of 4, before any memory is donated. Raise it by writing a target to
-`pcie_slots`:
+base budget of 4. Raise it by writing a target to `pcie_slots`:
 
 ```bash
 echo 68 | sudo tee /sys/class/misc/nitro_enclaves/pcie_slots
@@ -92,7 +91,9 @@ slots each, taken from the same memory pool as sandbox RAM, so the budget grows
 in steps of 8 and `pcie_slots` can read back higher than the value written. The
 memory stays donated until the parent reboots. On a parent with several NUMA
 nodes the donations are spread across the nodes and slots are accounted per
-node.
+node; for the details, see
+[Nitro Sandboxes on instances with multiple NUMA nodes](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nitro-sandboxes-numa.html)
+in the Amazon EC2 User Guide.
 
 Three files under `/sys/class/misc/nitro_enclaves/` report the parent's slot
 state, here on a 32-vCPU instance after the write above:
@@ -411,9 +412,9 @@ Each sandbox occupies a slot, and there are three ways to run out of them.
   `Failed to create enclave VM: No space left on device (os error 28)`. A
   freshly booted parent is in this state after 4 sandboxes. Raise the budget by
   writing to `pcie_slots`.
-- On a parent with several NUMA nodes, the node the sandbox's vCPUs land on has
-  no slot memory left. `InstanceStart` fails with
-  `NE_ERR_NO_MEM_SLOTS_ON_NODE (errno=554): the per-NUMA-node memory budget is exhausted`.
+- On a parent with several NUMA nodes, a node the sandbox is placed on has no
+  slot left. `InstanceStart` fails with
+  `NE_ERR_NO_MEM_SLOTS_ON_NODE (errno=554): no enclave slot is left on a requested NUMA node`.
   Raise the budget further, since donations are spread across the nodes in turn,
   or place the sandbox on another node.
 
@@ -441,6 +442,14 @@ sandbox has an entropy device, because the Nitro System disallows virtio-rng
 there. `PUT /entropy` itself succeeds. Remove the entropy device and rely on the
 guest's own entropy sources, or use direct mode if the workload does not need
 protection from the parent.
+
+### The sandbox stops shortly after starting
+
+If the guest shuts down, reboots or panics, the sandbox stops and Firecracker
+exits, logging `Enclave exited (event_set=HANG_UP)`. One possible cause is that
+the guest does not have enough memory, so try a larger `mem_size_mib`. To see
+what happened in the guest, start it with `debug_mode` and read the console
+output.
 
 ### The guest boots but SSH times out
 

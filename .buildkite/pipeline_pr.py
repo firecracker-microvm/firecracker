@@ -20,9 +20,7 @@ DEFAULTS_PERF = {
 }
 
 changed_files = get_changed_files()
-DOC_ONLY_CHANGE = False
-if changed_files and all(f.suffix == ".md" for f in changed_files):
-    DOC_ONLY_CHANGE = True
+DOC_ONLY_CHANGE = bool(changed_files) and all(f.suffix == ".md" for f in changed_files)
 pipeline = BKPipeline(
     priority=DEFAULT_PRIORITY,
     timeout_in_minutes=45,
@@ -108,9 +106,12 @@ if run_all_tests(changed_files):
         depends_on_build=False,
     )
 
+    # `--huge-pages` sizes the hugetlbfs pool the huge page variants of
+    # test_memory_backend.py need.
     build_suite(
         "functional-and-security",
         "-n 32 --dist worksteal integration_tests/{{functional,security}}",
+        devtool_opts="--huge-pages",
         enclave=True,
     )
 
