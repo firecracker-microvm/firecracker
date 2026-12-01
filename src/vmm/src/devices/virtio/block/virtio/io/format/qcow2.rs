@@ -745,6 +745,42 @@ mod tests {
     use crate::vstate::memory::{Bitmap, Bytes, GuestMemoryExtension};
 
     #[test]
+    fn test_qcow2_rejected_tables_preserve_autoclear() {
+        use std::os::unix::fs::FileExt;
+
+        for offset in [40, 48] {
+            for engine in [FileEngineType::Sync, FileEngineType::Async] {
+                let image = create_test_qcow2();
+                image
+                    .as_file()
+                    .write_all_at(&(1u64 << 56).to_be_bytes(), offset)
+                    .unwrap();
+                image
+                    .as_file()
+                    .write_all_at(&(1u64 << 63).to_be_bytes(), 88)
+                    .unwrap();
+                let original = std::fs::read(image.as_path()).unwrap();
+                let result = Qcow2FileEngine::from_file_with_engine(
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(image.as_path())
+                        .unwrap(),
+                    image.as_path(),
+                    false,
+                    engine,
+                    None,
+                    None,
+                );
+                assert!(
+                    matches!(result, Err(Qcow2IoError::Open(err)) if err.kind() == io::ErrorKind::InvalidData)
+                );
+                assert_eq!(std::fs::read(image.as_path()).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
     fn test_qcow2_explicit_backing_validation() {
         use vmm_sys_util::tempfile::TempFile;
 
