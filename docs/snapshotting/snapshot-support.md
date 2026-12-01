@@ -22,6 +22,7 @@
   - [Creating snapshots](#creating-snapshots)
     - [Creating full snapshots](#creating-full-snapshots)
     - [Creating diff snapshots](#creating-diff-snapshots)
+    - [Creating external snapshots](#creating-external-snapshots)
     - [Syncing snapshot files](#syncing-snapshot-files)
   - [Resuming the microVM](#resuming-the-microvm)
   - [Loading snapshots](#loading-snapshots)
@@ -123,6 +124,8 @@ all [supported platforms](../../README.md#tested-platforms).
 Diff snapshots are still in developer preview while we are diving deep into how
 the feature can be combined with guest_memfd support in Firecracker.
 
+External snapshots are in developer preview too. Their API may change.
+
 ### Limitations
 
 - High snapshot restoration latency when cgroups V1 are in use. We strongly
@@ -221,23 +224,23 @@ block I/O that the kernel completes after the pause (drained by
 > Diff snapshot support is in developer preview. See
 > [this section](#developer-preview-status) for more info.
 
-Now that the microVM is paused, you can create a snapshot, which can be either a
-`full`one or a `diff` one. Full snapshots always create a complete, resume-able
-snapshot of the current microVM state and memory. Diff snapshots save at least
-the current microVM state and the memory accessed since the last snapshot (full
-or diff) in a sparse file (but they might include more pages than strictly
-needed due to technical limitation in Firecracker's ability to accurately track
-accesses). Diff snapshots are generally not resume-able, but must be merged with
-a base snapshot into a full snapshot. The exception here are diff snapshots of
-booted VMs, which are immediately resumable. In this context, we will refer to
-the base as the first memory file created by a `/snapshot/create` API call and
-the layer as a memory file created by a subsequent `/snapshot/create` API call.
-The order in which the snapshots were created matters and they should be merged
-in the same order in which they were created. To merge a `diff` snapshot memory
-file on top of a base, users should copy its content over the base. This can be
-done using the `rebase-snap` (deprecated) or
-[`snapshot-editor`](snapshot-editor.md) tools provided with the firecracker
-release:
+Now that the microVM is paused, you can create a snapshot, which can be a `full`
+one, a `diff` one or an [`external`](#creating-external-snapshots) one. Full
+snapshots always create a complete, resume-able snapshot of the current microVM
+state and memory. Diff snapshots save at least the current microVM state and the
+memory accessed since the last snapshot (of any type) in a sparse file (but they
+might include more pages than strictly needed due to technical limitation in
+Firecracker's ability to accurately track accesses). Diff snapshots are
+generally not resume-able, but must be merged with a base snapshot into a full
+snapshot. The exception here are diff snapshots of booted VMs, which are
+immediately resumable. In this context, we will refer to the base as the first
+memory file created by a `/snapshot/create` API call and the layer as a memory
+file created by a subsequent `/snapshot/create` API call. The order in which the
+snapshots were created matters and they should be merged in the same order in
+which they were created. To merge a `diff` snapshot memory file on top of a
+base, users should copy its content over the base. This can be done using the
+`rebase-snap` (deprecated) or [`snapshot-editor`](snapshot-editor.md) tools
+provided with the firecracker release:
 
 ```bash
 snapshot-editor edit-memory rebase \
@@ -389,12 +392,46 @@ Creating a snapshot has some minor effects on the currently running microVM:
 - On x86_64, a notification for KVM-clock is injected to notify the guest about
   being paused.
 
+#### Creating external snapshots
+
+> [!WARNING]
+>
+> External snapshot support is in developer preview. See
+> [this section](#developer-preview-status) for more info.
+
+With `snapshot_type` set to `External`, Firecracker writes the microVM state and
+no guest memory. The response lists the pages of guest memory that changed, so
+that something outside Firecracker can copy them. Today that is a `SharedMemfd`
+memory backend, which reads guest memory from a memfd it shares with
+Firecracker.
+
+```bash
+curl --unix-socket /tmp/firecracker.socket -i \
+    -X PUT 'http://localhost/snapshot/create' \
+    -H  'Accept: application/json' \
+    -H  'Content-Type: application/json' \
+    -d '{
+            "snapshot_type": "External",
+            "snapshot_path": "./snapshot_file"
+    }'
+```
+
+**Prerequisites**: The microVM is `Paused`. `mem_file_path` is not set.
+
+The request, the response and the rules to follow are described in
+[Taking snapshots through the backend](shared-memfd.md#taking-snapshots-through-the-backend).
+
+With `track_dirty_pages`, an external snapshot clears the dirty page tracking,
+as a diff snapshot does. A diff snapshot taken after it does not include the
+pages it listed.
+
 #### Syncing snapshot files
 
 The optional `sync_snapshot_files` field of the `PUT /snapshot/create` API
 controls whether the snapshot state and guest memory files are synced to disk
-(`fsync`) before the request returns. It applies to both full and diff snapshots
-and defaults to `true`, guaranteeing durability across host crashes.
+(`fsync`) before the request returns. It applies to full and diff snapshots, and
+to the state file of external snapshots. It defaults to `true`, guaranteeing
+durability across host crashes.
 
 Setting it to `false` returns without waiting for the writeback, making snapshot
 creation faster. The data stays in the host page cache, so same-host reads still
