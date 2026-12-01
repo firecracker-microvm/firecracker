@@ -26,8 +26,9 @@ guest memory itself, for example:
   write a memory file first.
 
 Both start with access to guest memory from outside Firecracker. `SharedMemfd`
-is that first building block, and it is what this document describes. The APIs
-planned on top of it are in the
+is that first building block, and it is what this document describes.
+[`External` snapshots](#taking-snapshots-through-the-backend) are the first API
+built on it. The others that are planned are in the
 [design discussion](https://github.com/firecracker-microvm/firecracker/discussions/6269).
 
 ## How it works
@@ -104,7 +105,119 @@ snapshot taken from a microVM with a memory backend restores with `File` or
 the one set in the machine configuration after a boot, and the one given to
 `PUT /snapshot/load` after a restore.
 
-The rest of this document is reference material for writing a backend.
+## Taking snapshots through the backend
+
+A `Full` or `Diff` snapshot makes Firecracker write guest memory to a file. With
+a `SharedMemfd` backend this is not needed, because the backend can read guest
+memory from the memfd.
+
+An `External` snapshot uses this. Firecracker writes only the microVM state
+file, and returns the list of pages that changed. The backend copies those pages
+from the memfd into its own copy of guest memory.
+
+The backend's copy starts as:
+
+- the memory file the microVM was restored from, or
+- for a booted microVM, a zero-filled file as large as the memfd.
+
+Which pages a response lists depends on `track_dirty_pages`:
+
+- With it, the pages that changed since the previous response. The first
+  response lists the pages that changed since the boot or the restore.
+- Without it, every page that is in memory.
+
+Both work. Apply every response, in order, and the copy stays up to date.
+
+`Full` and `Diff` snapshots still work with a backend. Firecracker writes the
+memory file, as usual.
+
+### The request
+
+`PUT /snapshot/create`:
+
+```json
+{
+  "snapshot_type": "External",
+  "snapshot_path": "/path/vmstate"
+}
+```
+
+- `snapshot_path` is where Firecracker writes the microVM state.
+- Do not set `mem_file_path`. The request fails with `400` if you do.
+- The microVM must be paused.
+
+The request also works without a `SharedMemfd` backend. Nothing outside
+Firecracker can then read guest memory, so only use it if you do not need the
+memory.
+
+With `track_dirty_pages`, the request clears the dirty page tracking, as a
+`Diff` snapshot does: the pages it lists are not reported or written again
+unless they change again.
+
+Copy the pages before you resume the microVM. If the guest runs first, it can
+change pages you have not copied yet, and your copy no longer matches the
+microVM state file.
+
+The microVM state file and your copy of guest memory form a normal snapshot. You
+can restore it like one that Firecracker wrote.
+
+### The response
+
+```json
+{
+  "memory": {
+    "page_size": 4096,
+    "bitmap_encoding": "roaring",
+    "pages_to_copy": "OzAAAAEAAB8ACAAAAAEACQADACgAAAA6AAkAZAAAAIIAAQCdAAAAqgAKAA==",
+    "pages_to_discard": "OjAAAAAAAAA="
+  }
+}
+```
+
+| Field              | Meaning                                                                                         |
+| :----------------- | :---------------------------------------------------------------------------------------------- |
+| `page_size`        | Page size in bytes used by both sets. Always the host page size, even with 2 MiB huge pages.    |
+| `bitmap_encoding`  | Encoding of both sets. Always `roaring`. Reject any other value.                                |
+| `pages_to_copy`    | Pages to copy from the memfd.                                                                   |
+| `pages_to_discard` | Pages the guest gave back (balloon, free page reporting, virtio-mem unplug). They read as zero. |
+
+Page `i` starts at byte `i * page_size`, in the memfd and in a memory file. A
+page is in at most one set. A page in neither set did not change.
+
+Each set is a [Roaring bitmap](https://roaringbitmap.org) in the
+[portable format](https://github.com/RoaringBitmap/RoaringFormatSpec), encoded
+in base64. Roaring libraries exist for most languages. In the example,
+`pages_to_copy` is pages 0-1, 9-12, 40, 58-67, 100, 130-131, 157 and 170-180,
+and `pages_to_discard` is empty.
+
+Responses are small: a few KiB for an idle guest, and at most 86 KiB per GiB of
+guest memory.
+
+`pages_to_discard` is always empty for now, because Firecracker does not track
+the pages the guest gives back yet. Until it does, your copy keeps the old
+content of those pages. Handle `pages_to_discard` anyway: a later version will
+fill it.
+
+### Rules for the backend
+
+Firecracker cannot check these rules. If you follow them, your copy is identical
+to the memory file Firecracker would write, except for the pages the guest gave
+back while `pages_to_discard` is always empty.
+
+- **Apply every response, in order.** For each one, copy `pages_to_copy` from
+  the memfd and write zeros over `pages_to_discard`.
+- **Do not lose a response.** Firecracker reports each change once. If you lose
+  a response, take a `Full` snapshot and use its memory file as your new copy.
+- **Do not take `Full` or `Diff` snapshots in between.** They use the same list
+  of changed pages, so the next response does not include the pages they wrote.
+  In the same way, a `Diff` snapshot does not include the pages of an earlier
+  response. If you take a `Full` snapshot, use its memory file as your new copy.
+- **Write zeros over discarded pages.** You can skip this only if nothing but a
+  guest ever reads your copy. A Linux guest does not read such a page before it
+  writes it again.
+- **With 2 MiB huge pages, handle each 4 KiB page separately.** The guest can
+  give back a huge page and then write to part of it. One response then lists
+  some of its 4 KiB pages in `pages_to_discard` and others in `pages_to_copy`.
 
 ## The handshake
 
@@ -277,11 +390,23 @@ memfd; they do nothing with it.
   populated (a diff snapshot only reads pages that are already there, and still
   works), and discards (balloon, free page reporting, virtio-mem unplug) block
   until someone reads the `remove` event.
-- **Diff snapshots miss what the backend writes.** With `track_dirty_pages`,
-  dirty page tracking only sees writes made by the guest and by Firecracker. If
-  the backend writes guest memory, take full snapshots, or leave
-  `track_dirty_pages` disabled: diff snapshots then include every page present
-  in the memfd.
+- **`Diff` and `External` snapshots miss what the backend writes.** Firecracker
+  only knows about the pages the guest and Firecracker itself wrote. A backend
+  that writes guest memory has to keep track of the pages it wrote.
+- **`External` snapshots do not include pages written by a hot-plugged
+  vhost-user device.** Firecracker cannot see those writes. The backend must
+  learn from the vhost-user server which pages it wrote, by means of its own:
+  Firecracker offers none. No snapshot can be taken while the device is
+  attached. Once it is unplugged, `Diff` snapshots are refused until a `Full`
+  snapshot is taken. `External` snapshots are not.
+- **`External` snapshots are refused after a passthrough device is
+  hot-plugged**, until a `Full` snapshot is taken. Firecracker cannot see what
+  the device writes, and the backend cannot find out either. The same applies to
+  `Diff` snapshots.
+- **Without `track_dirty_pages`, disable swap on the host.** Firecracker then
+  finds the pages to report by asking the kernel which pages are in memory. A
+  swapped-out page is not, so it is missed. The same applies to `Diff`
+  snapshots.
 - **A full snapshot after a boot allocates all of guest memory.** Firecracker
   reads every page through its mapping of the memfd, and reading a page the
   memfd does not hold (one the guest never touched or gave back) allocates it.
