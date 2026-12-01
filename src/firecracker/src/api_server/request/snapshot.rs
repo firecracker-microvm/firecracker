@@ -192,6 +192,21 @@ mod tests {
             VmmAction::CreateSnapshot(expected_config)
         );
 
+        let body = r#"{
+            "snapshot_type": "External",
+            "snapshot_path": "foo"
+        }"#;
+        let expected_config = CreateSnapshotParams {
+            snapshot_type: SnapshotType::External,
+            snapshot_path: PathBuf::from("foo"),
+            mem_file_path: None,
+            sync_snapshot_files: true,
+        };
+        assert_eq!(
+            vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
+            VmmAction::CreateSnapshot(expected_config)
+        );
+
         let invalid_body = r#"{
             "invalid_field": "foo",
             "mem_file_path": "bar"
