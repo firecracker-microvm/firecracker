@@ -149,7 +149,6 @@ impl Qcow2FileEngine {
             file.try_lock()
         }
         .map_err(|err| Qcow2IoError::Open(err.into()))?;
-        let probe_file = file.try_clone().map_err(Qcow2IoError::Open)?;
         let async_io = if engine == FileEngineType::Async {
             let completion_evt = match completion_evt {
                 Some(evt) => evt,
@@ -224,14 +223,8 @@ impl Qcow2FileEngine {
             .transpose()
             .map_err(Qcow2IoError::Open)?;
         let backing_size = backing.as_ref().map(FormatAccess::size);
-        // ponytail: Probe under the same lock before writable open can clear autoclear bits.
-        // Re-reading metadata at writable open avoids a separate header-validation API.
-        let probe = ImagoFile::from_open_file(
-            probe_file,
-            StorageOpenOptions::new().filename(path).direct(false),
-        )
-        .map_err(Qcow2IoError::Open)?;
-        let qcow2 = Qcow2::<ImagoFile>::open_image(probe, false).map_err(Qcow2IoError::Open)?;
+        let mut qcow2 =
+            Qcow2::<ImagoFile>::open_image(storage, false).map_err(Qcow2IoError::Open)?;
         if qcow2.implicit_backing_file().is_some() || qcow2.requires_external_data_file() {
             let message = if qcow2.requires_external_data_file() {
                 "qcow2 external data files are not permitted"
@@ -243,20 +236,15 @@ impl Qcow2FileEngine {
                 message,
             )));
         }
-        if !read_only {
-            qcow2
-                .validate_active_metadata()
-                .map_err(Qcow2IoError::Open)?;
-        }
         if backing_size.is_some_and(|size| size != qcow2.size() || size % 512 != 0) {
             return Err(Qcow2IoError::Open(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Raw backing size must equal the QCOW2 virtual size and be sector aligned",
             )));
         }
-        drop(qcow2);
-        let mut qcow2 =
-            Qcow2::<ImagoFile>::open_image(storage, !read_only).map_err(Qcow2IoError::Open)?;
+        if !read_only {
+            qcow2.enable_write().map_err(Qcow2IoError::Open)?;
+        }
         qcow2.set_backing(backing);
         qcow2.set_discard_passthrough(true);
         let access = FormatAccess::new(qcow2);
