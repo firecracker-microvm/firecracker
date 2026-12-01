@@ -349,6 +349,12 @@ and this project adheres to
   the digits of a value did not line up. Values are now printed at the full
   width of the register.
 
+- [#6512](https://github.com/firecracker-microvm/firecracker/pull/6512): Fixed
+  the errors reported for failed block I/O with the `Async` io engine. The
+  io_uring result was turned into an OS error without flipping its sign, so a
+  failure such as `EIO` was logged as `Unknown error -5 (os error -5)` instead
+  of `Input/output error (os error 5)`.
+
 ## [1.18.0]
 
 ### Added
