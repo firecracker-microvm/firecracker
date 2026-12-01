@@ -4,9 +4,13 @@
 //! Configurations used in the snapshotting context.
 
 use std::path::PathBuf;
+use std::{fmt, io};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::write::EncoderWriter;
+use roaring::RoaringBitmap;
 /// For crates that depend on `vmm` we export.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::machine_config::HugePageConfig;
 
@@ -60,6 +64,107 @@ pub struct CreateSnapshotParams {
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].
 fn default_sync_snapshot_files() -> bool {
     true
+}
+
+/// How the page sets of a [`SnapshotMemoryLayout`] are serialized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BitmapEncoding {
+    /// Roaring bitmap in the portable serialization format
+    /// (<https://github.com/RoaringBitmap/RoaringFormatSpec>), then standard base64.
+    #[default]
+    Roaring,
+}
+
+/// The pages of guest memory that make up an `External` snapshot.
+///
+/// Page `i` is the `page_size` bytes at offset `i * page_size` of a memory snapshot file, and of
+/// the memfd when guest memory is shared with a backend. A page in neither set did not change
+/// since the previous snapshot, or since the boot or restore if there was none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SnapshotMemoryLayout {
+    /// Granularity of both sets, in bytes: the host page size, also with huge pages.
+    pub page_size: usize,
+    /// How `pages_to_copy` and `pages_to_discard` are serialized.
+    pub bitmap_encoding: BitmapEncoding,
+    /// The pages that changed. A memory backend copies them from the memfd.
+    #[serde(serialize_with = "serialize_pages")]
+    pub pages_to_copy: RoaringBitmap,
+    /// The pages the guest discarded, which read as zero. Disjoint from `pages_to_copy`.
+    #[serde(serialize_with = "serialize_pages")]
+    pub pages_to_discard: RoaringBitmap,
+}
+
+impl SnapshotMemoryLayout {
+    /// Run-length encodes the two sets of page indices where that is smaller, so that long runs
+    /// (a freshly written buffer, a released balloon) cost a few bytes once serialized.
+    pub fn new(
+        page_size: usize,
+        mut pages_to_copy: RoaringBitmap,
+        mut pages_to_discard: RoaringBitmap,
+    ) -> Self {
+        pages_to_copy.optimize();
+        pages_to_discard.optimize();
+        Self {
+            page_size,
+            bitmap_encoding: BitmapEncoding::Roaring,
+            pages_to_copy,
+            pages_to_discard,
+        }
+    }
+}
+
+/// Serializes `pages` as a string, as [`BitmapEncoding::Roaring`] describes.
+fn serialize_pages<S: Serializer>(pages: &RoaringBitmap, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&Base64Pages(pages))
+}
+
+/// Displays a set of pages as [`BitmapEncoding::Roaring`] describes. Encodes straight into the
+/// formatter, without building a string first.
+struct Base64Pages<'a>(&'a RoaringBitmap);
+
+impl fmt::Display for Base64Pages<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// Writes base64 text, which is ASCII, to a formatter.
+        struct AsciiWriter<'a, 'b>(&'a mut fmt::Formatter<'b>);
+
+        impl io::Write for AsciiWriter<'_, '_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let text = str::from_utf8(buf).map_err(io::Error::other)?;
+                self.0.write_str(text).map_err(io::Error::other)?;
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Roaring writes runs two bytes at a time, and the base64 encoder is slow with such
+        // small writes, so buffer them.
+        let encoder = EncoderWriter::new(AsciiWriter(f), &STANDARD);
+        let mut writer = io::BufWriter::with_capacity(1024, encoder);
+        self.0.serialize_into(&mut writer).map_err(|_| fmt::Error)?;
+        let mut encoder = writer.into_inner().map_err(|_| fmt::Error)?;
+        encoder.finish().map_err(|_| fmt::Error)?;
+        Ok(())
+    }
+}
+
+/// The page indices that a backend decodes from the serialization of `pages`.
+#[cfg(test)]
+pub(crate) fn decode_serialized_pages(pages: &RoaringBitmap) -> RoaringBitmap {
+    use base64::Engine;
+
+    let bytes = STANDARD.decode(Base64Pages(pages).to_string()).unwrap();
+    RoaringBitmap::deserialize_from(&bytes[..]).unwrap()
+}
+
+/// Body of the response to an `External` `PUT /snapshot/create`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SnapshotMemoryResponse {
+    /// The pages of guest memory that make up the snapshot.
+    pub memory: SnapshotMemoryLayout,
 }
 
 /// Allows for changing the mapping between tap devices and host devices
@@ -224,4 +329,188 @@ pub enum VmState {
 pub struct Vm {
     /// The microVM state, which can be `paused` or `resumed`.
     pub state: VmState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_snapshot_memory_layout_encoding() {
+        // `pages_to_copy` is the example of docs/snapshotting/shared-memfd.md.
+        let mut pages_to_copy = RoaringBitmap::new();
+        for range in [
+            0..2,
+            9..13,
+            40..41,
+            58..68,
+            100..101,
+            130..132,
+            157..158,
+            170..181,
+        ] {
+            pages_to_copy.insert_range(range);
+        }
+        let mut pages_to_discard = RoaringBitmap::new();
+        pages_to_discard.insert_range(192..256);
+
+        let response = SnapshotMemoryResponse {
+            memory: SnapshotMemoryLayout::new(4096, pages_to_copy.clone(), pages_to_discard),
+        };
+        assert_eq!(
+            serde_json::to_string(&response).unwrap(),
+            r#"{"memory":{"page_size":4096,"bitmap_encoding":"roaring","pages_to_copy":"OzAAAAEAAB8ACAAAAAEACQADACgAAAA6AAkAZAAAAIIAAQCdAAAAqgAKAA==","pages_to_discard":"OzAAAAEAAD8AAQDAAD8A"}}"#
+        );
+
+        assert_eq!(
+            decode_serialized_pages(&response.memory.pages_to_copy),
+            pages_to_copy
+        );
+    }
+
+    #[test]
+    fn test_snapshot_memory_layout_size() {
+        // 64 GiB of 4 KiB pages (in KiB) in one run, such as an unplugged hotplug region.
+        let mut pages = RoaringBitmap::new();
+        pages.insert_range(0..(64 << 20) / 4);
+        let layout = SnapshotMemoryLayout::new(4096, RoaringBitmap::new(), pages);
+        assert!(Base64Pages(&layout.pages_to_discard).to_string().len() < 8192);
+        assert!(Base64Pages(&layout.pages_to_copy).to_string().len() < 16);
+    }
+
+    /// The pages of a 1 GiB guest, in 4 KiB pages.
+    const GIB_PAGES: u32 = 1 << 18;
+
+    /// Upper bound on the encoded length of any set of page indices below `pages`. It depends
+    /// only on `pages`, not on which pages are in the set.
+    ///
+    /// Roaring stores each group of 65536 pages in the smallest of three forms: a list, a
+    /// bitmap or runs. None is larger than the bitmap.
+    fn max_encoded_len(pages: u32) -> usize {
+        let groups = usize::try_from(pages.div_ceil(1 << 16)).unwrap();
+        // A cookie, the number of groups or which of them are runs, and for each group its
+        // key and cardinality, its offset and its pages.
+        let serialized = 8 + groups.div_ceil(8) + groups * (4 + 4 + 8192);
+        serialized.div_ceil(3) * 4
+    }
+
+    /// Encodes `pages` as a response does and checks what a backend gets from it.
+    fn check_encoding(pages: RoaringBitmap, guest_pages: u32) {
+        let layout = SnapshotMemoryLayout::new(4096, pages.clone(), RoaringBitmap::new());
+        let encoded = Base64Pages(&layout.pages_to_copy).to_string();
+        let max_length = max_encoded_len(guest_pages);
+        assert!(
+            encoded.len() <= max_length,
+            "{} > {}",
+            encoded.len(),
+            max_length
+        );
+        assert_eq!(decode_serialized_pages(&layout.pages_to_copy), pages);
+    }
+
+    /// The guest chooses which of its pages are dirty. It must not be able to choose how large
+    /// the response is. This checks that the patterns that Roaring compresses worst stay
+    /// within `max_encoded_len`, which depends only on the size of guest memory, and that they
+    /// decode to the same pages.
+    #[test]
+    fn test_snapshot_memory_layout_worst_cases() {
+        // Single pages. One page in two is stored as a bitmap. One page in 16 is 4096 pages
+        // per group, the most that Roaring stores as a list.
+        for step in [2, 3, 15, 16, 17, 4096] {
+            check_encoding((0..4 * GIB_PAGES).step_by(step).collect(), 4 * GIB_PAGES);
+        }
+        // Runs of pages. Roaring stores up to 2047 runs per group as runs, and more as a
+        // bitmap: (16, 32) gives 2048 runs per group, (16, 33) gives 1986.
+        for (len, period) in [(16, 32), (16, 33), (1, 31), (31, 32), (63, 64)] {
+            let pages = (0..4 * GIB_PAGES).filter(|page| page % period < len);
+            check_encoding(pages.collect(), 4 * GIB_PAGES);
+        }
+    }
+
+    /// The documentation says that a response takes at most 86 KiB per GiB of guest memory.
+    /// This checks it on the whole JSON body of the largest response for 1 GiB.
+    #[test]
+    fn test_snapshot_memory_response_size() {
+        // The largest response: every page is in a set, and no two neighbours are in the
+        // same one.
+        let response = SnapshotMemoryResponse {
+            memory: SnapshotMemoryLayout::new(
+                4096,
+                (0..GIB_PAGES).step_by(2).collect(),
+                (1..GIB_PAGES).step_by(2).collect(),
+            ),
+        };
+        let body = serde_json::to_string(&response).unwrap();
+        // docs/snapshotting/shared-memfd.md: at most 86 KiB per GiB of guest memory
+        assert!(body.len() <= 86 * 1024, "{}", body.len());
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// The pages of one group of 65536: `count` runs of `len` pages, one every `period`
+        /// pages.
+        #[derive(Debug, Clone)]
+        struct Group {
+            period: u32,
+            len: u32,
+            count: u32,
+        }
+
+        /// Groups of every form that Roaring has, and around where it changes form.
+        fn group() -> impl Strategy<Value = Group> {
+            prop_oneof![
+                // No page
+                Just(Group {
+                    period: 1,
+                    len: 1,
+                    count: 0
+                }),
+                // Anything: lists, bitmaps and runs
+                (1u32..=64).prop_flat_map(|period| {
+                    (1..=period, 0..=(1 << 16) / period).prop_map(move |(len, count)| Group {
+                        period,
+                        len,
+                        count,
+                    })
+                }),
+                // Around the 4096 pages that a list holds
+                (4090u32..=4100).prop_map(|count| Group {
+                    period: 15,
+                    len: 1,
+                    count
+                }),
+                // Around the 2047 runs that take less than a bitmap
+                (2040u32..=2048).prop_map(|count| Group {
+                    period: 32,
+                    len: 16,
+                    count
+                }),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            /// For any set of pages, in any mix of the forms in which Roaring stores them:
+            /// - a backend decodes exactly the set that was encoded;
+            /// - the encoding is no longer than `max_encoded_len`, so the guest cannot
+            ///   choose how large the response is.
+            #[test]
+            fn snapshot_memory_layout_encoding(
+                groups in proptest::collection::vec(group(), 1..=4),
+            ) {
+                let mut pages = RoaringBitmap::new();
+                for (group_index, group) in (0u32..).zip(&groups) {
+                    for run in 0..group.count {
+                        let start = (group_index << 16) + run * group.period;
+                        pages.insert_range(start..start + group.len);
+                    }
+                }
+                check_encoding(pages, u32::try_from(groups.len()).unwrap() << 16);
+            }
+        }
+    }
 }
