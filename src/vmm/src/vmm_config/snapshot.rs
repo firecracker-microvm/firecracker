@@ -4,9 +4,13 @@
 //! Configurations used in the snapshotting context.
 
 use std::path::PathBuf;
+use std::{fmt, io};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::write::EncoderWriter;
+use roaring::RoaringBitmap;
 /// For crates that depend on `vmm` we export.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::machine_config::HugePageConfig;
 
@@ -60,6 +64,107 @@ pub struct CreateSnapshotParams {
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].
 fn default_sync_snapshot_files() -> bool {
     true
+}
+
+/// How the page sets of a [`SnapshotMemoryLayout`] are serialized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BitmapEncoding {
+    /// Roaring bitmap in the portable serialization format
+    /// (<https://github.com/RoaringBitmap/RoaringFormatSpec>), then standard base64.
+    #[default]
+    Roaring,
+}
+
+/// Tells a memory backend which pages of the memfd make up an `External` snapshot.
+///
+/// A page is identified by its index: page `i` is the `page_size` bytes at offset
+/// `i * page_size` of the memfd, which is also its offset in a memory snapshot file. A page in
+/// neither set did not change since the dirty state was last consumed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SnapshotMemoryLayout {
+    /// Granularity of both sets, in bytes: the host page size, also with huge pages.
+    pub page_size: usize,
+    /// How `pages_to_copy` and `pages_to_discard` are serialized.
+    pub bitmap_encoding: BitmapEncoding,
+    /// The pages to copy from the memfd.
+    #[serde(serialize_with = "serialize_pages")]
+    pub pages_to_copy: RoaringBitmap,
+    /// The pages the guest discarded, which read as zero. Disjoint from `pages_to_copy`.
+    #[serde(serialize_with = "serialize_pages")]
+    pub pages_to_discard: RoaringBitmap,
+}
+
+impl SnapshotMemoryLayout {
+    /// Run-length encodes the two sets of page indices where that is smaller, so that long runs
+    /// (a freshly written buffer, a released balloon) cost a few bytes once serialized.
+    pub fn new(
+        page_size: usize,
+        mut pages_to_copy: RoaringBitmap,
+        mut pages_to_discard: RoaringBitmap,
+    ) -> Self {
+        pages_to_copy.optimize();
+        pages_to_discard.optimize();
+        Self {
+            page_size,
+            bitmap_encoding: BitmapEncoding::Roaring,
+            pages_to_copy,
+            pages_to_discard,
+        }
+    }
+}
+
+/// Serializes `pages` as a string, as [`BitmapEncoding::Roaring`] describes.
+fn serialize_pages<S: Serializer>(pages: &RoaringBitmap, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&Base64Pages(pages))
+}
+
+/// Displays a set of pages as [`BitmapEncoding::Roaring`] describes. The set is encoded as it is
+/// written, straight into where it is displayed.
+struct Base64Pages<'a>(&'a RoaringBitmap);
+
+impl fmt::Display for Base64Pages<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// Writes base64 text, which is ASCII, to a formatter.
+        struct AsciiWriter<'a, 'b>(&'a mut fmt::Formatter<'b>);
+
+        impl io::Write for AsciiWriter<'_, '_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let text = str::from_utf8(buf).map_err(io::Error::other)?;
+                self.0.write_str(text).map_err(io::Error::other)?;
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // The serialization comes two bytes at a time for runs of pages, which the encoder is
+        // slow at: buffer it.
+        let encoder = EncoderWriter::new(AsciiWriter(f), &STANDARD);
+        let mut writer = io::BufWriter::with_capacity(1024, encoder);
+        self.0.serialize_into(&mut writer).map_err(|_| fmt::Error)?;
+        let mut encoder = writer.into_inner().map_err(|_| fmt::Error)?;
+        encoder.finish().map_err(|_| fmt::Error)?;
+        Ok(())
+    }
+}
+
+/// The page indices that a backend decodes from the serialization of `pages`.
+#[cfg(test)]
+pub(crate) fn decode_serialized_pages(pages: &RoaringBitmap) -> RoaringBitmap {
+    use base64::Engine;
+
+    let bytes = STANDARD.decode(Base64Pages(pages).to_string()).unwrap();
+    RoaringBitmap::deserialize_from(&bytes[..]).unwrap()
+}
+
+/// Body of the response to an `External` `PUT /snapshot/create`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SnapshotMemoryResponse {
+    /// The pages of the memfd that make up the snapshot.
+    pub memory: SnapshotMemoryLayout,
 }
 
 /// Allows for changing the mapping between tap devices and host devices
@@ -224,4 +329,52 @@ pub enum VmState {
 pub struct Vm {
     /// The microVM state, which can be `paused` or `resumed`.
     pub state: VmState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_snapshot_memory_layout_encoding() {
+        // `pages_to_copy` is the example of docs/snapshotting/shared-memfd.md.
+        let mut pages_to_copy = RoaringBitmap::new();
+        for range in [
+            0..2,
+            9..13,
+            40..41,
+            58..68,
+            100..101,
+            130..132,
+            157..158,
+            170..181,
+        ] {
+            pages_to_copy.insert_range(range);
+        }
+        let mut pages_to_discard = RoaringBitmap::new();
+        pages_to_discard.insert_range(192..256);
+
+        let response = SnapshotMemoryResponse {
+            memory: SnapshotMemoryLayout::new(4096, pages_to_copy.clone(), pages_to_discard),
+        };
+        assert_eq!(
+            serde_json::to_string(&response).unwrap(),
+            r#"{"memory":{"page_size":4096,"bitmap_encoding":"roaring","pages_to_copy":"OzAAAAEAAB8ACAAAAAEACQADACgAAAA6AAkAZAAAAIIAAQCdAAAAqgAKAA==","pages_to_discard":"OzAAAAEAAD8AAQDAAD8A"}}"#
+        );
+
+        assert_eq!(
+            decode_serialized_pages(&response.memory.pages_to_copy),
+            pages_to_copy
+        );
+    }
+
+    #[test]
+    fn test_snapshot_memory_layout_size() {
+        // 64 GiB of 4 KiB pages (in KiB) in one run, such as an unplugged hotplug region.
+        let mut pages = RoaringBitmap::new();
+        pages.insert_range(0..(64 << 20) / 4);
+        let layout = SnapshotMemoryLayout::new(4096, RoaringBitmap::new(), pages);
+        assert!(Base64Pages(&layout.pages_to_discard).to_string().len() < 8192);
+        assert!(Base64Pages(&layout.pages_to_copy).to_string().len() < 16);
+    }
 }
