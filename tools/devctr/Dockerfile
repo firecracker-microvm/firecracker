@@ -217,7 +217,7 @@ RUN cp /usr/lib/python3/dist-packages/seccomp.cpython-312-"$ARCH"-linux-gnu.so "
 # ============================================================
 FROM base-image AS rust-toolchain
 ARG ARCH
-ARG RUST_TOOLCHAIN="1.100.0"
+ARG RUST_TOOLCHAIN="1.100.1"
 ARG RUST_HOME
 ENV CARGO_HOME=$RUST_HOME
 ENV RUSTUP_HOME=$RUST_HOME
@@ -291,13 +291,13 @@ RUN cargo install --locked --root /staging cargo-afl
 
 FROM rust-base AS cargo-deny-builder
 RUN CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-    cargo install --locked --root /staging cargo-deny --version 0.19.0
+    cargo install --locked --root /staging cargo-deny --version 0.22.2
 
 # cargo-udeps needs nightly to run, not to build, so build it with stable
 # rather than waiting for kani to install the nightly toolchain.
 FROM rust-base AS cargo-udeps-builder
 RUN CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-    cargo install --locked --root /staging cargo-udeps --version 0.1.60
+    cargo install --locked --root /staging cargo-udeps --version 0.1.61
 
 # ============================================================
 # Kani and the nightly toolchain
@@ -308,7 +308,7 @@ RUN CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 # registry, as this stage is the base of devctr.
 FROM rust-base AS kani
 ARG ARCH
-RUN cargo install --locked kani-verifier --version 0.67.0 && cargo kani setup \
+RUN cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup \
     && NIGHTLY_TOOLCHAIN=$(rustup toolchain list | grep nightly | tr -d '\n') \
     && rustup component add rust-src --toolchain "$NIGHTLY_TOOLCHAIN" \
     && rustup target add "$ARCH"-unknown-linux-musl --toolchain "$NIGHTLY_TOOLCHAIN" \
