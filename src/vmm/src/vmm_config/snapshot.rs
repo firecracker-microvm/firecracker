@@ -23,6 +23,10 @@ pub enum SnapshotType {
     /// Full snapshot.
     #[default]
     Full,
+    /// External snapshot: Firecracker writes the microVM state but no guest memory. It returns
+    /// which pages changed since the dirty state was last consumed, for a memory backend that
+    /// guest memory is shared with to copy out of the memfd.
+    External,
 }
 
 /// Specifies the method through which guest memory will get populated when
@@ -53,7 +57,8 @@ pub struct CreateSnapshotParams {
     pub snapshot_type: SnapshotType,
     /// Path to the file that will contain the microVM state.
     pub snapshot_path: PathBuf,
-    /// Path to the file that will contain the guest memory. Required.
+    /// Path to the file that will contain the guest memory. Required for `Full` and `Diff`
+    /// snapshots, not allowed for `External` ones.
     pub mem_file_path: Option<PathBuf>,
     /// Whether to fsync the snapshot state and guest memory files.
     /// Activated virtio-block devices are always fsync'd, independently of this.

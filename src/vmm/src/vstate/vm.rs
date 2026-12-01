@@ -663,8 +663,9 @@ impl KvmVm {
             .collect()
     }
 
-    /// Takes the pages that a [`SnapshotType::Diff`] snapshot is made of, one bitmap per region:
-    /// the dirty pages if guest memory tracks them, the resident ones otherwise.
+    /// Takes the pages that a [`SnapshotType::Diff`] or [`SnapshotType::External`] snapshot is made
+    /// of, one bitmap per region: the dirty pages if guest memory tracks them, the resident ones
+    /// otherwise.
     fn take_changed_pages(&self) -> Result<DirtyBitmap, VmError> {
         if self.tracks_dirty_pages() {
             self.take_dirty_bitmap()
@@ -799,6 +800,7 @@ impl KvmVm {
         match snapshot_type {
             SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap),
             SnapshotType::Full => guest_memory.dump(file),
+            SnapshotType::External => unreachable!("External snapshots write no memory"),
         }
         .map_err(Memory)
         .inspect_err(put_back)?;
@@ -927,7 +929,7 @@ impl MemoryFile for File {
 }
 
 /// Use `mincore(2)` to overapproximate the dirty bitmap for the given memslot. To be used
-/// if a diff snapshot is requested, but dirty page tracking wasn't enabled.
+/// if a diff or external snapshot is requested, but dirty page tracking wasn't enabled.
 fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
     // TODO: Once Host 5.10 goes out of support, we can make this more robust and work on
     // swap-enabled systems, by doing mlock2(MLOCK_ONFAULT)/munlock() in this function (to
