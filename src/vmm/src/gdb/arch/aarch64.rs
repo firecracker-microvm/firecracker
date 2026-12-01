@@ -11,9 +11,10 @@ use kvm_bindings::{
 use kvm_ioctls::VcpuFd;
 use vm_memory::{Bytes, GuestAddress};
 
+use super::aarch64_translation::{Register, translate};
 use crate::Vmm;
 use crate::arch::aarch64::regs::{
-    Aarch64RegisterVec, ID_AA64MMFR0_EL1, TCR_EL1, TTBR1_EL1, arm64_core_reg_id,
+    Aarch64RegisterVec, ID_AA64MMFR0_EL1, SCTLR_EL1, TCR_EL1, TTBR1_EL1, arm64_core_reg_id,
 };
 use crate::arch::aarch64::vcpu::get_registers;
 use crate::gdb::target::GdbTargetError;
@@ -50,109 +51,22 @@ pub fn get_instruction_pointer(vcpu_fd: &VcpuFd) -> Result<u64, GdbTargetError> 
     get_sys_reg(PC_REG_ID, vcpu_fd)
 }
 
-/// Helper to extract a specific number of bits at an offset from a u64
-macro_rules! extract_bits_64 {
-    ($value: tt, $offset: tt, $length: tt) => {
-        ($value >> $offset) & (!0u64 >> (64 - $length))
-    };
-}
-
-/// Mask to clear the last 3 bits from the page table entry
-const PTE_ADDRESS_MASK: u64 = !0b111u64;
-
-/// Read a u64 value from a guest memory address
-fn read_address(vmm: &Vmm, address: u64) -> Result<u64, GdbTargetError> {
-    let mut buf = [0; 8];
-    vmm.vm
-        .as_kvm()
-        .expect("GDB requires KVM")
-        .guest_memory()
-        .read(&mut buf, GuestAddress(address))?;
-
-    Ok(u64::from_le_bytes(buf))
-}
-
-/// The grainsize used with 4KB paging
-const GRAIN_SIZE: usize = 9;
-
-/// Translates a virtual address according to the Vcpu's current address translation mode.
-/// Returns the GPA (guest physical address)
-///
-/// To simplify the implementation we've made some assumptions about the paging setup.
-/// Here we just assert firstly paging is setup and these assumptions are correct.
+/// Translates a guest virtual address using the selected vCPU's translation registers.
 pub fn translate_gva(vcpu_fd: &VcpuFd, gva: u64, vmm: &Vmm) -> Result<u64, GdbTargetError> {
-    // Check this virtual address is in kernel space
-    if extract_bits_64!(gva, 55, 1) == 0 {
-        return Err(GdbTargetError::GvaTranslateError);
-    }
-
-    // Translation control register
-    let tcr_el1: u64 = get_sys_reg(TCR_EL1, vcpu_fd)?;
-
-    // If this is 0 then translation is not yet ready
-    if extract_bits_64!(tcr_el1, 16, 6) == 0 {
-        return Ok(gva);
-    }
-
-    // Check 4KB pages are being used
-    if extract_bits_64!(tcr_el1, 30, 2) != 2 {
-        return Err(GdbTargetError::GvaTranslateError);
-    }
-
-    // ID_AA64MMFR0_EL1 provides information about the implemented memory model and memory
-    // management. Check this is a physical address size we support
-    let pa_size = match get_sys_reg(ID_AA64MMFR0_EL1, vcpu_fd)? & 0b1111 {
-        0 => 32,
-        1 => 36,
-        2 => 40,
-        3 => 42,
-        4 => 44,
-        5 => 48,
-        _ => return Err(GdbTargetError::GvaTranslateError),
-    };
-
-    // A mask of the physical address size for a virtual address
-    let pa_address_mask: u64 = !0u64 >> (64 - pa_size);
-    // A mask used to take the bottom 12 bits of a value this is as we have a grainsize of 9
-    // asserted with our 4kb page, plus the offset of 3
-    let lower_mask: u64 = 0xFFF;
-    // A mask for a physical address mask with the lower 12 bits cleared
-    let desc_mask: u64 = pa_address_mask & !lower_mask;
-
-    let page_indices = [
-        (gva >> (GRAIN_SIZE * 4)) & lower_mask,
-        (gva >> (GRAIN_SIZE * 3)) & lower_mask,
-        (gva >> (GRAIN_SIZE * 2)) & lower_mask,
-        (gva >> GRAIN_SIZE) & lower_mask,
-    ];
-
-    // Transition table base register used for initial table lookup.
-    // Take the bottom 48 bits from the register value.
-    let mut address: u64 = get_sys_reg(TTBR1_EL1, vcpu_fd)? & pa_address_mask;
-    let mut level = 0;
-
-    while level < 4 {
-        // Clear the bottom 3 bits from this address
-        let pte = read_address(vmm, (address + page_indices[level]) & PTE_ADDRESS_MASK)?;
-        address = pte & desc_mask;
-
-        // If this is a valid table entry and we aren't at the end of the page tables
-        // then loop again and check next level
-        if (pte & 2 != 0) && (level < 3) {
-            level += 1;
-            continue;
-        }
-        break;
-    }
-
-    // Generate a mask to split between the page table entry and the GVA. The split point is
-    // dependent on which level we terminate at. This is calculated by taking the level we
-    // hit multiplied by the grainsize then adding the 3 offset
-    let page_size = 1u64 << ((GRAIN_SIZE * (4 - level)) + 3);
-    // Clear bottom bits of page size
-    address &= !(page_size - 1);
-    address |= gva & (page_size - 1);
-    Ok(address)
+    let memory = vmm.vm.as_kvm().expect("GDB requires KVM").guest_memory();
+    translate(
+        gva,
+        |reg| {
+            let id = match reg {
+                Register::Sctlr => SCTLR_EL1,
+                Register::Tcr => TCR_EL1,
+                Register::Ttbr1 => TTBR1_EL1,
+                Register::Mmfr0 => ID_AA64MMFR0_EL1,
+            };
+            get_sys_reg(id, vcpu_fd)
+        },
+        |address| Ok(u64::from_le(memory.read_obj(GuestAddress(address))?)),
+    )
 }
 
 /// Configures the kvm guest debug regs to register the hardware breakpoints

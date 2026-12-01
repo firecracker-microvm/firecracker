@@ -26,6 +26,13 @@ CONFIG_FRAME_POINTER=y
 CONFIG_DEBUG_INFO=y
 ```
 
+On AArch64, boot Firecracker with the kernel's `arch/arm64/boot/Image` and load
+the unstripped `vmlinux` from the same build in GDB. Use
+`CONFIG_ARM64_64K_PAGES=y` for a 64 KiB guest kernel or
+`CONFIG_ARM64_4K_PAGES=y` for a 4 KiB guest kernel. If the kernel uses address
+randomization, boot with `nokaslr` or relocate the symbols in GDB to match the
+running kernel.
+
 For GDB debugging the `gdb_socket_path` option under `machine-config` should be
 set. When using the API the socket address must be set before instance start.
 
@@ -85,13 +92,12 @@ ready for us to start inserting breakpoints and debugging.
 
 ## Notes
 
-### Software Breakpoints not working on start
+### Software breakpoints before the MMU is enabled
 
-When at the initial paused state you'll notice software breakpoints won't work
-and only hardware breakpoints will until memory virtualisation is enabled. To
-circumvent this one solution is to set a hardware breakpoint at `start_kernel`
-and continue. Once you've hit the `start_kernel` set the regular breakpoints as
-you would do normally. E.g.
+On AArch64, Firecracker interprets debugger memory addresses as guest physical
+addresses while the selected vCPU's EL1 MMU is disabled. Kernel symbols normally
+refer to virtual addresses. Use a hardware breakpoint at `start_kernel` and
+continue to it before setting software breakpoints by symbol.
 
 ```bash
 > hbreak start_kernel
@@ -122,7 +128,11 @@ command in the GDB session which will terminate both.
 - Currently we support a limited subset of cpu registers for get and set
   operations, if more are required feel free to contribute.
 
-- On ARM the guest virtual address translation will only work on guests with 4kb
-  pages and not all physical address sizes are supported. If the current
-  translation implementation doesn't cover a specific setup, feel free to
-  contribute.
+- On AArch64, with the EL1 MMU enabled, Firecracker walks the selected vCPU's
+  `TTBR1_EL1` kernel tables with 4 KiB or 64 KiB granules. The walk supports
+  little-endian 64-bit page and block descriptors, 25- to 48-bit virtual address
+  widths, and physical address sizes up to 48 bits. Debugger memory reads and
+  writes translate each 4 KiB chunk independently.
+
+- AArch64 userspace addresses (`TTBR0_EL1`), 16 KiB granules, and extended
+  address and descriptor formats are unsupported.

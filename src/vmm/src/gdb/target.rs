@@ -3,6 +3,7 @@
 
 use std::cfg_select;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::mpsc::{Receiver, RecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -33,7 +34,6 @@ cfg_select! {
 use vm_memory::{Bytes, GuestAddress, GuestMemoryError};
 
 use super::arch;
-use crate::arch::GUEST_PAGE_SIZE;
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::vcpu::VcpuArchError as AarchVcpuError;
 use crate::logger::{error, info};
@@ -395,6 +395,29 @@ impl Target for FirecrackerTarget {
     }
 }
 
+// Translate each chunk at the smallest supported translation granule boundary.
+fn access_memory(
+    gva: u64,
+    len: usize,
+    mut translate: impl FnMut(u64) -> Result<u64, GdbTargetError>,
+    mut access: impl FnMut(Range<usize>, GuestAddress) -> Result<(), GdbTargetError>,
+) -> Result<(), GdbTargetError> {
+    const CHUNK_SIZE: usize = 4096;
+
+    gva.checked_add(len.saturating_sub(1) as u64)
+        .ok_or(GdbTargetError::GvaTranslateError)?;
+    let mut offset = 0;
+    while offset < len {
+        let address = gva + offset as u64;
+        let gpa = translate(address)?;
+        let in_page = u64_to_usize(address) & (CHUNK_SIZE - 1);
+        let end = offset + (len - offset).min(CHUNK_SIZE - in_page);
+        access(offset..end, GuestAddress(gpa))?;
+        offset = end;
+    }
+    Ok(())
+}
+
 impl MultiThreadBase for FirecrackerTarget {
     /// Reads the registers for the Vcpu
     fn read_registers(&mut self, regs: &mut CoreRegs, tid: Tid) -> TargetResult<(), Self> {
@@ -412,85 +435,44 @@ impl MultiThreadBase for FirecrackerTarget {
         })
     }
 
-    /// Writes data to a guest virtual address for the Vcpu
+    /// Reads data from a guest virtual address for the vCPU.
     fn read_addrs(
         &mut self,
-        mut gva: <Self::Arch as Arch>::Usize,
-        mut data: &mut [u8],
+        gva: <Self::Arch as Arch>::Usize,
+        data: &mut [u8],
         tid: Tid,
     ) -> TargetResult<usize, Self> {
-        let data_len = data.len();
-        let vmm = self.vmm.lock().unwrap();
-        let vcpu_idx = tid_to_vcpuid(tid);
-        let kvm_vm = vmm.vm.as_kvm().expect("GDB requires KVM");
-        let handles = kvm_vm.vcpus_handles();
-        let vcpu_fd = &handles[vcpu_idx].vcpu_fd;
-
-        while !data.is_empty() {
-            let gpa = arch::translate_gva(vcpu_fd, gva, &vmm).map_err(|e| {
-                error!("Error {e:?} translating gva on read address: {gva:#X}");
-            })?;
-
-            // Compute the amount space left in the page after the gpa
-            let read_len = std::cmp::min(
+        self.with_vcpu_fd(tid_to_vcpuid(tid), |vcpu_fd, vmm| {
+            let memory = vmm.vm.as_kvm().expect("GDB requires KVM").guest_memory();
+            access_memory(
+                gva,
                 data.len(),
-                GUEST_PAGE_SIZE - (u64_to_usize(gpa) & (GUEST_PAGE_SIZE - 1)),
-            );
-
-            vmm.vm
-                .as_kvm()
-                .expect("GDB requires KVM")
-                .guest_memory()
-                .read(&mut data[..read_len], GuestAddress(gpa))
-                .map_err(|e| {
-                    error!("Error reading memory {e:?} gpa is {gpa}");
-                })?;
-
-            data = &mut data[read_len..];
-            gva += read_len as u64;
-        }
-
-        Ok(data_len)
+                |gva| arch::translate_gva(vcpu_fd, gva, vmm),
+                |range, gpa| memory.read_slice(&mut data[range], gpa).map_err(Into::into),
+            )
+            .inspect_err(|e| error!("Error reading guest memory at {gva:#x}: {e:?}"))?;
+            Ok(data.len())
+        })
     }
 
-    /// Writes data at a guest virtual address for the Vcpu
+    /// Writes data at a guest virtual address for the vCPU.
     fn write_addrs(
         &mut self,
-        mut gva: <Self::Arch as Arch>::Usize,
-        mut data: &[u8],
+        gva: <Self::Arch as Arch>::Usize,
+        data: &[u8],
         tid: Tid,
     ) -> TargetResult<(), Self> {
-        let vmm = self.vmm.lock().unwrap();
-        let vcpu_idx = tid_to_vcpuid(tid);
-        let kvm_vm = vmm.vm.as_kvm().expect("GDB requires KVM");
-        let handles = kvm_vm.vcpus_handles();
-        let vcpu_fd = &handles[vcpu_idx].vcpu_fd;
-
-        while !data.is_empty() {
-            let gpa = arch::translate_gva(vcpu_fd, gva, &vmm).map_err(|e| {
-                error!("Error {e:?} translating gva on read address: {gva:#X}");
-            })?;
-
-            // Compute the amount space left in the page after the gpa
-            let write_len = std::cmp::min(
+        self.with_vcpu_fd(tid_to_vcpuid(tid), |vcpu_fd, vmm| {
+            let memory = vmm.vm.as_kvm().expect("GDB requires KVM").guest_memory();
+            access_memory(
+                gva,
                 data.len(),
-                GUEST_PAGE_SIZE - (u64_to_usize(gpa) & (GUEST_PAGE_SIZE - 1)),
-            );
-
-            vmm.vm
-                .as_kvm()
-                .expect("GDB requires KVM")
-                .guest_memory()
-                .write(&data[..write_len], GuestAddress(gpa))
-                .map_err(|e| {
-                    error!("Error {e:?} writing memory at {gpa:#X}");
-                })?;
-
-            data = &data[write_len..];
-            gva += write_len as u64;
-        }
-
-        Ok(())
+                |gva| arch::translate_gva(vcpu_fd, gva, vmm),
+                |range, gpa| memory.write_slice(&data[range], gpa).map_err(Into::into),
+            )
+            .inspect_err(|e| error!("Error writing guest memory at {gva:#x}: {e:?}"))?;
+            Ok(())
+        })
     }
 
     #[inline(always)]
@@ -634,9 +616,8 @@ impl HwBreakpoint for FirecrackerTarget {
 
 impl SwBreakpoint for FirecrackerTarget {
     /// Inserts a software breakpoint.
-    /// We initially translate the guest virtual address to a guest physical address and then check
-    /// if this is already present, if so we return early. Otherwise we store the opcode at the
-    /// specified guest physical address in our store and replace it with the `X86_SW_BP_OP`
+    /// Save the original instruction by guest physical address and write the architecture's
+    /// breakpoint instruction.
     fn add_sw_breakpoint(
         &mut self,
         addr: <Self::Arch as Arch>::Usize,
@@ -651,11 +632,10 @@ impl SwBreakpoint for FirecrackerTarget {
 
         let paused_vcpu_id = self.get_paused_vcpu_id()?;
 
-        let mut saved_register = [0; arch::SW_BP_SIZE];
-        self.read_addrs(addr, &mut saved_register, paused_vcpu_id)?;
-        self.sw_breakpoints.insert(gpa, saved_register);
-
+        let mut original = [0; arch::SW_BP_SIZE];
+        self.read_addrs(addr, &mut original, paused_vcpu_id)?;
         self.write_addrs(addr, &arch::SW_BP, paused_vcpu_id)?;
+        self.sw_breakpoints.insert(gpa, original);
         Ok(true)
     }
 
@@ -670,8 +650,9 @@ impl SwBreakpoint for FirecrackerTarget {
         let vcpu_idx = self.get_paused_vcpu_idx()?;
         let gpa = self.translate_gva(vcpu_idx, addr)?;
 
-        if let Some(removed) = self.sw_breakpoints.remove(&gpa) {
-            self.write_addrs(addr, &removed, self.get_paused_vcpu_id()?)?;
+        if let Some(&saved) = self.sw_breakpoints.get(&gpa) {
+            self.write_addrs(addr, &saved, self.get_paused_vcpu_id()?)?;
+            self.sw_breakpoints.remove(&gpa);
             return Ok(true);
         }
 
@@ -688,5 +669,130 @@ impl ThreadExtraInfo for FirecrackerTarget {
 
         buf[..size].copy_from_slice(&info.as_bytes()[..size]);
         Ok(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::default_vmm_no_boot;
+
+    #[test]
+    fn test_debugger_memory_and_software_breakpoint() {
+        let (vmm, _event_manager) = default_vmm_no_boot(None);
+        let (_events, receiver) = std::sync::mpsc::channel();
+        let mut target = FirecrackerTarget::new(vmm, receiver, GuestAddress(0));
+        let tid = Tid::new(1).unwrap();
+
+        #[cfg(target_arch = "x86_64")]
+        let (gva, first_gpa, second_gpa) = (0x20_fffc, 0x20_fffc, 0x21_0000);
+        #[cfg(target_arch = "aarch64")]
+        let (gva, first_gpa, second_gpa) = target.with_vcpu_fd(0, |fd, vmm| {
+            use crate::arch::aarch64::layout::DRAM_MEM_START;
+            use crate::arch::aarch64::regs::{SCTLR_EL1, TCR_EL1, TTBR1_EL1};
+
+            // A 42-bit TTBR1 VA uses two levels with a 64 KiB granule.
+            let dram = DRAM_MEM_START;
+            let table = dram + 0x10_0000;
+            let first_page = dram + 0x20_0000;
+            let second_page = dram + 0x40_0000;
+            let memory = vmm.vm.as_kvm().unwrap().guest_memory();
+            for (slot, descriptor) in [
+                (table, (table + 0x1_0000) | 3),
+                (table + 0x1_0000, first_page | 0x403),
+                (table + 0x1_0008, second_page | 0x403),
+            ] {
+                memory
+                    .write_obj(descriptor.to_le(), GuestAddress(slot))
+                    .unwrap();
+            }
+            let tcr = (1u64 << 30) | (22 << 16);
+            fd.set_one_reg(TCR_EL1, &tcr.to_le_bytes()).unwrap();
+            fd.set_one_reg(TTBR1_EL1, &table.to_le_bytes()).unwrap();
+            let mut sctlr = [0; 8];
+            fd.get_one_reg(SCTLR_EL1, &mut sctlr).unwrap();
+            let sctlr = (u64::from_le_bytes(sctlr) | 1) & !(1 << 25);
+            fd.set_one_reg(SCTLR_EL1, &sctlr.to_le_bytes()).unwrap();
+            (0xffff_fc00_0000_fffc, first_page + 0xfffc, second_page)
+        });
+
+        let original = [0x1f, 0x20, 0x03, 0xd5, 1, 2, 3, 4];
+        target.with_vcpu_fd(0, |_, vmm| {
+            let memory = vmm.vm.as_kvm().unwrap().guest_memory();
+            memory
+                .write_slice(&original[..4], GuestAddress(first_gpa))
+                .unwrap();
+            memory
+                .write_slice(&original[4..], GuestAddress(second_gpa))
+                .unwrap();
+        });
+        let mut readback = [0; 8];
+        assert_eq!(target.read_addrs(gva, &mut readback, tid).ok(), Some(8));
+        assert_eq!(readback, original);
+        let mut updated = original;
+        updated[4..].copy_from_slice(&[5, 6, 7, 8]);
+        assert!(target.write_addrs(gva, &updated, tid).is_ok());
+        target.with_vcpu_fd(0, |_, vmm| {
+            let memory = vmm.vm.as_kvm().unwrap().guest_memory();
+            let mut second = [0; 4];
+            memory
+                .read_slice(&mut second, GuestAddress(second_gpa))
+                .unwrap();
+            assert_eq!(second, updated[4..]);
+        });
+        assert_eq!(target.read_addrs(gva, &mut readback, tid).ok(), Some(8));
+        assert_eq!(readback, updated);
+
+        assert_eq!(
+            target.add_sw_breakpoint(gva, arch::SW_BP_SIZE).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            target.add_sw_breakpoint(gva, arch::SW_BP_SIZE).ok(),
+            Some(true)
+        );
+        assert_eq!(target.read_addrs(gva, &mut readback, tid).ok(), Some(8));
+        assert_eq!(readback[..arch::SW_BP_SIZE], arch::SW_BP);
+        assert_eq!(readback[arch::SW_BP_SIZE..], updated[arch::SW_BP_SIZE..]);
+        assert_eq!(
+            target.remove_sw_breakpoint(gva, arch::SW_BP_SIZE).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            target.remove_sw_breakpoint(gva, arch::SW_BP_SIZE).ok(),
+            Some(false)
+        );
+        assert_eq!(target.read_addrs(gva, &mut readback, tid).ok(), Some(8));
+        assert_eq!(readback, updated);
+    }
+
+    #[test]
+    fn test_memory_chunks() {
+        let mut chunks = Vec::new();
+        access_memory(
+            0xfffc,
+            0x1008,
+            |gva| Ok(if gva < 0x10000 { gva } else { gva + 0x40000 }),
+            |range, gpa| {
+                chunks.push((range, gpa));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            chunks,
+            [
+                (0..4, GuestAddress(0xfffc)),
+                (4..0x1004, GuestAddress(0x50000)),
+                (0x1004..0x1008, GuestAddress(0x51000)),
+            ]
+        );
+
+        access_memory(u64::MAX, 0, |_| unreachable!(), |_, _| unreachable!()).unwrap();
+        access_memory(u64::MAX, 1, Ok, |_, _| Ok(())).unwrap();
+        assert!(matches!(
+            access_memory(u64::MAX, 2, |_| unreachable!(), |_, _| unreachable!()),
+            Err(GdbTargetError::GvaTranslateError)
+        ));
     }
 }
