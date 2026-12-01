@@ -19,9 +19,6 @@ pub enum FingerprintDumpError {
     /// Failed to read /proc/cpuinfo: {0}
     #[cfg(target_arch = "x86_64")]
     ReadProcCpuinfo(std::io::Error),
-    /// Failed to find microcode version in /proc/cpuinfo
-    #[cfg(target_arch = "x86_64")]
-    MicrocodeVersionNotFound,
 }
 
 pub fn dump(vmm: Arc<Mutex<Vmm>>) -> Result<Fingerprint, FingerprintDumpError> {
@@ -59,12 +56,16 @@ fn get_kernel_version() -> Result<String, FingerprintDumpError> {
     Ok(version.to_string())
 }
 
+/// Read optional host metadata, returning an empty string if the path is absent.
 fn read_sysfs_file(path: &str) -> Result<String, FingerprintDumpError> {
-    let s = read_to_string(path)
-        .map_err(|err| FingerprintDumpError::ReadSysfsFile(path.to_string(), err))?;
-    Ok(s.trim_end_matches('\n').to_string())
+    match read_to_string(path) {
+        Ok(value) => Ok(value.trim_end_matches('\n').to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(FingerprintDumpError::ReadSysfsFile(path.to_string(), err)),
+    }
 }
 
+/// Read the microcode version from a cpuinfo path, or an empty string if omitted.
 #[cfg(target_arch = "x86_64")]
 fn get_microcode_version(path: &str) -> Result<String, FingerprintDumpError> {
     let cpuinfo = read_to_string(path).map_err(FingerprintDumpError::ReadProcCpuinfo)?;
@@ -78,7 +79,8 @@ fn get_microcode_version(path: &str) -> Result<String, FingerprintDumpError> {
             return Ok(microcode);
         }
     }
-    Err(FingerprintDumpError::MicrocodeVersionNotFound)
+
+    Ok(String::new())
 }
 
 #[cfg(test)]
@@ -110,11 +112,7 @@ mod tests {
         let file = TempFile::new().unwrap();
         let path = file.as_path().to_path_buf();
         drop(file);
-        assert!(matches!(
-            read_sysfs_file(path.to_str().unwrap()),
-            Err(FingerprintDumpError::ReadSysfsFile(_, err))
-                if err.kind() == std::io::ErrorKind::NotFound
-        ));
+        assert_eq!(read_sysfs_file(path.to_str().unwrap()).unwrap(), "");
     }
 
     #[test]
@@ -143,29 +141,16 @@ mod tests {
         for (cpuinfo, expected) in [
             ("processor\t: 0\nmicrocode\t: 0x123\n", "0x123"),
             ("microcode : 0x123 \nmicrocode : 0x456\n", "0x123"),
+            ("processor\t: 0\n", ""),
+            ("", ""),
             ("microcode\t: \n", ""),
+            ("microcode_version : 0x123\n", ""),
         ] {
             let file = TempFile::new().unwrap();
             file.as_file().write_all(cpuinfo.as_bytes()).unwrap();
             assert_eq!(
                 get_microcode_version(file.as_path().to_str().unwrap()).unwrap(),
                 expected,
-                "cpuinfo: {cpuinfo:?}"
-            );
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn test_read_microcode_version_not_found() {
-        for cpuinfo in ["processor\t: 0\n", "", "microcode_version : 0x123\n"] {
-            let file = TempFile::new().unwrap();
-            file.as_file().write_all(cpuinfo.as_bytes()).unwrap();
-            assert!(
-                matches!(
-                    get_microcode_version(file.as_path().to_str().unwrap()),
-                    Err(FingerprintDumpError::MicrocodeVersionNotFound)
-                ),
                 "cpuinfo: {cpuinfo:?}"
             );
         }
