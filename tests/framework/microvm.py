@@ -41,6 +41,7 @@ from framework.http_api import Api
 from framework.jailer import JailerContext
 from framework.microvm_helpers import MicrovmHelpers
 from framework.properties import global_props
+from framework.swagger_validator import SWAGGER_FILE_NAME
 from framework.utils_cpu_templates import get_cpu_template_name
 from framework.utils_drive import VhostUserBlkBackend, VhostUserBlkBackendType
 from framework.utils_hugepages import HugePagesConfig
@@ -740,9 +741,14 @@ class Microvm:
             self.time_api_requests = False
 
         self.jailer.setup()
+        # A binary built from another revision (`devtool build --rev`) comes
+        # with the API specification of that revision, which may differ from
+        # the one in this checkout.
+        swagger_path = self.fc_binary_path.parent / SWAGGER_FILE_NAME
         self.api = Api(
             self.jailer.api_socket_path(),
             validate=validate_api,
+            swagger_path=swagger_path if swagger_path.exists() else None,
             on_error=lambda verb, uri, err_msg: self._dump_debug_information(
                 f"Error during {verb} {uri}: {err_msg}"
             ),

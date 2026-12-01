@@ -165,7 +165,14 @@ class Resource:
 class Api:
     """A simple HTTP client for the Firecracker API"""
 
-    def __init__(self, api_usocket_full_name, *, validate=True, on_error=None):
+    def __init__(
+        self,
+        api_usocket_full_name,
+        *,
+        validate=True,
+        on_error=None,
+        swagger_path=None,
+    ):
         self.error_callback = on_error
         self.socket = api_usocket_full_name
         url_encoded_path = urllib.parse.quote_plus(api_usocket_full_name)
@@ -173,7 +180,7 @@ class Api:
         self.session = Session()
 
         # Initialize the swagger validator
-        self.validator = SwaggerValidator() if validate else None
+        self.validator = SwaggerValidator(swagger_path) if validate else None
 
         self.describe = Resource(self, "/")
         self.vm = Resource(self, "/vm")

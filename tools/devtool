@@ -662,6 +662,15 @@ cmd_build() {
       mkdir -p build/"$revision"/examples
       cp $tmp_dir/build/cargo_target/$(uname -m)-unknown-linux-$libc/$profile/* build/"$revision"
       cp $tmp_dir/build/cargo_target/$(uname -m)-unknown-linux-$libc/$profile/examples/* build/"$revision"/examples
+      # Ship the API specification of that revision next to its binaries, so
+      # that tests validate them against the API they actually implement. A
+      # failed build may leave a mix of old and new binaries there, which no
+      # single specification describes, so leave none.
+      if [ $ret -eq 0 ]; then
+        cp $tmp_dir/src/firecracker/swagger/firecracker.yaml build/"$revision"
+      else
+        rm -f build/"$revision"/firecracker.yaml
+      fi
       cmd_sh "rm -rf $tmp_dir"
     fi
 

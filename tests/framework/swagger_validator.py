@@ -9,6 +9,15 @@ from pathlib import Path
 import yaml
 from jsonschema import Draft4Validator, ValidationError
 
+SWAGGER_FILE_NAME = "firecracker.yaml"
+DEFAULT_SWAGGER_PATH = (
+    Path(__file__).parent.parent.parent
+    / "src"
+    / "firecracker"
+    / "swagger"
+    / SWAGGER_FILE_NAME
+)
+
 
 def _filter_none_recursive(data):
     if isinstance(data, dict):
@@ -21,35 +30,25 @@ def _filter_none_recursive(data):
 class SwaggerValidator:
     """Validator for API requests against the Swagger/OpenAPI specification"""
 
-    _instance = None
-    _initialized = False
+    # One instance per specification file: A/B tests drive binaries of another
+    # revision, which are validated against that revision's specification.
+    _instances = {}
     _lock = threading.Lock()
 
-    def __new__(cls):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
+    def __new__(cls, swagger_path=None):
+        swagger_path = Path(swagger_path or DEFAULT_SWAGGER_PATH).resolve()
+        # Tests spawn microVMs from several threads; publish an instance only
+        # once its validators are built.
+        with cls._lock:
+            instance = cls._instances.get(swagger_path)
+            if instance is None:
+                instance = super().__new__(cls)
+                instance._load(swagger_path)
+                cls._instances[swagger_path] = instance
+        return instance
 
-    def __init__(self):
-        """Initialize the validator with the Swagger specification."""
-        # Tests spawn microVMs from several threads; publish the instance as
-        # initialized only once the validators are built.
-        with self._lock:
-            if self._initialized:
-                return
-            self._load()
-            self._initialized = True
-
-    def _load(self):
+    def _load(self, swagger_path):
         """Load the Swagger specification and build the validators."""
-        swagger_path = (
-            Path(__file__).parent.parent.parent
-            / "src"
-            / "firecracker"
-            / "swagger"
-            / "firecracker.yaml"
-        )
-
         with open(swagger_path, "r", encoding="utf-8") as f:
             self.swagger_spec = yaml.safe_load(f)
 

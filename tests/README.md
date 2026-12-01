@@ -275,9 +275,12 @@ tools/devtool -y test --ab [optional arguments to ab_test.py] run --binaries-a <
 
 You can use `./tools/devtool build --rev <revision> --release` to compile
 binaries from an arbitrary git object (commit SHAs, branches, tags etc.). This
-will create sub-directories in `build` containing the binaries. For example, to
-compare boottime of microVMs between Firecracker binaries compiled from the
-`main` branch and the `HEAD` of your current branch, run
+will create sub-directories in `build` containing the binaries, together with
+the API specification (`firecracker.yaml`) of that revision. When a binary
+directory contains a `firecracker.yaml`, the test framework validates API
+requests and responses against it instead of the specification in your checkout.
+For example, to compare boottime of microVMs between Firecracker binaries
+compiled from the `main` branch and the `HEAD` of your current branch, run
 
 ```sh
 tools/devtool -y build --rev main --release
