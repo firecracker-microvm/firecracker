@@ -750,6 +750,50 @@ def test_qcow2_patch_dirty_image(uvm, microvm_factory, io_engine, num_queues):
     _check_closed_image(restored_image, replacement_data)
 
 
+@pytest.mark.parametrize("damage", ["metadata", "refcount", "copied"])
+@pin_pci(False)
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_qcow2_corrupt_mapping_fails_guest_io(uvm, io_engine, num_queues, damage):
+    """Lazy mapping checks reject guest reads, writes and discard without changing the image."""
+    uvm.spawn()
+    uvm.basic_config()
+    uvm.add_net_iface()
+    image, _ = _image(uvm, "corrupt")
+    contents = bytearray(image.read_bytes())
+    l1 = int.from_bytes(contents[40:48], "big")
+    l2 = int.from_bytes(contents[l1 : l1 + 8], "big") & ~(1 << 63)
+    data = int.from_bytes(contents[l2 : l2 + 8], "big") & ~(1 << 63)
+    if damage == "metadata":
+        contents[l2 : l2 + 8] = (l2 | 1 << 63).to_bytes(8, "big")
+    else:
+        reftable = int.from_bytes(contents[48:56], "big")
+        refblock = int.from_bytes(contents[reftable : reftable + 8], "big")
+        refcount = refblock + data // CLUSTER_SIZE * 2
+        contents[refcount : refcount + 2] = (0 if damage == "refcount" else 2).to_bytes(
+            2, "big"
+        )
+    image.write_bytes(contents)
+    uvm.add_drive(
+        "qcow2",
+        image,
+        image_format="Qcow2",
+        io_engine=io_engine,
+        num_queues=num_queues,
+        cache_type="Writeback",
+        discard=True,
+    )
+    uvm.start()
+    for command in [
+        "dd if=/dev/vdb of=/dev/null bs=512 count=1 iflag=direct status=none",
+        "dd if=/dev/zero of=/dev/vdb bs=512 count=1 oflag=direct conv=notrunc status=none",
+        f"blkdiscard -f -o 0 -l {CLUSTER_SIZE} /dev/vdb",
+    ]:
+        rc, _, stderr = uvm.ssh.run(command)
+        assert rc != 0, (command, stderr)
+    uvm.kill()
+    assert image.read_bytes() == contents
+
+
 @pytest.mark.parametrize("feature", ["backing", "external", "encrypted", "extended-l2"])
 @pin_pci(False)
 def test_qcow2_rejects_unsupported_images(uvm, io_engine, num_queues, feature):
