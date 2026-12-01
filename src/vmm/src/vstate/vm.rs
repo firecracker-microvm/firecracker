@@ -19,6 +19,7 @@ use kvm_bindings::{
     kvm_irq_routing_entry, kvm_userspace_memory_region,
 };
 use kvm_ioctls::VmFd;
+use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use userfaultfd::Uffd;
 use vm_memory::{GuestMemoryBackend, WriteVolatile};
@@ -33,7 +34,7 @@ use crate::nitro_enclave::enclave_vm::EnclaveVm;
 use crate::pci::PciSBDF;
 use crate::pci::msix::MsixTableEntry;
 use crate::persist::CreateSnapshotError;
-use crate::vmm_config::snapshot::SnapshotType;
+use crate::vmm_config::snapshot::{SnapshotMemoryLayout, SnapshotType};
 use crate::vstate::bus::Bus;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
 use crate::vstate::kvm::Kvm;
@@ -672,6 +673,56 @@ impl KvmVm {
         }
     }
 
+    /// Describes guest memory for an `External` snapshot, without writing any of it: the pages a
+    /// [`SnapshotType::Diff`] snapshot would write are the ones to copy. Takes the dirty pages
+    /// like a `Diff` snapshot does.
+    ///
+    /// Regions follow each other in the memfd in the order of [`GuestMemoryMmap::iter`], as in
+    /// the handshake with the backend and in a memory file.
+    pub fn snapshot_memory_layout(&self) -> Result<SnapshotMemoryLayout, CreateSnapshotError> {
+        let page_size = host_page_size();
+        let guest_memory = self.guest_memory();
+
+        // Page indices are 32 bits wide.
+        let total_pages: usize = guest_memory.iter().map(|r| r.size() / page_size).sum();
+        if u32::try_from(total_pages).is_err() {
+            return Err(CreateSnapshotError::MemoryTooLarge);
+        }
+
+        let changed = self.take_changed_pages()?;
+
+        // The same walk as `GuestMemoryExtension::dump_dirty`, which writes these pages to a file.
+        let page = |page: usize| u32::try_from(page).expect("checked above");
+        let mut pages_to_copy = RoaringBitmap::new();
+        let mut first_page = 0;
+        for (region, region_bitmap) in guest_memory.iter().zip(&changed) {
+            for (i, (mem_slot, plugged)) in region.slots().enumerate() {
+                // Nothing is left of an unplugged slot, whatever is still marked dirty in it.
+                if !plugged {
+                    continue;
+                }
+                let words = region.slot_words(i);
+                let slot_page = first_page + words.start * 64;
+                for run in mem_slot.dirty_runs(&region_bitmap[words], page_size) {
+                    pages_to_copy
+                        .insert_range(page(slot_page + run.start)..page(slot_page + run.end));
+                }
+            }
+            first_page += region.size() / page_size;
+        }
+
+        // Discarded pages are not tracked yet. Those that were written since the dirty pages
+        // were last taken are pages to copy, which is correct whatever the memfd holds; the
+        // others are left out, as they are from a `Diff` snapshot.
+        let pages_to_discard = RoaringBitmap::new();
+
+        Ok(SnapshotMemoryLayout::new(
+            page_size,
+            pages_to_copy,
+            pages_to_discard,
+        ))
+    }
+
     /// Takes a snapshot of the virtual machine running inside the given [`Vmm`] and saves it to
     /// `mem_file_path`.
     ///
@@ -1007,6 +1058,124 @@ pub(crate) mod tests {
             self.check("sync")?;
             self.file.sync_all()
         }
+    }
+
+    #[test]
+    fn test_snapshot_memory_layout() {
+        use crate::vstate::memory::Bytes;
+
+        let page_size = host_page_size();
+        // The second region starts at page 4 of the memfd, wherever the guest sees it
+        let regions = [
+            (GuestAddress(0), 4 * page_size),
+            (GuestAddress(64 * page_size as u64), 4 * page_size),
+        ];
+        let pages = |layout: &SnapshotMemoryLayout| {
+            assert_eq!(layout.page_size, page_size);
+            assert!(layout.pages_to_discard.is_empty());
+            layout.pages_to_copy.iter().collect::<Vec<_>>()
+        };
+
+        for track_dirty_pages in [true, false] {
+            let mut vm = setup_vm();
+            let regions = anonymous(&regions, track_dirty_pages, HugePageConfig::None);
+            vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+            let write_page = |guest_page: usize| {
+                vm.guest_memory()
+                    .write(&[1], GuestAddress((guest_page * page_size) as u64))
+                    .unwrap();
+            };
+
+            write_page(1);
+            write_page(66);
+            let layout = vm.snapshot_memory_layout().unwrap();
+            assert_eq!(pages(&layout), [1, 6], "{track_dirty_pages}");
+
+            // Dirty tracking only reports a page once. Without it, the page is still there.
+            write_page(67);
+            let layout = vm.snapshot_memory_layout().unwrap();
+            let expected: &[u32] = if track_dirty_pages { &[7] } else { &[1, 6, 7] };
+            assert_eq!(pages(&layout), expected, "{track_dirty_pages}");
+        }
+    }
+
+    #[test]
+    fn test_snapshot_memory_layout_array_container_limit() {
+        use crate::vmm_config::snapshot::decode_serialized_pages;
+        use crate::vstate::memory::Bytes;
+
+        // 4096 pages out of 65536 consecutive ones are the most a Roaring array container
+        // holds. Too scattered for runs, they have to be serialized as one.
+        let page_size = host_page_size();
+        let mut vm = setup_vm();
+        let regions = anonymous(
+            &[(GuestAddress(0), 8192 * page_size)],
+            true,
+            HugePageConfig::None,
+        );
+        vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+        for page in (0..8192).step_by(2) {
+            vm.guest_memory()
+                .write(&[1], GuestAddress((page * page_size) as u64))
+                .unwrap();
+        }
+
+        let layout = vm.snapshot_memory_layout().unwrap();
+        assert!(
+            decode_serialized_pages(&layout.pages_to_copy)
+                .iter()
+                .eq((0..8192).step_by(2))
+        );
+    }
+
+    #[test]
+    fn test_snapshot_memory_layout_unplugged_slot() {
+        use crate::vstate::memory::Bytes;
+
+        let page_size = host_page_size();
+        let mut vm = setup_vm();
+        let dram = anonymous(
+            &[(GuestAddress(0), 4 * page_size)],
+            true,
+            HugePageConfig::None,
+        );
+        vm.register_dram_memory_regions(dram.unwrap()).unwrap();
+        let hotplug_addr = GuestAddress(mib_to_bytes(1) as u64);
+        let hotplug = anonymous(
+            &[(hotplug_addr, 128 * page_size)],
+            true,
+            HugePageConfig::None,
+        );
+        vm.register_hotpluggable_memory_region(
+            hotplug.unwrap().into_iter().next().unwrap(),
+            64 * page_size,
+        )
+        .unwrap();
+
+        // Plug the second slot of the two
+        let region = vm.guest_memory().iter().nth(1).unwrap();
+        region
+            .update_slot(&vm, &region.mem_slot(region.slot_from + 1), true)
+            .unwrap();
+
+        vm.guest_memory()
+            .write(&[1], GuestAddress(page_size as u64))
+            .unwrap();
+        // A page that was written before its slot was unplugged is still marked dirty, but
+        // nothing is left of it.
+        vm.guest_memory()
+            .mark_dirty(GuestAddress(hotplug_addr.0 + 3 * page_size as u64), 1);
+        // A page of the plugged slot comes after the 4 pages of the first region and the 64
+        // pages of the unplugged slot.
+        vm.guest_memory()
+            .write(
+                &[1],
+                GuestAddress(hotplug_addr.0 + (64 + 5) * page_size as u64),
+            )
+            .unwrap();
+
+        let layout = vm.snapshot_memory_layout().unwrap();
+        assert!(layout.pages_to_copy.iter().eq([1, 4 + 64 + 5]));
     }
 
     #[test]
