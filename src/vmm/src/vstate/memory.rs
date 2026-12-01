@@ -448,13 +448,54 @@ impl<'a> GuestMemorySlot<'a> {
         dirty_bitmap: &[u64],
         page_size: usize,
     ) -> Result<(), MemoryError> {
+        let pages = self.pages(page_size);
+        let seek = |writer: &mut T, count: usize| -> Result<(), MemoryError> {
+            let offset =
+                i64::try_from(count * page_size).map_err(|_| MemoryError::SlotSizeTooLarge)?;
+            writer
+                .seek(SeekFrom::Current(offset))
+                .map_err(MemoryError::SeekError)?;
+            Ok(())
+        };
+
+        // Write each run of dirty pages in one call and seek over the clean pages, including the
+        // trailing ones, so that the next slot starts writing at the correct offset.
+        let mut position = 0;
+        for run in self.dirty_runs(dirty_bitmap, page_size) {
+            if run.start > position {
+                seek(writer, run.start - position)?;
+            }
+            let slice = self
+                .slice
+                .subslice(run.start * page_size, run.len() * page_size)?;
+            writer.write_all_volatile(&slice)?;
+            position = run.end;
+        }
+        if pages > position {
+            seek(writer, pages - position)?;
+        }
+        Ok(())
+    }
+
+    /// The number of pages in this slot.
+    fn pages(&self, page_size: usize) -> usize {
         // A slot is a whole number of pages: KVM rejects any other size.
-        let pages = self.slice.len() / page_size;
+        self.slice.len() / page_size
+    }
+
+    /// The runs of consecutive dirty pages in this slot, in order, as ranges of page indices
+    /// into the slot. `dirty_bitmap` has one bit per page of the slot.
+    pub(crate) fn dirty_runs<'b>(
+        &self,
+        dirty_bitmap: &'b [u64],
+        page_size: usize,
+    ) -> impl Iterator<Item = Range<usize>> + use<'b> {
+        let pages = self.pages(page_size);
         assert_eq!(dirty_bitmap.len(), pages.div_ceil(64));
 
         // The first page at or after `page` whose bit is `dirty`, or `pages` if there is none. A
         // clean page is a set bit in the inverted word.
-        let next = |page: usize, dirty: bool| {
+        let next = move |page: usize, dirty: bool| {
             if page >= pages {
                 return pages;
             }
@@ -470,34 +511,16 @@ impl<'a> GuestMemorySlot<'a> {
             }
             (word * 64 + bits.trailing_zeros() as usize).min(pages)
         };
-        let seek = |writer: &mut T, count: usize| -> Result<(), MemoryError> {
-            let offset =
-                i64::try_from(count * page_size).map_err(|_| MemoryError::SlotSizeTooLarge)?;
-            writer
-                .seek(SeekFrom::Current(offset))
-                .map_err(MemoryError::SeekError)?;
-            Ok(())
-        };
 
-        // Write each run of dirty pages in one call and seek over the clean pages, including the
-        // trailing ones, so that the next slot starts writing at the correct offset.
         let mut position = 0;
-        loop {
+        std::iter::from_fn(move || {
             let start = next(position, true);
-            if start > position {
-                seek(writer, start - position)?;
-            }
             if start == pages {
-                break;
+                return None;
             }
-            let end = next(start, false);
-            let run = self
-                .slice
-                .subslice(start * page_size, (end - start) * page_size)?;
-            writer.write_all_volatile(&run)?;
-            position = end;
-        }
-        Ok(())
+            position = next(start, false);
+            Some(start..position)
+        })
     }
 
     /// Makes the slot host memory PROT_NONE (true) or PROT_READ|PROT_WRITE (false)
@@ -2793,6 +2816,58 @@ mod tests {
                 kvm_bitmap,
                 total_size,
             )
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            /// `dirty_runs` is how both a Diff and an External snapshot read a dirty bitmap,
+            /// which the guest controls. For any bitmap, the runs it returns are exactly the
+            /// maximal ranges of consecutive dirty pages: in order, not overlapping, not
+            /// touching, with no dirty page left out and no clean page included. Bits past
+            /// the last page of the slot are not pages and must never show up in a run,
+            /// whatever their value.
+            #[test]
+            fn dirty_runs_correctness(
+                (pages, bitmap) in (1usize..=300)
+                    .prop_flat_map(|pages| (Just(pages), kvm_bitmap_for(pages))),
+                garbage in any::<u64>(),
+            ) {
+                let page_size = host_page_size();
+                let region = anonymous(
+                    &[(GuestAddress(0), pages * page_size)],
+                    false,
+                    HugePageConfig::None,
+                )
+                .unwrap()
+                .remove(0);
+                let region = GuestRegionMmapExt::dram_from_mmap_region(region, 0);
+                let slot = region.slots().next().unwrap().0;
+
+                // The bits past the last page are not pages
+                let mut bitmap = bitmap;
+                if pages % 64 != 0 {
+                    *bitmap.last_mut().unwrap() |= garbage << (pages % 64);
+                }
+
+                let is_dirty = |page: usize| (bitmap[page / 64] >> (page % 64)) & 1 == 1;
+                let mut expected = Vec::new();
+                let mut page = 0;
+                while page < pages {
+                    if !is_dirty(page) {
+                        page += 1;
+                        continue;
+                    }
+                    let start = page;
+                    while page < pages && is_dirty(page) {
+                        page += 1;
+                    }
+                    expected.push(start..page);
+                }
+
+                let runs: Vec<_> = slot.dirty_runs(&bitmap, page_size).collect();
+                prop_assert_eq!(runs, expected);
+            }
         }
 
         proptest! {
