@@ -662,6 +662,16 @@ impl KvmVm {
             .collect()
     }
 
+    /// Takes the pages that a [`SnapshotType::Diff`] snapshot is made of, one bitmap per region:
+    /// the dirty pages if guest memory tracks them, the resident ones otherwise.
+    fn take_changed_pages(&self) -> Result<DirtyBitmap, VmError> {
+        if self.tracks_dirty_pages() {
+            self.take_dirty_bitmap()
+        } else {
+            self.resident_pages()
+        }
+    }
+
     /// Takes a snapshot of the virtual machine running inside the given [`Vmm`] and saves it to
     /// `mem_file_path`.
     ///
@@ -728,10 +738,10 @@ impl KvmVm {
         use self::CreateSnapshotError::{Memory, MemoryBackingFile};
 
         let guest_memory = self.guest_memory();
-        let dirty_bitmap = match (snapshot_type, self.tracks_dirty_pages()) {
-            (_, true) => self.take_dirty_bitmap()?,
-            (SnapshotType::Diff, false) => self.resident_pages()?,
-            (SnapshotType::Full, false) => DirtyBitmap::new(),
+        let dirty_bitmap = match snapshot_type {
+            // A full snapshot writes every page. It only takes the dirty ones to clear them.
+            SnapshotType::Full if !self.tracks_dirty_pages() => DirtyBitmap::new(),
+            _ => self.take_changed_pages()?,
         };
         let put_back = |_: &CreateSnapshotError| guest_memory.store_dirty_bitmap(&dirty_bitmap);
 
