@@ -73,6 +73,7 @@ pub fn default_config(path: String, file_engine_type: FileEngineType) -> VirtioB
         is_root_device: false,
         partuuid: None,
         is_read_only: false,
+        direct_io: false,
         discard: false,
         num_queues: None,
         cache_type: CacheType::Unsafe,

@@ -570,6 +570,7 @@ fn test_preboot_load_snap_disallowed_after_boot_resources() {
         cache_type: CacheType::Unsafe,
 
         is_read_only: Some(false),
+        direct_io: None,
         discard: None,
         num_queues: None,
         path_on_host: Some(tmp_file),

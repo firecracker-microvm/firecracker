@@ -1238,6 +1238,7 @@ pub(crate) mod tests {
             is_root_device: is_root,
             cache_type: CacheType::Unsafe,
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             num_queues: None,
             path_on_host: Some(f.as_path().to_str().unwrap().to_string()),

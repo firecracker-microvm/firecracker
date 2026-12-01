@@ -58,6 +58,8 @@ pub enum VirtioBlockError {
     DiscardAsyncUnsupported,
     /// Discard is not supported with read-only drives.
     DiscardReadOnlyUnsupported,
+    /// Direct IO is not supported with VMDK images.
+    DirectIoVmdkUnsupported,
     /// Guest gave us a read only descriptor that protocol says to write to.
     UnexpectedReadOnlyDescriptor,
     /// Guest gave us a write only descriptor that protocol says to read from.

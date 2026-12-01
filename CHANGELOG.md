@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- Added an optional `direct_io` boolean field to the virtio-block drive
+  configuration (`PUT /drives/{drive_id}`). When set to `true`, Firecracker
+  opens the backing file with `O_DIRECT`, bypassing the host page cache for both
+  reads and writes. See [block documentation](docs/block.md#direct-io).
 - [#6226](https://github.com/firecracker-microvm/firecracker/pull/6226),
   [#6227](https://github.com/firecracker-microvm/firecracker/pull/6227),
   [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228),

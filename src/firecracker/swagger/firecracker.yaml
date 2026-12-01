@@ -1470,6 +1470,15 @@ definitions:
         description:
           Is block read only.
           This field is required for virtio-block config and should be omitted for vhost-user-block configuration.
+      direct_io:
+        type: boolean
+        description:
+          Opens the backing file with O_DIRECT, bypassing the host page cache for
+          both reads and writes. Only supported for raw virtio-block devices (not
+          VMDK or vhost-user-block). The backing filesystem or block device must
+          support O_DIRECT, and guest I/O must satisfy its alignment requirements
+          (see blk_size).
+        default: false
       discard:
         type: boolean
         description:

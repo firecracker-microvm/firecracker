@@ -75,6 +75,7 @@ impl TryFrom<&BlockDeviceConfig> for VhostUserBlockConfig {
             socket: Some(socket),
             dmb_size_mib: None,
             is_read_only: None,
+            direct_io: None,
             discard: None,
             num_queues: None,
             path_on_host: None,
@@ -448,6 +449,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: None,
+            direct_io: None,
             discard: None,
             num_queues: None,
             path_on_host: None,
@@ -464,6 +466,17 @@ mod tests {
         for image_format in [DiskImageFormat::Raw, DiskImageFormat::Vmdk] {
             let config = BlockDeviceConfig {
                 image_format: Some(image_format),
+                ..block_config.clone()
+            };
+            assert!(matches!(
+                VhostUserBlockConfig::try_from(&config),
+                Err(VhostUserBlockError::Config)
+            ));
+        }
+
+        for direct_io in [false, true] {
+            let config = BlockDeviceConfig {
+                direct_io: Some(direct_io),
                 ..block_config.clone()
             };
             assert!(matches!(
@@ -492,6 +505,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(true),
+            direct_io: None,
             discard: None,
             num_queues: None,
             path_on_host: Some("path".to_string()),
@@ -513,6 +527,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(true),
+            direct_io: None,
             discard: None,
             num_queues: None,
             path_on_host: Some("path".to_string()),

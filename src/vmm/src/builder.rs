@@ -1132,6 +1132,7 @@ pub(crate) mod tests {
                 cache_type: custom_block_cfg.cache_type,
 
                 is_read_only: Some(custom_block_cfg.is_read_only),
+                direct_io: None,
                 discard: None,
                 num_queues: None,
                 path_on_host: Some(

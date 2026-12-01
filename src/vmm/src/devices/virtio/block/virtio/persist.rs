@@ -75,6 +75,8 @@ pub struct VirtioBlockState {
     num_queues: Option<NonZeroU16>,
     #[serde(default)]
     disk_image_format: DiskImageFormat,
+    #[serde(default)]
+    direct_io: bool,
 }
 
 impl Persist<'_> for VirtioBlock {
@@ -112,6 +114,7 @@ impl Persist<'_> for VirtioBlock {
             discard_sector_alignment: self.config_space.discard_sector_alignment,
             num_queues: self.config.num_queues,
             disk_image_format: self.config.image_format,
+            direct_io: self.config.direct_io,
         }
     }
 
@@ -137,6 +140,7 @@ impl Persist<'_> for VirtioBlock {
             cache_type: state.cache_type,
             dmb_size_mib: None,
             is_read_only,
+            direct_io: state.direct_io,
             discard: state.virtio_state.avail_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0,
             num_queues: state.num_queues,
             path_on_host: state.disk_path.clone(),
@@ -167,6 +171,7 @@ impl Persist<'_> for VirtioBlock {
                     is_read_only,
                     state.file_engine_type.into(),
                     state.disk_image_format,
+                    state.direct_io,
                 )?,
                 is_io_engine_throttled: false,
             });
@@ -229,6 +234,7 @@ mod tests {
             is_root_device: false,
             partuuid: None,
             is_read_only: false,
+            direct_io: false,
             discard: false,
             num_queues: None,
             cache_type: CacheType::Writeback,
@@ -276,6 +282,7 @@ mod tests {
             is_root_device: false,
             partuuid: None,
             is_read_only: false,
+            direct_io: false,
             discard: false,
             num_queues: None,
             cache_type: CacheType::Unsafe,
@@ -298,6 +305,7 @@ mod tests {
         let restored_state = bitcode::deserialize(&serialized_data).unwrap();
         let restored_block =
             VirtioBlock::restore(BlockConstructorArgs { mem: guest_mem }, &restored_state).unwrap();
+        assert!(!restored_block.config().direct_io);
 
         // Test that virtio specific fields are the same.
         assert_eq!(restored_block.device_type(), VirtioDeviceType::Block);

@@ -153,6 +153,25 @@ category described in the
 Setting `is_read_only` to `true` causes Firecracker to open the backing file
 `O_RDONLY` and tell the guest to mark the device as read-only as well.
 
+### Direct IO
+
+Setting `direct_io` to `true` causes Firecracker to open the backing file with
+`O_DIRECT`, bypassing the host page cache for both reads and writes. This is
+supported for both the `Sync` and `Async` IO engines on `Raw` virtio-block
+drives (it is not supported for `Vmdk` images or `vhost-user-block` devices).
+
+When `direct_io` is enabled:
+
+- The backing filesystem or block device must support `O_DIRECT` (for example,
+  `tmpfs` does not).
+- Guest I/O offsets, lengths, and memory buffers must satisfy the host
+  filesystem or block device's `O_DIRECT` alignment requirements. For host block
+  devices, Firecracker automatically queries and exposes the device's logical
+  block size (`blk_size`); for regular files, set `blk_size` explicitly if the
+  host filesystem requires a larger alignment than 512 bytes.
+- Because the host page cache is bypassed, small unbuffered writes and repeated
+  reads are not served from the host page cache.
+
 ### Discard
 
 The `discard` field enables the `VIRTIO_BLK_F_DISCARD` feature for a drive.
