@@ -523,6 +523,17 @@ impl Vmm {
             ));
         }
 
+        // An External snapshot is made of the pages that changed, as a Diff one is. A memory
+        // backend can ask a vhost-user server which pages it wrote. Nobody can tell which pages
+        // a passthrough device wrote.
+        if snapshot_type == SnapshotType::External && self.passthrough_hotplugged {
+            return Err(MicrovmStateError::NotAllowed(
+                "External snapshots are not allowed after hot-plugging passthrough devices until \
+                 a Full snapshot is taken"
+                    .into(),
+            ));
+        }
+
         Ok(())
     }
 
