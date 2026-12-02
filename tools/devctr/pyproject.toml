@@ -23,6 +23,7 @@ openapi-spec-validator = "^0.9.0"
 pandas = "^3.1.1"
 psutil = "^7.2.2"
 pylint = "^4.1.4"
+pyroaring = "^1.2.0"
 # pytest 9.2.0 fails at startup when cache_dir contains "..", which ours does:
 # https://github.com/pytest-dev/pytest/issues/15295
 pytest = ">=8,<9.2"
