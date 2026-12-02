@@ -240,7 +240,7 @@ pub struct ParsedDescriptorChain {
 /// It describes a write-only buffer passed to us by the guest that is scattered across multiple
 /// memory regions. Additionally, this wrapper provides methods that allow reading and writing
 /// arbitrary ranges of data from that buffer.
-/// `L` const generic value must be a multiple of 256 as required by the `IovDeque` requirements.
+/// `L` is the most `iovec`s the buffer holds at a time; see [`IovDeque`].
 ///
 /// The buffer can hold several descriptor chains at once, appended at the back and consumed from
 /// the front; it remembers which `iovec`s belong to which chain.
@@ -1101,7 +1101,7 @@ mod verification {
         /// To build this particular memory layout we create a new `memfd` object, allocate memory
         /// with `mmap` and call `mmap` again to make sure both pages point to the page allocated
         /// via the `memfd` object. These ffi calls make kani complain, so here we mock the
-        /// `IovDeque` object memory with a normal memory allocation of two pages worth of data.
+        /// `IovDeque` object memory with a normal memory allocation that holds the ring twice.
         ///
         /// This stub helps imitate the effect of mirroring without all the elaborate memory
         /// allocation trick.
