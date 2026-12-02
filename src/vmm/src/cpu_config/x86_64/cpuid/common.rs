@@ -62,6 +62,24 @@ pub fn get_vendor_id_from_host() -> Result<[u8; 12], GetCpuidError> {
     })
 }
 
+/// Scans through the CPUID and determines if a feature bit is set.
+// TODO: This currently involves a linear search which would be improved
+//       when we'll refactor the cpuid crate.
+macro_rules! cpuid_is_feature_set {
+    ($cpuid:ident, $leaf:expr, $index:expr, $reg:tt, $feature_bit:expr) => {{
+        let mut res = false;
+        for entry in $cpuid.as_slice().iter() {
+            if entry.function == $leaf && entry.index == $index {
+                if entry.$reg & (1 << $feature_bit) != 0 {
+                    res = true;
+                    break;
+                }
+            }
+        }
+        res
+    }};
+}
+
 /// Returns MSRs to be saved based on CPUID features that are enabled.
 pub(crate) fn msrs_to_save_by_cpuid(cpuid: &kvm_bindings::CpuId) -> Vec<u32> {
     /// Memory Protection Extensions
@@ -78,24 +96,6 @@ pub(crate) fn msrs_to_save_by_cpuid(cpuid: &kvm_bindings::CpuId) -> Vec<u32> {
 
     /// Memory Check Exception
     const MCE_BITINDEX: u32 = 7;
-
-    /// Scans through the CPUID and determines if a feature bit is set.
-    // TODO: This currently involves a linear search which would be improved
-    //       when we'll refactor the cpuid crate.
-    macro_rules! cpuid_is_feature_set {
-        ($cpuid:ident, $leaf:expr, $index:expr, $reg:tt, $feature_bit:expr) => {{
-            let mut res = false;
-            for entry in $cpuid.as_slice().iter() {
-                if entry.function == $leaf && entry.index == $index {
-                    if entry.$reg & (1 << $feature_bit) != 0 {
-                        res = true;
-                        break;
-                    }
-                }
-            }
-            res
-        }};
-    }
 
     let mut msrs = Vec::new();
 
