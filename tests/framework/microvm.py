@@ -362,8 +362,9 @@ class Microvm:
 
         # Exiting closes the TAPs one by one and each close takes the RTNL
         # mutex, so when the host is busy tearing down other network
-        # namespaces (e.g. containers) the exit can take seconds.
-        kill_timeout = 10.0 + 2.0 * len(self.iface)
+        # namespaces (e.g. containers) the exit can take seconds. With eight
+        # test containers on one host, exits of up to 12.4 s were measured.
+        kill_timeout = 30.0 + 2.0 * len(self.iface)
 
         # Kill Firecracker and the screen wrapper independently so that one
         # already being dead (ProcessLookupError) doesn't leak the other.
