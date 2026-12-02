@@ -33,7 +33,7 @@ use crate::vmm_config::device_passthrough::{
 use crate::vmm_config::drive::{BlockDeviceConfig, BlockDeviceUpdateConfig, DriveError};
 use crate::vmm_config::enclave::{EnclaveConfig, EnclaveConfigError};
 use crate::vmm_config::entropy::{EntropyDeviceConfig, EntropyDeviceError};
-use crate::vmm_config::instance_info::InstanceInfo;
+use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::{
     MemoryHotplugConfig, MemoryHotplugConfigError, MemoryHotplugSizeUpdate,
@@ -102,8 +102,8 @@ pub enum VmmAction {
     PatchMMDS(Value),
     /// Pause the guest, by pausing the microVM VCPUs.
     ///
-    /// This also pauses device emulation: `ApiServerAdapter::handle_request` stops
-    /// polling the event loop and only serves API requests until `Resume`.
+    /// This also pauses device emulation: `ApiServerAdapter` stops polling the event loop
+    /// and only serves API requests for as long as the microVM is paused.
     Pause,
     /// Repopulate the MMDS contents.
     PutMMDS(Value),
@@ -990,8 +990,8 @@ impl RuntimeApiController {
 
     /// Pauses the microVM by pausing the vCPUs.
     ///
-    /// Device emulation is not stopped here; `ApiServerAdapter::handle_request` stops
-    /// polling the event loop once this returns `Ok`.
+    /// Device emulation is not stopped here; `ApiServerAdapter` stops polling the event loop
+    /// for as long as [`Self::vm_paused`].
     pub fn pause(&mut self) -> Result<VmmData, VmmActionError> {
         let pause_start_us = get_time_us(ClockType::Monotonic);
 
@@ -1002,6 +1002,12 @@ impl RuntimeApiController {
         info!("'pause vm' VMM action took {} us.", elapsed_time_us);
 
         Ok(VmmData::Empty)
+    }
+
+    /// Whether the microVM is paused: after a `Pause` request, or after it was restored from a
+    /// snapshot without being resumed.
+    pub fn vm_paused(&self) -> bool {
+        self.vmm.lock().expect("Poisoned lock").instance_info.state == VmState::Paused
     }
 
     /// Resumes the microVM by resuming the vCPUs.

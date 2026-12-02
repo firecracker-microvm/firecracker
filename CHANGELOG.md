@@ -267,6 +267,14 @@ and this project adheres to
   connection, and closes it once the response has been acknowledged. Data the
   guest sends after that resets the connection.
 
+- [#6522](https://github.com/firecracker-microvm/firecracker/pull/6522): Fixed
+  device emulation not being stopped in a microVM that `PUT /snapshot/load` left
+  `Paused` (`resume_vm` not set). Firecracker kept handling device events, such
+  as packets arriving on a tap, until the first `PATCH /vm` request, so guest
+  memory could change while the microVM was reported as paused. Such a microVM
+  now behaves as after `PATCH /vm`: until it is resumed, metrics are no longer
+  flushed periodically and host-initiated vsock connections are not accepted.
+
 ## [1.18.0]
 
 ### Added
