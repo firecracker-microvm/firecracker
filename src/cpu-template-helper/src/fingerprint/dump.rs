@@ -19,9 +19,6 @@ pub enum FingerprintDumpError {
     /// Failed to read /proc/cpuinfo: {0}
     #[cfg(target_arch = "x86_64")]
     ReadProcCpuinfo(std::io::Error),
-    /// Failed to find microcode version in /proc/cpuinfo
-    #[cfg(target_arch = "x86_64")]
-    MicrocodeVersionNotFound,
 }
 
 pub fn dump(vmm: Arc<Mutex<Vmm>>) -> Result<Fingerprint, FingerprintDumpError> {
@@ -29,7 +26,7 @@ pub fn dump(vmm: Arc<Mutex<Vmm>>) -> Result<Fingerprint, FingerprintDumpError> {
         firecracker_version: crate::utils::CPU_TEMPLATE_HELPER_VERSION.to_string(),
         kernel_version: get_kernel_version()?,
         #[cfg(target_arch = "x86_64")]
-        microcode_version: get_microcode_version()?,
+        microcode_version: get_microcode_version("/proc/cpuinfo")?,
         #[cfg(target_arch = "aarch64")]
         microcode_version: read_sysfs_file(
             "/sys/devices/system/cpu/cpu0/regs/identification/revidr_el1",
@@ -59,15 +56,20 @@ fn get_kernel_version() -> Result<String, FingerprintDumpError> {
     Ok(version.to_string())
 }
 
+/// Read optional host metadata, returning an empty string if the path is absent.
 fn read_sysfs_file(path: &str) -> Result<String, FingerprintDumpError> {
-    let s = read_to_string(path)
-        .map_err(|err| FingerprintDumpError::ReadSysfsFile(path.to_string(), err))?;
-    Ok(s.trim_end_matches('\n').to_string())
+    match read_to_string(path) {
+        Ok(value) => Ok(value.trim_end_matches('\n').to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(FingerprintDumpError::ReadSysfsFile(path.to_string(), err)),
+    }
 }
 
+/// Read the microcode version from a cpuinfo path, or an empty string if omitted.
 #[cfg(target_arch = "x86_64")]
-fn get_microcode_version() -> Result<String, FingerprintDumpError> {
-    let cpuinfo = read_to_string("/proc/cpuinfo").map_err(FingerprintDumpError::ReadProcCpuinfo)?;
+fn get_microcode_version(path: &str) -> Result<String, FingerprintDumpError> {
+    let cpuinfo = read_to_string(path).map_err(FingerprintDumpError::ReadProcCpuinfo)?;
+
     for line in cpuinfo.lines() {
         let microcode = line
             .strip_prefix("microcode")
@@ -77,11 +79,16 @@ fn get_microcode_version() -> Result<String, FingerprintDumpError> {
             return Ok(microcode);
         }
     }
-    Err(FingerprintDumpError::MicrocodeVersionNotFound)
+
+    Ok(String::new())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use vmm_sys_util::tempfile::TempFile;
+
     use super::*;
 
     #[test]
@@ -91,30 +98,79 @@ mod tests {
     }
 
     #[test]
-    fn test_read_valid_sysfs_file() {
-        // The sysfs file for microcode version should exist and be read.
-        let valid_sysfs_path = "/sys/devices/virtual/dmi/id/bios_version";
-        read_sysfs_file(valid_sysfs_path).unwrap();
+    fn test_read_sysfs_file() {
+        let file = TempFile::new().unwrap();
+        writeln!(file.as_file(), "1.0").unwrap();
+        assert_eq!(
+            read_sysfs_file(file.as_path().to_str().unwrap()).unwrap(),
+            "1.0"
+        );
     }
 
     #[test]
-    fn test_read_invalid_sysfs_file() {
-        let invalid_sysfs_path = "/sys/invalid/path";
-        if read_sysfs_file(invalid_sysfs_path).is_ok() {
-            panic!("Should fail with `No such file or directory`");
-        }
+    fn test_read_missing_sysfs_file() {
+        let file = TempFile::new().unwrap();
+        let path = file.as_path().to_path_buf();
+        drop(file);
+        assert_eq!(read_sysfs_file(path.to_str().unwrap()).unwrap(), "");
+    }
+
+    #[test]
+    fn test_read_sysfs_file_error() {
+        assert!(matches!(
+            read_sysfs_file("/sys"),
+            Err(FingerprintDumpError::ReadSysfsFile(path, err))
+                if path == "/sys" && err.kind() == std::io::ErrorKind::IsADirectory
+        ));
+    }
+
+    #[test]
+    fn test_read_sysfs_file_invalid_data() {
+        let file = TempFile::new().unwrap();
+        file.as_file().write_all(&[0xff]).unwrap();
+        assert!(matches!(
+            read_sysfs_file(file.as_path().to_str().unwrap()),
+            Err(FingerprintDumpError::ReadSysfsFile(_, err))
+                if err.kind() == std::io::ErrorKind::InvalidData
+        ));
     }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_read_microcode_version_from_cpuinfo() {
-        // /proc/cpuinfo should always have a microcode field on x86_64.
-        let version = get_microcode_version().unwrap();
-        let hex_digits = version.strip_prefix("0x").expect("should start with 0x");
-        assert!(!hex_digits.is_empty());
-        assert!(
-            hex_digits.chars().all(|c| c.is_ascii_hexdigit()),
-            "expected hex digits after 0x, got: {version}"
-        );
+        for (cpuinfo, expected) in [
+            ("processor\t: 0\nmicrocode\t: 0x123\n", "0x123"),
+            ("microcode : 0x123 \nmicrocode : 0x456\n", "0x123"),
+            ("processor\t: 0\n", ""),
+            ("", ""),
+            ("microcode\t: \n", ""),
+            ("microcode_version : 0x123\n", ""),
+        ] {
+            let file = TempFile::new().unwrap();
+            file.as_file().write_all(cpuinfo.as_bytes()).unwrap();
+            assert_eq!(
+                get_microcode_version(file.as_path().to_str().unwrap()).unwrap(),
+                expected,
+                "cpuinfo: {cpuinfo:?}"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_read_microcode_version_error() {
+        let file = TempFile::new().unwrap();
+        let path = file.as_path().to_path_buf();
+        drop(file);
+        assert!(matches!(
+            get_microcode_version(path.to_str().unwrap()),
+            Err(FingerprintDumpError::ReadProcCpuinfo(err))
+                if err.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(matches!(
+            get_microcode_version("/proc"),
+            Err(FingerprintDumpError::ReadProcCpuinfo(err))
+                if err.kind() == std::io::ErrorKind::IsADirectory
+        ));
     }
 }
