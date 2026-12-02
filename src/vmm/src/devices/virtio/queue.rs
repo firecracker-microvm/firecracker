@@ -888,6 +888,30 @@ mod verification {
         }
     }
 
+    /// Entries in the descriptor table behind `DescriptorChain::any`, and so the longest chain
+    /// it yields.
+    pub(crate) const ANY_CHAIN_TABLE_LEN: u16 = 4;
+
+    impl kani::Arbitrary for DescriptorChain {
+        /// A valid chain starting anywhere in a table of arbitrary descriptors. Cheaper than
+        /// popping a chain from an arbitrary queue when the proof is about the chain's consumer.
+        /// Filling the table loops once per entry, so harnesses need
+        /// `unwind(ANY_CHAIN_TABLE_LEN + 1)` or more.
+        fn any() -> DescriptorChain {
+            let table = ManuallyDrop::new(kani::vec::exact_vec::<
+                Descriptor,
+                { ANY_CHAIN_TABLE_LEN as usize },
+            >());
+            let desc_table = GuestMemorySlice::from_raw_parts(
+                table.as_ptr().cast_mut().cast(),
+                table.len() * std::mem::size_of::<Descriptor>(),
+            );
+            let chain = DescriptorChain::checked_new(desc_table, ANY_CHAIN_TABLE_LEN, kani::any());
+            kani::assume(chain.is_some());
+            chain.unwrap()
+        }
+    }
+
     #[kani::proof]
     #[kani::unwind(0)]
     fn verify_spec_2_6_7_2() {
