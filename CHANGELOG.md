@@ -327,6 +327,20 @@ and this project adheres to
   saved only MSRs from its filtered KVM list, which could drop MSRs set by a CPU
   template or required by the guest CPUID.
 
+- [#6563](https://github.com/firecracker-microvm/firecracker/pull/6563): Fixed
+  device emulation not being stopped in a microVM that `PUT /snapshot/load` left
+  `Paused` (`resume_vm` not set). Firecracker kept handling device events, such
+  as packets arriving on a tap, until the first `PATCH /vm` request, so guest
+  memory could change while the microVM was reported as paused. Such a microVM
+  now behaves as one paused with `PATCH /vm`: until it is resumed, metrics are
+  no longer flushed periodically, and host-initiated vsock connections wait to
+  be accepted.
+
+- [#6563](https://github.com/firecracker-microvm/firecracker/pull/6563): Fixed a
+  rejected `PATCH /vm` pause request stopping device emulation although the
+  microVM kept running. On a Nitro Sandbox, which cannot be paused, this froze
+  console and exit handling until a resume request.
+
 ## [1.18.0]
 
 ### Added
