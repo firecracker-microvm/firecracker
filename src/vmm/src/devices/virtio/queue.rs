@@ -690,7 +690,8 @@ mod verification {
 
     use super::*;
     use crate::snapshot::Persist;
-    use crate::vstate::memory::{Bytes, FileOffset, GuestAddress, MmapRegion};
+    use crate::vstate::memory::verification::mmap_region;
+    use crate::vstate::memory::{Bytes, GuestAddress};
 
     /// A made-for-kani version of `vm_memory::GuestMemoryMmap`. Unlike the real
     /// `GuestMemoryMmap`, which manages a list of regions and then does a binary
@@ -756,17 +757,6 @@ mod verification {
 
     pub struct ProofContext(pub Queue, pub ProofGuestMemory);
 
-    pub struct MmapRegionStub {
-        addr: *mut u8,
-        size: usize,
-        bitmap: (),
-        file_offset: Option<FileOffset>,
-        prot: i32,
-        flags: i32,
-        owned: bool,
-        hugetlbfs: Option<bool>,
-    }
-
     /// We start the first guest memory region at an offset so that harnesses using
     /// Queue::any() will be exposed to queue segments both before and after valid guest memory.
     const GUEST_MEMORY_BASE: u64 = 512;
@@ -779,33 +769,12 @@ mod verification {
     const GUEST_MEMORY_SIZE: usize = (QUEUE_END - QUEUE_BASE_ADDRESS) as usize + 30;
 
     fn guest_memory(memory: *mut u8) -> ProofGuestMemory {
-        // Ideally, we'd want to do
-        // let region = unsafe {MmapRegionBuilder::new(GUEST_MEMORY_SIZE)
-        //    .with_raw_mmap_pointer(bytes.as_mut_ptr())
-        //    .build()
-        //    .unwrap()};
-        // However, .build() calls to .build_raw(), which contains a call to libc::sysconf.
-        // Since kani 0.34.0, stubbing out foreign functions is supported, but due to the rust
-        // standard library using a special version of the libc crate, it runs into some problems
-        // [1] Even if we work around those problems, we run into performance problems [2].
-        // Therefore, for now we stick to this ugly transmute hack (which only works because
-        // the kani compiler will never re-order fields, so we can treat repr(Rust) as repr(C)).
-        //
-        // [1]: https://github.com/model-checking/kani/issues/2673
-        // [2]: https://github.com/model-checking/kani/issues/2538
-        let region_stub = MmapRegionStub {
-            addr: memory,
-            size: GUEST_MEMORY_SIZE,
-            bitmap: Default::default(),
-            file_offset: None,
-            prot: 0,
-            flags: libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
-            owned: false,
-            hugetlbfs: None,
-        };
-
-        let region: MmapRegion<()> = unsafe { std::mem::transmute(region_stub) };
-
+        let region = mmap_region(
+            memory,
+            GUEST_MEMORY_SIZE,
+            libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
+            None,
+        );
         let guest_region =
             vm_memory::GuestRegionMmap::new(region, GuestAddress(GUEST_MEMORY_BASE)).unwrap();
 

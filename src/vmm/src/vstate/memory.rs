@@ -3177,7 +3177,9 @@ mod tests {
 }
 
 #[cfg(kani)]
-mod verification {
+#[allow(dead_code)] // Avoid warning when using stubs
+pub(crate) mod verification {
+    use std::mem::ManuallyDrop;
     use std::num::NonZeroUsize;
 
     use super::*;
@@ -3212,5 +3214,41 @@ mod verification {
         let in_bits = page < len && is_set(&bits, page);
         assert_eq!(bitmap.is_bit_set(page), marked || in_bits);
         kani::cover!(page >= 64 && in_bits);
+    }
+
+    /// Mirrors `vm_memory::MmapRegion`, whose builder calls `libc::sysconf`, which Kani cannot
+    /// run. Kani does not reorder fields, so the two can be transmuted.
+    struct MmapRegionStub<B> {
+        addr: *mut u8,
+        size: usize,
+        bitmap: B,
+        file_offset: Option<FileOffset>,
+        prot: i32,
+        flags: i32,
+        owned: bool,
+        hugetlbfs: Option<bool>,
+    }
+
+    /// A readable and writable mapping of `size` bytes at `addr`, which it does not own, as if
+    /// mapped with `flags` from `file_offset`.
+    pub(crate) fn mmap_region<B: Default>(
+        addr: *mut u8,
+        size: usize,
+        flags: libc::c_int,
+        file_offset: Option<FileOffset>,
+    ) -> MmapRegion<B> {
+        let stub = MmapRegionStub {
+            addr,
+            size,
+            bitmap: B::default(),
+            file_offset,
+            prot: libc::PROT_READ | libc::PROT_WRITE,
+            flags,
+            owned: false,
+            hugetlbfs: Some(flags & libc::MAP_HUGETLB != 0),
+        };
+        // SAFETY: see `MmapRegionStub`. `transmute` rejects generic types whose sizes it cannot
+        // compare; `transmute_copy` does not.
+        unsafe { std::mem::transmute_copy(&ManuallyDrop::new(stub)) }
     }
 }
