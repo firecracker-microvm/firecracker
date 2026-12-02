@@ -47,6 +47,11 @@ class MemoryMonitor(Thread):
     ARM64_MEMORY_START = 2 << 30
     # Each vCPU adds about a bit less than 40 KiB of VMM memory on top of the thresholds.
     VCPU_OVERHEAD = 40 << 10
+    # Creating a snapshot serializes the whole microVM state in memory, which
+    # holds every vCPU's saved state more than once. The peak was sampled at
+    # about 95 KiB per vCPU (9.6 MiB with 64 vCPUs on m7i, 3.8 MiB with 1).
+    # Like the snapshot threshold, it stays in effect after the first snapshot.
+    VCPU_OVERHEAD_SNAPSHOT = 128 << 10
 
     def __init__(
         self,
@@ -64,6 +69,7 @@ class MemoryMonitor(Thread):
         self.threshold_restored = threshold_restored
         # Start with booted threshold by default
         self.threshold = threshold_booted
+        self.vcpu_overhead = self.VCPU_OVERHEAD
         self._exceeded = None
         self._period_s = period_s
         self._should_stop = False
@@ -77,14 +83,16 @@ class MemoryMonitor(Thread):
     def set_threshold_for_restored_vm(self):
         """Set threshold for a restored VM."""
         self.threshold = self.threshold_restored
+        self.vcpu_overhead = self.VCPU_OVERHEAD
 
     def set_threshold_for_snapshot(self):
         """Set threshold for snapshot creation."""
         self.threshold = self.threshold_snapshot
+        self.vcpu_overhead = self.VCPU_OVERHEAD_SNAPSHOT
 
     def upper_memory_limit(self):
         """Maximum amount of memory the VM can consume."""
-        return self.threshold + self._vm.vcpus_count * self.VCPU_OVERHEAD
+        return self.threshold + self._vm.vcpus_count * self.vcpu_overhead
 
     def stop(self):
         """Stop the thread"""
