@@ -117,17 +117,19 @@ pub struct VhostUserDeviceMetrics {
 
 #[cfg(test)]
 pub mod tests {
-    use crate::logger::{IncMetric, StoreMetric};
-    use utils::time::{ClockType, get_time_us};
+    use std::time::Instant;
+
+    use utils::time::elapsed_us;
 
     use super::*;
+    use crate::logger::{IncMetric, StoreMetric};
 
     #[test]
     fn test_vhost_user_basic_metrics() {
-        let start_time = get_time_us(ClockType::Monotonic);
+        let start_time = Instant::now();
         let vhost_user_metrics = VhostUserDeviceMetrics::default();
 
-        let delta_us = get_time_us(ClockType::Monotonic) - start_time;
+        let delta_us = elapsed_us(start_time);
         vhost_user_metrics.activate_fails.inc();
         assert_eq!(vhost_user_metrics.activate_fails.count(), 1);
 
