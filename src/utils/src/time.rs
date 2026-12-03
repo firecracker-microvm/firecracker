@@ -178,6 +178,12 @@ pub fn get_time_ms(clock_type: ClockType) -> u64 {
     get_time_ns(clock_type) / NANOS_PER_MILLISECOND
 }
 
+/// Returns the time elapsed since `start` in microseconds.
+pub fn elapsed_us(start: Instant) -> u64 {
+    // `u64` holds over 500,000 years of microseconds.
+    u64::try_from(start.elapsed().as_micros()).unwrap()
+}
+
 /// Converts a timestamp in seconds to an equivalent one in nanoseconds.
 /// Returns `None` if the conversion overflows.
 ///
