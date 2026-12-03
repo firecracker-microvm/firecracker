@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::arch::MAX_GUEST_MEM_SIZE;
+use crate::arch::{MAX_GUEST_MEM_SIZE, host_page_size};
 use crate::cpu_config::templates::{CpuTemplateType, CustomCpuTemplate, StaticCpuTemplate};
 use crate::pci::bus::MAX_PCI_BUSES;
 use crate::utils::checked_mib_to_bytes;
@@ -47,7 +47,7 @@ pub enum MachineConfigError {
 /// Describes the possible (huge)page configurations for a microVM's memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HugePageConfig {
-    /// Back guest memory by 4K pages, no hugepage behavior
+    /// Back guest memory by the host's base pages, no hugepage behavior
     #[default]
     None,
     /// Use madvise(MADV_HUGEPAGE) for transparent huge pages
@@ -98,9 +98,12 @@ impl HugePageConfig {
     }
 
     /// Gets the page size in bytes of this [`HugePageConfig`].
+    ///
+    /// Ordinary memory and transparent huge pages use the host's base page size. Transparent
+    /// huge pages still operate at host base-page granularity for operations such as userfaultfd.
     pub fn page_size(&self) -> usize {
         match self {
-            HugePageConfig::None | HugePageConfig::Transparent => 4096,
+            HugePageConfig::None | HugePageConfig::Transparent => host_page_size(),
             HugePageConfig::Hugetlbfs2M => 2 * 1024 * 1024,
         }
     }

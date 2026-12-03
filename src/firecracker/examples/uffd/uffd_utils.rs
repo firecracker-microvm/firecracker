@@ -309,10 +309,10 @@ impl Runtime {
     pub fn run(&mut self, pf_event_dispatch: impl Fn(&mut UffdHandler)) {
         let mut pollfds = vec![];
 
-        // Poll the stream for Firecracker's handshake
+        // Poll the stream for Firecracker's handshake, including its hang-up events.
         pollfds.push(libc::pollfd {
             fd: self.stream.as_raw_fd(),
-            events: libc::POLLIN,
+            events: libc::POLLIN | libc::POLLRDHUP,
             revents: 0,
         });
 
@@ -332,9 +332,21 @@ impl Runtime {
                 if nready == 0 {
                     break;
                 }
-                if pollfds[i].revents & libc::POLLIN != 0 {
-                    nready -= 1;
-                    if pollfds[i].fd == self.stream.as_raw_fd() {
+                let revents = pollfds[i].revents;
+                if revents == 0 {
+                    continue;
+                }
+                nready -= 1;
+
+                let is_control_socket = pollfds[i].fd == self.stream.as_raw_fd();
+                if is_control_socket && revents & (libc::POLLRDHUP | libc::POLLHUP) != 0 {
+                    // Firecracker closed its end of the control socket (possibly only its
+                    // write side). There is no new handshake to read, so stop cleanly.
+                    return;
+                }
+
+                if revents & libc::POLLIN != 0 {
+                    if is_control_socket {
                         // Handle the handshake from the stream. The fds that come with the
                         // memory layout depend on how the microVM was started: `[uffd]` on
                         // a restore with `backend_type: Uffd`, `[uffd, memfd]` with
@@ -368,7 +380,7 @@ impl Runtime {
                     }
                 }
             }
-            // If connection is closed, we can skip the socket from being polled.
+            // Closed uffd descriptors are removed independently of the control socket.
             pollfds.retain(|pollfd| pollfd.revents & (libc::POLLRDHUP | libc::POLLHUP) == 0);
         }
     }
@@ -449,21 +461,39 @@ mod tests {
             assert_eq!((*runtime_ptr).uffds.len(), 2);
         }
 
-        // there is no way to properly stop runtime, so
-        // we send a message with an incorrect memory region
-        // to cause runtime thread to panic
-        let error_memory_region = vec![GuestRegionMapping {
-            base_host_virt_addr: 0,
-            size: 0,
-            offset: 0,
-            page_size: 4096,
-        }];
-        let error_memory_region_json = serde_json::to_string(&error_memory_region).unwrap();
-        stream
-            .send_with_fd(error_memory_region_json.as_bytes(), dummy_fd_2)
-            .unwrap();
+        // Closing the control socket stops the runtime cleanly.
+        drop(stream);
+        runtime_thread.join().unwrap();
+    }
 
-        runtime_thread.join().unwrap_err();
+    /// Shutting down only the write side of the control socket also stops the runtime cleanly,
+    /// instead of being mistaken for another handshake.
+    #[test]
+    fn test_runtime_stops_on_write_shutdown() {
+        let tmp_dir = TempDir::new().unwrap();
+        let socket_path = tmp_dir.as_path().join("shutdown_socket");
+        let socket_path_clone = socket_path.clone();
+
+        let mut uninit_runtime = Box::new(MaybeUninit::<Runtime>::uninit());
+        let runtime_ptr = uninit_runtime.as_ptr().cast::<Runtime>();
+
+        let runtime_thread = std::thread::spawn(move || {
+            let listener = UnixListener::bind(socket_path).expect("Cannot bind to socket path");
+            let (stream, _) = listener.accept().expect("Cannot listen on UDS socket");
+            let runtime = uninit_runtime.write(Runtime::new(stream, None));
+            runtime.run(|_: &mut UffdHandler| panic!("no page faults to serve"));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let stream = UnixStream::connect(socket_path_clone).expect("Cannot connect to the socket");
+        unsafe {
+            assert!((*runtime_ptr).uffds.is_empty());
+        }
+
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("Cannot shut down the write side");
+        runtime_thread.join().unwrap();
     }
 
     /// A handler started without a memory file (for a boot) receives the guest memory memfd
@@ -507,8 +537,8 @@ mod tests {
             assert_eq!(received.metadata().unwrap().len(), 0x2000);
         }
 
-        // Closing the connection makes the runtime give up on the handshake and panic.
+        // Closing the connection stops the runtime cleanly.
         drop(stream);
-        runtime_thread.join().unwrap_err();
+        runtime_thread.join().unwrap();
     }
 }
