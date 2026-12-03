@@ -5,6 +5,7 @@
 
 use std::mem::size_of;
 
+use utils::usize_to_u64;
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory};
 use zerocopy::little_endian::U32;
 use zerocopy::{Immutable, IntoBytes};
@@ -133,9 +134,7 @@ impl Sdt for Madt {
     fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()> {
         mem.write_slice(self.header.as_bytes(), address)?;
         let address = address
-            .checked_add(
-                u64::try_from(size_of::<MadtHeader>()).expect("MADT header size fits in u64"),
-            )
+            .checked_add(usize_to_u64(size_of::<MadtHeader>()))
             .ok_or(AcpiError::InvalidGuestAddress)?;
         mem.write_slice(self.interrupt_controllers.as_bytes(), address)?;
 

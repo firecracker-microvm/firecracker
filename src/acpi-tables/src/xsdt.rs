@@ -5,6 +5,7 @@
 
 use std::mem::size_of;
 
+use utils::usize_to_u64;
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory};
 use zerocopy::IntoBytes;
 
@@ -64,9 +65,7 @@ impl Sdt for Xsdt {
     fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()> {
         mem.write_slice(self.header.as_bytes(), address)?;
         let address = address
-            .checked_add(
-                u64::try_from(size_of::<SdtHeader>()).expect("SDT header size fits in u64"),
-            )
+            .checked_add(usize_to_u64(size_of::<SdtHeader>()))
             .ok_or(AcpiError::InvalidGuestAddress)?;
         mem.write_slice(self.tables.as_slice(), address)?;
         Ok(())

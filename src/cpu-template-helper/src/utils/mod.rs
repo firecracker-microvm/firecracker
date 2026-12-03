@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use ::utils::u32_to_usize;
 use vmm::builder::{StartMicrovmError, build_microvm_for_boot};
 use vmm::cpu_config::templates::{CustomCpuTemplate, Numeric};
 use vmm::resources::VmResources;
@@ -56,7 +57,7 @@ impl<V: Numeric> DiffString<V> for V {
             "* CPU template     : 0b{template:0width$b}\n\
              * CPU configuration: 0b{config:0width$b}\n\
              * Diff             :   {diff}",
-            width = usize::try_from(V::BITS).expect("integer bit width fits in usize"),
+            width = u32_to_usize(V::BITS),
         )
     }
 }

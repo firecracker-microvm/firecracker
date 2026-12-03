@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
 use clap::Subcommand;
-use vmm::utils::u64_to_usize;
+use fc_utils::u64_to_usize;
 use vmm_sys_util::seek_hole::SeekHole;
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -115,7 +115,7 @@ mod tests {
     fn check_file_content(file: &File, expected_content: &[u8]) {
         assert_eq!(
             file.metadata().unwrap().len(),
-            u64::try_from(expected_content.len()).unwrap()
+            fc_utils::usize_to_u64(expected_content.len())
         );
         let mut buf = vec![0u8; expected_content.len()];
         file.read_exact_at(buf.as_mut_slice(), 0).unwrap();
@@ -153,7 +153,7 @@ mod tests {
 
         // Diff file that has only holes
         diff_file
-            .set_len(initial_base_file_content.len().try_into().unwrap())
+            .set_len(fc_utils::usize_to_u64(initial_base_file_content.len()))
             .unwrap();
         rebase(base_path, diff_path).unwrap();
         check_file_content(base_file, &initial_base_file_content);

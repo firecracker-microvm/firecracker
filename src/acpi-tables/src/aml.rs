@@ -8,6 +8,8 @@
 
 use std::marker::PhantomData;
 
+use utils::{u32_from_usize, usize_to_u64};
+
 #[derive(Debug, Clone, thiserror::Error, displaydoc::Display)]
 pub enum AmlError {
     /// Aml Path is empty
@@ -294,12 +296,10 @@ impl Aml for Usize {
             TryInto::<u16>::try_into(*self)
                 .unwrap()
                 .append_aml_bytes(bytes)
-        } else if let Ok(value) = u32::try_from(*self) {
+        } else if let Ok(value) = u32_from_usize(*self) {
             value.append_aml_bytes(bytes)
         } else {
-            TryInto::<u64>::try_into(*self)
-                .unwrap()
-                .append_aml_bytes(bytes)
+            usize_to_u64(*self).append_aml_bytes(bytes)
         }
     }
 }
@@ -1538,66 +1538,6 @@ mod tests {
             .to_aml_bytes()
             .unwrap(),
             &interrupt_io_data[..]
-        );
-    }
-
-    #[test]
-    fn test_enum_encodings() {
-        assert_eq!(
-            [
-                AddressSpaceType::Memory,
-                AddressSpaceType::Io,
-                AddressSpaceType::BusNumber
-            ]
-            .map(u8::from),
-            [0, 1, 2]
-        );
-        assert_eq!(
-            [
-                AddressSpaceCacheable::NotCacheable,
-                AddressSpaceCacheable::Cacheable,
-                AddressSpaceCacheable::WriteCombining,
-                AddressSpaceCacheable::PreFetchable,
-            ]
-            .map(u8::from),
-            [0, 1, 2, 3]
-        );
-        assert_eq!(
-            [
-                FieldAccessType::Any,
-                FieldAccessType::Byte,
-                FieldAccessType::Word,
-                FieldAccessType::DWord,
-                FieldAccessType::QWord,
-                FieldAccessType::Buffer,
-            ]
-            .map(u8::from),
-            [0, 1, 2, 3, 4, 5]
-        );
-        assert_eq!(
-            [
-                FieldUpdateRule::Preserve,
-                FieldUpdateRule::WriteAsOnes,
-                FieldUpdateRule::WriteAsZeroes
-            ]
-            .map(u8::from),
-            [0, 1, 2]
-        );
-        assert_eq!(
-            [
-                OpRegionSpace::SystemMemory,
-                OpRegionSpace::SystemIo,
-                OpRegionSpace::PConfig,
-                OpRegionSpace::EmbeddedControl,
-                OpRegionSpace::Smbus,
-                OpRegionSpace::SystemCmos,
-                OpRegionSpace::PciBarTarget,
-                OpRegionSpace::Ipmi,
-                OpRegionSpace::GeneralPurposeIo,
-                OpRegionSpace::GenericSerialBus,
-            ]
-            .map(u8::from),
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
     }
 

@@ -9,6 +9,7 @@ use std::io::{Seek, SeekFrom};
 use std::os::unix::io::AsRawFd;
 
 use utils::arg_parser::{ArgParser, Argument, Arguments, UtilsArgParserError as ArgError};
+use utils::u64_to_usize;
 use vmm_sys_util::seek_hole::SeekHole;
 
 const REBASE_SNAP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -103,7 +104,7 @@ fn rebase(base_file: &mut File, diff_file: &mut File) -> Result<(), FileError> {
                     base_file.as_raw_fd(),
                     diff_file.as_raw_fd(),
                     (&raw mut cursor).cast::<i64>(),
-                    usize::try_from(block_end.saturating_sub(cursor)).unwrap(),
+                    u64_to_usize(block_end.saturating_sub(cursor)),
                 )
             };
             if num_transferred_bytes < 0 {
@@ -161,6 +162,8 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     use vmm_sys_util::{rand, tempfile};
+
+    use utils::usize_to_u64;
 
     use super::*;
 
@@ -261,7 +264,7 @@ mod tests {
 
         // 2. Diff file that has only holes
         diff_file
-            .set_len(initial_base_file_content.len().try_into().unwrap())
+            .set_len(usize_to_u64(initial_base_file_content.len()))
             .unwrap();
         rebase(&mut base_file, &mut diff_file).unwrap();
         check_file_content(&mut base_file, initial_base_file_content.as_bytes());

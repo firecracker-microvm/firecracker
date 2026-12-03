@@ -9,6 +9,8 @@ use std::io::Read;
 use std::path::Path;
 use std::str::FromStr;
 
+use utils::u32_from_usize;
+
 mod bindings;
 use bindings::*;
 
@@ -114,9 +116,7 @@ pub fn compile_bpf(
                     .map(|rule| rule.to_scmp_type())
                     .collect::<Vec<scmp_arg_cmp>>();
 
-                let comparator_count = comparators
-                    .len()
-                    .try_into()
+                let comparator_count = u32_from_usize(comparators.len())
                     .map_err(|_| CompilationError::LibSeccompRule)?;
 
                 // SAFETY: Safe as all args are correct.
