@@ -1298,6 +1298,7 @@ fn vfio_init_device(
     let device = InternalVfioDevice::new(
         Path::new(&sysfs_path),
         container.clone() as Arc<dyn vfio_ioctls::VfioOps>,
+        false,
     )?;
     vfio_device_reset_command_reg(&device);
     device.reset();
