@@ -151,6 +151,12 @@ and this project adheres to
 
 ### Fixed
 
+- [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
+  `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
+  `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of
+  the argument, so garbage in the upper 32 bits could change the result. Use
+  `qword` for these operators. The default seccomp filters are not affected.
+
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
   jail when their minor number is below 100. The kernel pads such minors with

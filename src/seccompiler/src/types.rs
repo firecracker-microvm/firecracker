@@ -11,7 +11,7 @@ use serde::*;
 use crate::bindings::*;
 
 /// Comparison to perform when matching a condition.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeccompCmpOp {
     Eq,
@@ -43,74 +43,63 @@ pub struct SeccompCondition {
     pub val_len: SeccompCmpArgLen,
 }
 
-impl SeccompCondition {
-    pub fn to_scmp_type(&self) -> scmp_arg_cmp {
-        match self.op {
-            SeccompCmpOp::Eq => {
-                // When using EQ libseccomp compares the whole 64 bits. In
-                // general this is not a problem, but for example we have
-                // observed musl `ioctl` to leave garbage in the upper bits of
-                // the `request` argument. There is a GH issue to allow 32bit
-                // comparisons (see
-                // https://github.com/seccomp/libseccomp/issues/383) but is not
-                // merged yet. Until that is available, do a masked comparison
-                // with the upper 32bits set to 0, so we will compare that `hi32
-                // & 0x0 == 0`, which is always true. This costs one additional
-                // instruction, but will be likely be optimized away by the BPF
-                // JIT.
-                match self.val_len {
-                    SeccompCmpArgLen::Dword => scmp_arg_cmp {
-                        arg: self.index as u32,
-                        op: scmp_compare::SCMP_CMP_MASKED_EQ,
-                        datum_a: 0x00000000FFFFFFFF,
-                        datum_b: self.val,
-                    },
-                    SeccompCmpArgLen::Qword => scmp_arg_cmp {
-                        arg: self.index as u32,
-                        op: scmp_compare::SCMP_CMP_EQ,
-                        datum_a: self.val,
-                        datum_b: 0,
-                    },
-                }
-            }
-            SeccompCmpOp::Ge => scmp_arg_cmp {
-                arg: self.index as u32,
-                op: scmp_compare::SCMP_CMP_GE,
-                datum_a: self.val,
-                datum_b: 0,
-            },
-            SeccompCmpOp::Gt => scmp_arg_cmp {
-                arg: self.index as u32,
-                op: scmp_compare::SCMP_CMP_GT,
-                datum_a: self.val,
-                datum_b: 0,
-            },
-            SeccompCmpOp::Le => scmp_arg_cmp {
-                arg: self.index as u32,
-                op: scmp_compare::SCMP_CMP_LE,
-                datum_a: self.val,
-                datum_b: 0,
-            },
-            SeccompCmpOp::Lt => scmp_arg_cmp {
-                arg: self.index as u32,
-                op: scmp_compare::SCMP_CMP_LT,
-                datum_a: self.val,
-                datum_b: 0,
-            },
-            SeccompCmpOp::Ne => scmp_arg_cmp {
-                arg: self.index as u32,
-                op: scmp_compare::SCMP_CMP_NE,
-                datum_a: self.val,
-                datum_b: 0,
-            },
-
-            SeccompCmpOp::MaskedEq(m) => scmp_arg_cmp {
-                arg: self.index as u32,
-                op: scmp_compare::SCMP_CMP_MASKED_EQ,
-                datum_a: m,
-                datum_b: self.val,
-            },
+impl SeccompCmpOp {
+    /// Name of the operator as spelled in the JSON filter.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SeccompCmpOp::Eq => "eq",
+            SeccompCmpOp::Ge => "ge",
+            SeccompCmpOp::Gt => "gt",
+            SeccompCmpOp::Le => "le",
+            SeccompCmpOp::Lt => "lt",
+            SeccompCmpOp::MaskedEq(_) => "masked_eq",
+            SeccompCmpOp::Ne => "ne",
         }
+    }
+}
+
+/// `dword` condition with an operator that cannot be limited to 32 bits: `{0}`
+#[derive(Debug, PartialEq, Eq, thiserror::Error, displaydoc::Display)]
+pub struct UnsupportedDwordOp(pub &'static str);
+
+impl SeccompCondition {
+    pub fn to_scmp_type(&self) -> Result<scmp_arg_cmp, UnsupportedDwordOp> {
+        let (op, datum_a, datum_b) = match (&self.op, &self.val_len) {
+            // When using EQ libseccomp compares the whole 64 bits. In
+            // general this is not a problem, but for example we have
+            // observed musl `ioctl` to leave garbage in the upper bits of
+            // the `request` argument. There is a GH issue to allow 32bit
+            // comparisons (see
+            // https://github.com/seccomp/libseccomp/issues/383) but is not
+            // merged yet. Until that is available, do a masked comparison
+            // with the upper 32bits set to 0, so we will compare that `hi32
+            // & 0x0 == 0`, which is always true. This costs one additional
+            // instruction, but will be likely be optimized away by the BPF
+            // JIT.
+            (SeccompCmpOp::Eq, SeccompCmpArgLen::Dword) => (
+                scmp_compare::SCMP_CMP_MASKED_EQ,
+                0x0000_0000_FFFF_FFFF,
+                self.val,
+            ),
+            (SeccompCmpOp::Eq, SeccompCmpArgLen::Qword) => (scmp_compare::SCMP_CMP_EQ, self.val, 0),
+            (SeccompCmpOp::MaskedEq(m), _) => (scmp_compare::SCMP_CMP_MASKED_EQ, *m, self.val),
+            // libseccomp has no 32-bit form of the remaining operators, so a
+            // `dword` condition would silently compare all 64 bits, including
+            // any garbage in the upper half. Reject it rather than emit a
+            // filter that does not match the documented semantics.
+            (op, SeccompCmpArgLen::Dword) => return Err(UnsupportedDwordOp(op.name())),
+            (SeccompCmpOp::Ge, SeccompCmpArgLen::Qword) => (scmp_compare::SCMP_CMP_GE, self.val, 0),
+            (SeccompCmpOp::Gt, SeccompCmpArgLen::Qword) => (scmp_compare::SCMP_CMP_GT, self.val, 0),
+            (SeccompCmpOp::Le, SeccompCmpArgLen::Qword) => (scmp_compare::SCMP_CMP_LE, self.val, 0),
+            (SeccompCmpOp::Lt, SeccompCmpArgLen::Qword) => (scmp_compare::SCMP_CMP_LT, self.val, 0),
+            (SeccompCmpOp::Ne, SeccompCmpArgLen::Qword) => (scmp_compare::SCMP_CMP_NE, self.val, 0),
+        };
+        Ok(scmp_arg_cmp {
+            arg: u32::from(self.index),
+            op,
+            datum_a,
+            datum_b,
+        })
     }
 }
 
@@ -187,6 +176,95 @@ impl FromStr for TargetArch {
             "x86_64" => Ok(TargetArch::X86_64),
             "aarch64" => Ok(TargetArch::Aarch64),
             _ => Err(s.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn condition(op: SeccompCmpOp, val_len: SeccompCmpArgLen) -> SeccompCondition {
+        SeccompCondition {
+            index: 2,
+            op,
+            val: 0x1234,
+            val_len,
+        }
+    }
+
+    fn cmp(op: scmp_compare, datum_a: u64, datum_b: u64) -> scmp_arg_cmp {
+        scmp_arg_cmp {
+            arg: 2,
+            op,
+            datum_a,
+            datum_b,
+        }
+    }
+
+    #[test]
+    fn test_op_name() {
+        let ops = [
+            (SeccompCmpOp::Eq, "eq"),
+            (SeccompCmpOp::Ge, "ge"),
+            (SeccompCmpOp::Gt, "gt"),
+            (SeccompCmpOp::Le, "le"),
+            (SeccompCmpOp::Lt, "lt"),
+            (SeccompCmpOp::MaskedEq(0), "masked_eq"),
+            (SeccompCmpOp::Ne, "ne"),
+        ];
+        for (op, name) in ops {
+            // The name must be the JSON spelling of the operator.
+            let json = match op {
+                SeccompCmpOp::MaskedEq(_) => format!("{{\"{name}\": 0}}"),
+                _ => format!("\"{name}\""),
+            };
+            let parsed: SeccompCmpOp = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.name(), name);
+            assert_eq!(op.name(), name);
+        }
+    }
+
+    #[test]
+    fn test_eq() {
+        assert_eq!(
+            condition(SeccompCmpOp::Eq, SeccompCmpArgLen::Dword).to_scmp_type(),
+            Ok(cmp(scmp_compare::SCMP_CMP_MASKED_EQ, 0xFFFF_FFFF, 0x1234))
+        );
+        assert_eq!(
+            condition(SeccompCmpOp::Eq, SeccompCmpArgLen::Qword).to_scmp_type(),
+            Ok(cmp(scmp_compare::SCMP_CMP_EQ, 0x1234, 0))
+        );
+    }
+
+    #[test]
+    fn test_masked_eq() {
+        for val_len in [SeccompCmpArgLen::Dword, SeccompCmpArgLen::Qword] {
+            assert_eq!(
+                condition(SeccompCmpOp::MaskedEq(0xF0), val_len).to_scmp_type(),
+                Ok(cmp(scmp_compare::SCMP_CMP_MASKED_EQ, 0xF0, 0x1234))
+            );
+        }
+    }
+
+    #[test]
+    fn test_ordering_and_ne() {
+        let cases = [
+            (SeccompCmpOp::Ge, scmp_compare::SCMP_CMP_GE, "ge"),
+            (SeccompCmpOp::Gt, scmp_compare::SCMP_CMP_GT, "gt"),
+            (SeccompCmpOp::Le, scmp_compare::SCMP_CMP_LE, "le"),
+            (SeccompCmpOp::Lt, scmp_compare::SCMP_CMP_LT, "lt"),
+            (SeccompCmpOp::Ne, scmp_compare::SCMP_CMP_NE, "ne"),
+        ];
+        for (op, scmp_op, name) in cases {
+            assert_eq!(
+                condition(op.clone(), SeccompCmpArgLen::Qword).to_scmp_type(),
+                Ok(cmp(scmp_op, 0x1234, 0))
+            );
+            assert_eq!(
+                condition(op, SeccompCmpArgLen::Dword).to_scmp_type(),
+                Err(UnsupportedDwordOp(name))
+            );
         }
     }
 }

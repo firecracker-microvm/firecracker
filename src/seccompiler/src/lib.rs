@@ -38,6 +38,14 @@ pub enum CompilationError {
     LibSeccompSycall,
     /// Cannot add libseccomp syscall rule
     LibSeccompRule,
+    /// Filter `{filter}`, syscall `{syscall}`, argument {index}: `dword` is only supported with
+    /// `eq` and `masked_eq`, not `{op}`. Use `qword` to compare all 64 bits.
+    UnsupportedDwordOp {
+        filter: String,
+        syscall: String,
+        index: u8,
+        op: &'static str,
+    },
     /// Cannot export libseccomp bpf
     LibSeccompExport,
     /// Cannot create output file: {0}
@@ -109,8 +117,17 @@ pub fn compile_bpf(
             } else if let Some(rules) = &rule.args {
                 let comparators = rules
                     .iter()
-                    .map(|rule| rule.to_scmp_type())
-                    .collect::<Vec<scmp_arg_cmp>>();
+                    .map(|cond| {
+                        cond.to_scmp_type().map_err(|UnsupportedDwordOp(op)| {
+                            CompilationError::UnsupportedDwordOp {
+                                filter: name.clone(),
+                                syscall: rule.syscall.to_string_lossy().into_owned(),
+                                index: cond.index,
+                                op,
+                            }
+                        })
+                    })
+                    .collect::<Result<Vec<scmp_arg_cmp>, _>>()?;
 
                 // SAFETY: Safe as all args are correct.
                 // We can assume no one will define u32::MAX
@@ -193,4 +210,44 @@ pub fn compile_bpf(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compile_rejects_unsupported_dword_op() {
+        let dir = std::env::temp_dir().join(format!("seccompiler-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("filter.json");
+        let output = dir.join("filter.bpf");
+        std::fs::write(
+            &input,
+            r#"{"vmm": {"default_action": "trap", "filter_action": "allow", "filter": [
+                {"syscall": "exit_group"},
+                {"syscall": "lseek", "args": [
+                    {"index": 2, "type": "dword", "op": "ne", "val": 2}
+                ]}
+            ]}}"#,
+        )
+        .unwrap();
+
+        let err = compile_bpf(
+            input.to_str().unwrap(),
+            "x86_64",
+            output.to_str().unwrap(),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Filter `vmm`, syscall `lseek`, argument 2: `dword` is only supported with `eq` and \
+             `masked_eq`, not `ne`. Use `qword` to compare all 64 bits."
+        );
+        assert!(!output.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
