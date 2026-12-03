@@ -323,8 +323,12 @@ pub struct Vmm {
     pub vm: Vm,
     // Device manager
     device_manager: DeviceManager,
-    // Cleared once a device writing guest memory without dirty tracking is hot-plugged
-    can_create_diff_snapshots: bool,
+    // Whether a vhost-user device was hot-plugged since the last Full snapshot. Such a device
+    // writes guest memory without dirty tracking.
+    vhost_user_hotplugged: bool,
+    // Whether a passthrough device was hot-plugged since the last Full snapshot. Such a device
+    // writes guest memory without dirty tracking.
+    passthrough_hotplugged: bool,
 }
 
 impl Vmm {
@@ -509,10 +513,23 @@ impl Vmm {
             ));
         }
 
-        if snapshot_type == SnapshotType::Diff && !self.can_create_diff_snapshots {
+        if snapshot_type == SnapshotType::Diff
+            && (self.vhost_user_hotplugged || self.passthrough_hotplugged)
+        {
             return Err(MicrovmStateError::NotAllowed(
                 "Diff snapshots are not allowed after hot-plugging passthrough or vhost-user \
                  devices until a Full snapshot is taken"
+                    .into(),
+            ));
+        }
+
+        // An External snapshot is made of the pages that changed, as a Diff one is. The memory
+        // backend is left to ask a vhost-user server which pages it wrote, but nothing can tell
+        // which pages a passthrough device wrote.
+        if snapshot_type == SnapshotType::External && self.passthrough_hotplugged {
+            return Err(MicrovmStateError::NotAllowed(
+                "External snapshots are not allowed after hot-plugging passthrough devices until \
+                 a Full snapshot is taken"
                     .into(),
             ));
         }
@@ -534,9 +551,9 @@ impl Vmm {
 
     /// Sends a pause command to the vCPUs.
     ///
-    /// This only parks the vCPU threads. Device emulation is stopped by
-    /// `ApiServerAdapter::handle_request`, which after a successful pause stops polling
-    /// the event loop and only serves API requests until `Resume`.
+    /// This only parks the vCPU threads. Device emulation is stopped by `ApiServerAdapter`,
+    /// which stops polling the event loop and only serves API requests for as long as the
+    /// microVM is paused.
     pub fn pause_vm(&mut self) -> Result<(), VmmError> {
         let kvm_vm = self
             .vm
@@ -815,7 +832,7 @@ impl Vmm {
             .hotplug_device(&self.vm, config, event_manager)?;
 
         if is_vhost_user {
-            self.can_create_diff_snapshots = false;
+            self.vhost_user_hotplugged = true;
         }
         Ok(())
     }
@@ -833,7 +850,7 @@ impl Vmm {
         self.device_manager
             .hotplug_passthrough_device(kvm_vm, config)?;
 
-        self.can_create_diff_snapshots = false;
+        self.passthrough_hotplugged = true;
         Ok(())
     }
 

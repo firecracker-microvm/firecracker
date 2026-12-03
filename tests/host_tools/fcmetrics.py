@@ -170,11 +170,13 @@ def validate_fc_metrics(metrics):
         "latencies_us": [
             "full_create_snapshot",
             "diff_create_snapshot",
+            "external_create_snapshot",
             "load_snapshot",
             "pause_vm",
             "resume_vm",
             "vmm_full_create_snapshot",
             "vmm_diff_create_snapshot",
+            "vmm_external_create_snapshot",
             "vmm_load_snapshot",
             "vmm_pause_vm",
             "vmm_resume_vm",

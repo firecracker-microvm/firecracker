@@ -33,7 +33,7 @@ use crate::vmm_config::device_passthrough::{
 use crate::vmm_config::drive::{BlockDeviceConfig, BlockDeviceUpdateConfig, DriveError};
 use crate::vmm_config::enclave::{EnclaveConfig, EnclaveConfigError};
 use crate::vmm_config::entropy::{EntropyDeviceConfig, EntropyDeviceError};
-use crate::vmm_config::instance_info::InstanceInfo;
+use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::{
     MemoryHotplugConfig, MemoryHotplugConfigError, MemoryHotplugSizeUpdate,
@@ -45,7 +45,9 @@ use crate::vmm_config::net::{
 };
 use crate::vmm_config::pmem::{PmemConfig, PmemConfigError, PmemDeviceUpdateConfig};
 use crate::vmm_config::serial::SerialConfig;
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, SnapshotType};
+use crate::vmm_config::snapshot::{
+    CreateSnapshotParams, LoadSnapshotParams, SnapshotMemoryResponse, SnapshotType,
+};
 use crate::vmm_config::vsock::{VsockConfigError, VsockDeviceConfig};
 use crate::vmm_config::{self, HotplugDeviceConfig, RateLimiterUpdate};
 
@@ -102,8 +104,8 @@ pub enum VmmAction {
     PatchMMDS(Value),
     /// Pause the guest, by pausing the microVM VCPUs.
     ///
-    /// This also pauses device emulation: `ApiServerAdapter::handle_request` stops
-    /// polling the event loop and only serves API requests until `Resume`.
+    /// This also pauses device emulation: `ApiServerAdapter` stops polling the event loop
+    /// and only serves API requests for as long as the microVM is paused.
     Pause,
     /// Repopulate the MMDS contents.
     PutMMDS(Value),
@@ -272,6 +274,8 @@ pub enum VmmData {
     VirtioMemStatus(VirtioMemStatus),
     /// The status of the virtio-balloon hinting run
     HintingStatus(HintingStatus),
+    /// The pages of guest memory that make up an `External` snapshot.
+    SnapshotMemory(SnapshotMemoryResponse),
 }
 
 fn mmds_patch_data(
@@ -990,8 +994,8 @@ impl RuntimeApiController {
 
     /// Pauses the microVM by pausing the vCPUs.
     ///
-    /// Device emulation is not stopped here; `ApiServerAdapter::handle_request` stops
-    /// polling the event loop once this returns `Ok`.
+    /// Device emulation is not stopped here; `ApiServerAdapter` stops polling the event loop
+    /// for as long as [`Self::vm_paused`].
     pub fn pause(&mut self) -> Result<VmmData, VmmActionError> {
         let pause_start_us = get_time_us(ClockType::Monotonic);
 
@@ -1002,6 +1006,12 @@ impl RuntimeApiController {
         info!("'pause vm' VMM action took {} us.", elapsed_time_us);
 
         Ok(VmmData::Empty)
+    }
+
+    /// Whether the microVM is paused: after a `Pause` request, or after it was restored from a
+    /// snapshot without being resumed.
+    pub fn vm_paused(&self) -> bool {
+        self.vmm.lock().expect("Poisoned lock").instance_info.state == VmState::Paused
     }
 
     /// Resumes the microVM by resuming the vCPUs.
@@ -1045,15 +1055,19 @@ impl RuntimeApiController {
         &mut self,
         create_params: &CreateSnapshotParams,
     ) -> Result<VmmData, VmmActionError> {
-        if create_params.snapshot_type == SnapshotType::Diff {
-            log_dev_preview_warning("Virtual machine diff snapshots", None);
+        match create_params.snapshot_type {
+            SnapshotType::Full => (),
+            SnapshotType::Diff => log_dev_preview_warning("Virtual machine diff snapshots", None),
+            SnapshotType::External => {
+                log_dev_preview_warning("Virtual machine external snapshots", None)
+            }
         }
 
         let mut locked_vmm = self.vmm.lock().unwrap();
         let vm_info = VmInfo::from(&*locked_vmm);
         let create_start_us = get_time_us(ClockType::Monotonic);
 
-        create_snapshot(&mut locked_vmm, &vm_info, create_params)?;
+        let memory = create_snapshot(&mut locked_vmm, &vm_info, create_params)?;
 
         match create_params.snapshot_type {
             SnapshotType::Full => {
@@ -1076,8 +1090,21 @@ impl RuntimeApiController {
                     elapsed_time_us
                 );
             }
+            SnapshotType::External => {
+                let elapsed_time_us = update_metric_with_elapsed_time(
+                    &METRICS.latencies_us.vmm_external_create_snapshot,
+                    create_start_us,
+                );
+                info!(
+                    "'create external snapshot' VMM action took {} us.",
+                    elapsed_time_us
+                );
+            }
         }
-        Ok(VmmData::Empty)
+        Ok(match memory {
+            Some(memory) => VmmData::SnapshotMemory(SnapshotMemoryResponse { memory }),
+            None => VmmData::Empty,
+        })
     }
 
     /// Updates block device properties:
@@ -1381,7 +1408,7 @@ mod tests {
             CreateSnapshotParams {
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: PathBuf::new(),
-                mem_file_path: PathBuf::new(),
+                mem_file_path: Some(PathBuf::new()),
                 sync_snapshot_files: true,
             },
         )));

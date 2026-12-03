@@ -111,7 +111,8 @@ class Resource:
             if self._api.error_callback:
                 self._api.error_callback(method, path, str(e))
             raise
-        if res.status_code != HTTPStatus.NO_CONTENT:
+        # A request that returns data answers `200 OK`.
+        if res.status_code not in (HTTPStatus.NO_CONTENT, HTTPStatus.OK):
             json = res.json()
             msg = res.content
             if "fault_message" in json:

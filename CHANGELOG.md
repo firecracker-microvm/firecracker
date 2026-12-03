@@ -61,6 +61,16 @@ and this project adheres to
   configuration file, where guest memory is shared at boot and the handshake
   carries the memfd alone. See
   [docs/snapshotting/shared-memfd.md](docs/snapshotting/shared-memfd.md).
+- [#6522](https://github.com/firecracker-microvm/firecracker/pull/6522): Added
+  the `External` snapshot type to `PUT /snapshot/create` (developer preview).
+  Firecracker writes the microVM state but no guest memory, and the response
+  lists the pages of guest memory that changed, for something outside
+  Firecracker to copy them, such as a `SharedMemfd` memory backend.
+  `mem_file_path` is no longer required by the API schema; it is still mandatory
+  for `Full` and `Diff` snapshots, with a different error message when it is
+  missing. Added the `latencies_us.external_create_snapshot` and
+  `latencies_us.vmm_external_create_snapshot` metrics. See
+  [Creating external snapshots](docs/snapshotting/snapshot-support.md#creating-external-snapshots).
 
 ### Changed
 
@@ -266,6 +276,14 @@ and this project adheres to
   sends the error response, discards everything else received on that
   connection, and closes it once the response has been acknowledged. Data the
   guest sends after that resets the connection.
+
+- [#6522](https://github.com/firecracker-microvm/firecracker/pull/6522): Fixed
+  device emulation not being stopped in a microVM that `PUT /snapshot/load` left
+  `Paused` (`resume_vm` not set). Firecracker kept handling device events, such
+  as packets arriving on a tap, until the first `PATCH /vm` request, so guest
+  memory could change while the microVM was reported as paused. Such a microVM
+  now behaves as after `PATCH /vm`: until it is resumed, metrics are no longer
+  flushed periodically and host-initiated vsock connections are not accepted.
 
 ## [1.18.0]
 
