@@ -267,6 +267,12 @@ and this project adheres to
   connection, and closes it once the response has been acknowledged. Data the
   guest sends after that resets the connection.
 
+- [#6512](https://github.com/firecracker-microvm/firecracker/pull/6512): Fixed
+  the errors reported for failed block I/O with the `Async` io engine. The
+  io_uring result was turned into an OS error without flipping its sign, so a
+  failure such as `EIO` was logged as `Unknown error -5 (os error -5)` instead
+  of `Input/output error (os error 5)`.
+
 ## [1.18.0]
 
 ### Added
