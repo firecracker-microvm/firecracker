@@ -157,9 +157,17 @@ A **condition object** is made up of the following mandatory properties:
 - `index` (0-based index of the syscall argument we want to check)
 - `type` (`dword` or `qword`, which specifies the argument size - 4 or 8 bytes
   respectively)
-- `op`, which is one of `eq, ge, gt, ge, lt, masked_eq, ne` (the operator used
+- `op`, which is one of `eq, ge, gt, le, lt, masked_eq, ne` (the operator used
   for comparing the parameter to `val`)
 - `val` is the integer value being checked against
+
+A `dword` condition compares only the lower 32 bits of the argument, so it
+supports only the `eq` and `masked_eq` operators. libseccomp has no 32-bit form
+of `ge`, `gt`, `le`, `lt` and `ne`, so `seccompiler-bin` rejects a `dword`
+condition with any of them. Use `qword` for these operators; it compares all 64
+bits of the argument. For `masked_eq`, the comparison covers exactly the bits
+set in the mask. The `val` of a `dword` condition, and the mask of a `dword`
+`masked_eq`, must fit in 32 bits; `seccompiler-bin` rejects wider values.
 
 As mentioned eariler, we don’t support any named parameters, but only numeric
 constants in the JSON file. You may however add an optional `comment` property
