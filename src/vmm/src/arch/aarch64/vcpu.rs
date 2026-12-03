@@ -572,7 +572,7 @@ pub(crate) mod tests {
     /// The guest runs at EL1 with the MMU off.
     pub(crate) fn setup_mmio_load_vcpu() -> (KvmVm, crate::vstate::vcpu::Vcpu) {
         let code: &[u8] = &[
-            0x00, 0x00, 0x88, 0xd2, // mov x0, #0x4000 (just outside RAM)
+            0x20, 0x00, 0xa0, 0xd2, // mov x0, #0x10000 (outside 4-KiB/64-KiB RAM)
             0xa1, 0x14, 0x80, 0xd2, // mov x1, #0xa5
             0x02, 0x00, 0x80, 0xd2, // mov x2, #0
             0x01, 0x00, 0x40, 0x39, // ldrb w1, [x0]

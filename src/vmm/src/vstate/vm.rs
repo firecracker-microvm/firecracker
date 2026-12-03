@@ -1127,6 +1127,8 @@ pub(crate) mod tests {
     // Auxiliary function being used throughout the tests.
     pub(crate) fn setup_vm_with_memory(mem_size: usize) -> KvmVm {
         let mut vm = setup_vm();
+        // KVM memory slots must fit the host granule, including 64-KiB ARM hosts.
+        let mem_size = crate::align_up!(mem_size, host_page_size());
         let gm = single_region_mem_raw(mem_size);
         vm.register_dram_memory_regions(gm).unwrap();
         vm
