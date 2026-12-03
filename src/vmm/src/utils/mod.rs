@@ -16,26 +16,10 @@ use std::path::Path;
 
 use libc::O_NONBLOCK;
 
+pub use utils::{u64_to_usize, usize_to_u64};
+
 /// How many bits to left-shift by to convert MiB to bytes
 const MIB_TO_BYTES_SHIFT: usize = 20;
-
-/// Safely converts a u64 value to a usize value.
-/// This bypasses the Clippy lint check because we only support 64-bit platforms.
-#[cfg(target_pointer_width = "64")]
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-pub const fn u64_to_usize(num: u64) -> usize {
-    num as usize
-}
-
-/// Safely converts a usize value to a u64 value.
-/// This bypasses the Clippy lint check because we only support 64-bit platforms.
-#[cfg(target_pointer_width = "64")]
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-pub const fn usize_to_u64(num: usize) -> u64 {
-    num as u64
-}
 
 /// Converts a usize into a wrapping u32.
 #[inline]
