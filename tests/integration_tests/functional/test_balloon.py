@@ -654,8 +654,9 @@ def test_memory_scrub(uvm, method):
     check_guest_dmesg_for_stalls(microvm.ssh)
 
 
+@pytest.mark.parametrize("track_dirty_pages", [True, False])
 @pytest.mark.parametrize("method", ["traditional", "hinting", "reporting"])
-def test_diff_snapshot_after_discard(uvm, method):
+def test_diff_snapshot_after_discard(uvm, method, track_dirty_pages):
     """
     Test that a diff snapshot stores the memory that the balloon discarded.
 
@@ -668,7 +669,9 @@ def test_diff_snapshot_after_discard(uvm, method):
     # Free page reporting and hinting fragment guest memory VMAs
     # making it harder to identify them in the memory monitor.
     microvm.memory_monitor = None
-    microvm.basic_config(vcpu_count=2, mem_size_mib=256, track_dirty_pages=True)
+    microvm.basic_config(
+        vcpu_count=2, mem_size_mib=256, track_dirty_pages=track_dirty_pages
+    )
     microvm.add_net_iface()
 
     microvm.api.balloon.put(
