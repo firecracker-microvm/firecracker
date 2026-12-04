@@ -162,7 +162,7 @@ The array has one entry per guest memory region, in guest address order:
 | `base_host_virt_addr` | Where the region is in Firecracker's address space. Page fault events use this address; the memfd does not. |
 | `size`                | Size of the region in bytes.                                                                                |
 | `offset`              | Where the region starts in the memfd. It is the same offset as in a memory snapshot file.                   |
-| `page_size`           | Page size in bytes: 4096, or 2097152 (2 MiB) with hugetlbfs.                                                |
+| `page_size`           | Page size in bytes: the host's base page size, or 2097152 (2 MiB) with hugetlbfs.                            |
 | `page_size_kib`       | Deprecated copy of `page_size`. The value is in bytes despite the name. Will be removed in 2.0.             |
 
 The regions are the guest's physical memory regions (more than one when memory

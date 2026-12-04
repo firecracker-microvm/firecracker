@@ -151,6 +151,13 @@ and this project adheres to
 
 ### Fixed
 
+- [#6528](https://github.com/firecracker-microvm/firecracker/issues/6528): The
+  UFFD handshake now reports the host's base page size for ordinary and
+  transparent-huge-page memory instead of a hard-coded 4096 bytes, so external
+  handlers work on hosts with other base page sizes. Hugetlbfs memory keeps its
+  explicit 2 MiB page size. The example UFFD handler also exits cleanly when
+  Firecracker closes the control socket.
+
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
   jail when their minor number is below 100. The kernel pads such minors with
