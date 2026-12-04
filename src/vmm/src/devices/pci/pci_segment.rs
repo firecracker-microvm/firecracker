@@ -423,8 +423,10 @@ impl Aml for PciSegment {
         pci_dsdt_inner_data.push(&crs);
 
         // Arm PCI devices use the ITS for MSI-X and have no legacy INTx routing.
-        let prt_package_list: Vec<(u32, u32)> = if cfg!(target_arch = "x86_64") {
-            self.pci_irq_slots
+        let prt;
+        if cfg!(target_arch = "x86_64") {
+            let routes: Vec<(u32, u32)> = self
+                .pci_irq_slots
                 .iter()
                 .enumerate()
                 .map(|(i, irq)| {
@@ -433,20 +435,16 @@ impl Aml for PciSegment {
                         u32::from(*irq),
                     )
                 })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let prt_package_list: Vec<aml::Package> = prt_package_list
-            .iter()
-            .map(|(bdf, irq)| aml::Package::new(vec![bdf, &0u8, &0u8, irq]))
-            .collect();
-        let prt_package_list: Vec<&dyn Aml> = prt_package_list
-            .iter()
-            .map(|item| item as &dyn Aml)
-            .collect();
-        let prt = aml::Name::new("_PRT".try_into()?, &aml::Package::new(prt_package_list))?;
-        pci_dsdt_inner_data.push(&prt);
+                .collect();
+            let packages: Vec<aml::Package> = routes
+                .iter()
+                .map(|(bdf, irq)| aml::Package::new(vec![bdf, &0u8, &0u8, irq]))
+                .collect();
+            let packages =
+                aml::Package::new(packages.iter().map(|item| item as &dyn Aml).collect());
+            prt = aml::Name::new("_PRT".try_into()?, &packages)?;
+            pci_dsdt_inner_data.push(&prt);
+        }
 
         aml::Device::new(
             format!("_SB_.PC{:02X}", self.id).as_str().try_into()?,
