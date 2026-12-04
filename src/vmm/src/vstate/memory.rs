@@ -789,6 +789,8 @@ impl GuestRegionMmapExt {
             // SAFETY: `get_slice` bounds `edge` within this region's mapping,
             // and plugged memory is writable.
             unsafe { std::ptr::write_bytes(edge.ptr_guard_mut().as_ptr(), 0, edge.len()) };
+            // A write through the raw pointer marks nothing.
+            edge.bitmap().mark_dirty(0, edge.len());
         }
         Ok(())
     }
