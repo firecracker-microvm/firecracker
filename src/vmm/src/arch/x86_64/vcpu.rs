@@ -22,9 +22,11 @@ use vmm_sys_util::ioctl::ioctl_with_ref;
 use vmm_sys_util::ioctl_iow_nr;
 
 use crate::arch::EntryPoint;
-use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE};
+use crate::arch::x86_64::generated::msr_index::{
+    MSR_IA32_ARCH_CAPABILITIES, MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE,
+};
 use crate::arch::x86_64::interrupts;
-use crate::arch::x86_64::msr::{MsrError, create_boot_msr_entries};
+use crate::arch::x86_64::msr::{MsrError, create_boot_msr_entries, msr_is_announced_by_cpuid};
 use crate::arch::x86_64::regs::{SetupFpuError, SetupRegistersError, SetupSpecialRegistersError};
 use crate::cpu_config::x86_64::cpuid::common::{SHSTK_BITINDEX, cpuid_is_feature_set};
 use crate::cpu_config::x86_64::{CpuConfiguration, cpuid};
@@ -261,6 +263,21 @@ impl KvmVcpu {
         configured_cpuid: &CpuId,
     ) -> Result<(), KvmVcpuConfigureError> {
         let mut msrs = msrs.clone();
+
+        // The host KVM list can include MSRs for features that the guest CPUID does not
+        // announce, for example after a CPU template masks them. Only keep those that the
+        // guest can actually use. Template MSRs are added below and stay explicit choices.
+        let arch_capabilities = msrs
+            .get(&MSR_IA32_ARCH_CAPABILITIES)
+            .copied()
+            .or_else(|| {
+                self.get_msrs(std::iter::once(MSR_IA32_ARCH_CAPABILITIES))
+                    .ok()
+                    .and_then(|msrs| msrs.get(&MSR_IA32_ARCH_CAPABILITIES).copied())
+            })
+            .unwrap_or(0);
+        self.msrs_to_save
+            .retain(|index| msr_is_announced_by_cpuid(*index, configured_cpuid, arch_capabilities));
         self.msrs_to_save.extend(msrs.keys());
 
         create_boot_msr_entries().into_iter().for_each(|entry| {
@@ -1277,6 +1294,57 @@ pub(crate) mod tests {
         restored_vcpu.restore_state(&snapshot_state).unwrap();
         let restored_state = restored_vcpu.save_state().unwrap();
         assert_eq!(msr_indices(&restored_state), snapshot_indices);
+    }
+
+    #[test]
+    fn test_snapshot_saves_spec_ctrl_only_when_cpuid_announces_it() {
+        use crate::arch::x86_64::msr::MSR_IA32_SPEC_CTRL;
+
+        // CPUID.(EAX=07H,ECX=0):EDX announces IBRS, STIBP and SSBD.
+        const SPEC_CTRL_BITS: u32 = (1 << 26) | (1 << 27) | (1 << 31);
+
+        let saved_indices = |state: &VcpuState| -> HashSet<u32> {
+            state
+                .saved_msrs
+                .iter()
+                .flat_map(|msrs| msrs.as_slice())
+                .map(|entry| entry.index)
+                .collect()
+        };
+
+        for announces in [false, true] {
+            let (vm, mut vcpu) = setup_vcpu(0x10000);
+            let mut cpuid = Cpuid::try_from(vm.kvm().supported_cpuid.clone()).unwrap();
+            let leaf7 = cpuid
+                .inner_mut()
+                .get_mut(&CpuidKey {
+                    leaf: 0x7,
+                    subleaf: 0x0,
+                })
+                .unwrap();
+            if announces {
+                leaf7.result.edx |= SPEC_CTRL_BITS;
+            } else {
+                leaf7.result.edx &= !SPEC_CTRL_BITS;
+            }
+
+            let configured_cpuid = vcpu.configure_cpuid(&cpuid, 1, false).unwrap();
+
+            // The Ice Lake host in the report lists IA32_SPEC_CTRL. Add it if this host's
+            // KVM does not, so the test exercises the snapshot list on every host.
+            if !vcpu.msrs_to_save.contains(&MSR_IA32_SPEC_CTRL) {
+                vcpu.msrs_to_save.push(MSR_IA32_SPEC_CTRL);
+            }
+
+            vcpu.configure_msrs_for_boot(&BTreeMap::new(), &configured_cpuid)
+                .unwrap();
+            let state = vcpu.save_state().unwrap();
+            assert_eq!(
+                saved_indices(&state).contains(&MSR_IA32_SPEC_CTRL),
+                announces,
+                "IA32_SPEC_CTRL saved when CPUID announces it: {announces}"
+            );
+        }
     }
 
     #[test]
