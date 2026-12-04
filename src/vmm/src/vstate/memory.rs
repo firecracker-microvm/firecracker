@@ -9,9 +9,10 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::io::{Seek, SeekFrom};
+use std::num::NonZeroUsize;
 use std::ops::{Deref, Range};
 use std::os::fd::AsRawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bitvec::vec::BitVec;
 use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_userspace_memory_region};
@@ -408,6 +409,10 @@ pub struct GuestRegionMmapExt {
     slot_size: usize,
     /// a bitvec indicating whether slot `i` is plugged into KVM (1) or not (0)
     pub plugged: Mutex<BitVec>,
+    /// for each slot, the pages freed by a discard since a snapshot last took them, one bit per
+    /// backing page: a discard only frees whole backing pages. Allocated at the slot's first
+    /// discard, so that guests that never discard memory do not pay for it.
+    discarded: Vec<OnceLock<AtomicBitmap>>,
 }
 
 /// A guest memory slot, which is a slice of a guest memory region
@@ -539,6 +544,7 @@ impl GuestRegionMmapExt {
             slot_from: slot,
             slot_size,
             plugged: Mutex::new(BitVec::repeat(true, 1)),
+            discarded: vec![OnceLock::new()],
         }
     }
 
@@ -560,6 +566,9 @@ impl GuestRegionMmapExt {
             slot_from,
             slot_size,
             plugged: Mutex::new(BitVec::repeat(false, slot_cnt)),
+            discarded: std::iter::repeat_with(OnceLock::new)
+                .take(slot_cnt)
+                .collect(),
         }
     }
 
@@ -586,6 +595,9 @@ impl GuestRegionMmapExt {
             region_type: state.region_type,
             slot_from,
             plugged: Mutex::new(BitVec::from_iter(state.plugged.iter())),
+            discarded: std::iter::repeat_with(OnceLock::new)
+                .take(slot_cnt)
+                .collect(),
         })
     }
 
@@ -754,7 +766,7 @@ impl GuestRegionMmapExt {
         // Linux guests inflate the traditional balloon at most 1 MiB at a time, so with
         // hugetlbfs, inflation frees nothing and can increase host memory use. Free page hinting
         // reports whole huge pages, and so does free page reporting by default.
-        let backing_page_size = RawGuestRegionMmap::page_size(self.inner.flags()) as u64;
+        let backing_page_size = self.backing_page_size() as u64;
         let backing_aligned_start = align_up!(start, backing_page_size).min(end);
         let backing_aligned_end = align_down!(end, backing_page_size).max(backing_aligned_start);
         let backing_aligned_addr = MemoryRegionAddress(backing_aligned_start);
@@ -777,6 +789,14 @@ impl GuestRegionMmapExt {
                 libc::MADV_DONTNEED,
             )?,
         }
+        let mut freed = u64_to_usize(backing_aligned_start)..u64_to_usize(backing_aligned_end);
+        while !freed.is_empty() {
+            let slot = freed.start / self.slot_size;
+            let slot_end = ((slot + 1) * self.slot_size).min(freed.end);
+            self.discard_record(slot)
+                .set_addr_range(freed.start % self.slot_size, slot_end - freed.start);
+            freed.start = slot_end;
+        }
 
         for (edge_start, edge_end) in [(start, backing_aligned_start), (backing_aligned_end, end)] {
             let edge_addr = MemoryRegionAddress(edge_start);
@@ -793,6 +813,48 @@ impl GuestRegionMmapExt {
             edge.bitmap().mark_dirty(0, edge.len());
         }
         Ok(())
+    }
+
+    /// The size of the pages backing this region: the host page size, or the huge page size with
+    /// hugetlbfs.
+    fn backing_page_size(&self) -> usize {
+        RawGuestRegionMmap::page_size(self.inner.flags())
+    }
+
+    /// The record of the pages of slot `index` freed by a discard.
+    fn discard_record(&self, index: usize) -> &AtomicBitmap {
+        self.discarded[index].get_or_init(|| {
+            let page_size =
+                NonZeroUsize::new(self.backing_page_size()).expect("a page size is not zero");
+            AtomicBitmap::new(self.slot_size, page_size)
+        })
+    }
+
+    /// Takes into `pages` the pages of slot `index` discarded since the last take, one bit per
+    /// host page, clearing them.
+    fn take_discarded_pages(&self, index: usize, pages: &mut [u64]) {
+        let Some(record) = self.discarded[index].get() else {
+            return;
+        };
+        let record = record.get_and_reset();
+        let pages_per_bit = self.backing_page_size() / host_page_size();
+        if pages_per_bit == 1 {
+            pages.copy_from_slice(&record);
+            return;
+        }
+        for page in
+            set_bits_of(&record).flat_map(|bit| bit * pages_per_bit..(bit + 1) * pages_per_bit)
+        {
+            pages[page / 64] |= 1 << (page % 64);
+        }
+    }
+
+    /// Records as discarded again the pages of slot `index` set in `pages`, one bit per host page.
+    fn store_discarded_pages(&self, index: usize, pages: &[u64]) {
+        let pages_per_bit = self.backing_page_size() / host_page_size();
+        for page in set_bits_of(pages) {
+            self.discard_record(index).set_bit(page / pages_per_bit);
+        }
     }
 
     fn remap_anonymous_range(
@@ -1145,6 +1207,18 @@ pub fn mark_dirty_host(mem: &GuestMemoryMmap, ptr: *const u8, len: usize) {
     unreachable!("host range {ptr:p}+{len:#x} is not within a single guest memory region");
 }
 
+/// The indices of the bits set in `words`.
+fn set_bits_of(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    words.iter().enumerate().flat_map(|(i, &word)| {
+        let mut word = word;
+        std::iter::from_fn(move || {
+            let bit = (word != 0).then(|| i * 64 + word.trailing_zeros() as usize);
+            word &= word.wrapping_sub(1);
+            bit
+        })
+    })
+}
+
 /// Marks dirty in `bitmap` the pages whose bits are set in `bits`.
 fn set_bits(bitmap: &AtomicBitmap, bits: &[u64]) {
     for (i, &word) in bits.iter().enumerate() {
@@ -1199,6 +1273,14 @@ where
     /// Marks dirty again every page set in `dirty_bitmap`.
     fn store_dirty_bitmap(&self, dirty_bitmap: &DirtyBitmap);
 
+    /// Takes the pages of plugged slots discarded since the last take, one bitmap per region,
+    /// clearing them. Unplugged slots keep theirs until they are plugged again.
+    #[must_use]
+    fn take_discarded(&self) -> DirtyBitmap;
+
+    /// Records as discarded again every page set in `discarded`.
+    fn store_discarded(&self, discarded: &DirtyBitmap);
+
     /// Apply a function to each region in a memory range
     fn try_for_each_region_in_range<F>(
         &self,
@@ -1209,7 +1291,8 @@ where
     where
         F: FnMut(&GuestRegionMmapExt, MemoryRegionAddress, usize) -> Result<(), GuestMemoryError>;
 
-    /// Discards a memory range, freeing the whole backing pages inside it and zeroing the rest
+    /// Discards a memory range, freeing the whole backing pages inside it and zeroing the rest.
+    /// The freed pages are recorded for the next snapshot, and the zeroed ones are marked dirty.
     fn discard_range(&self, addr: GuestAddress, range_len: usize) -> Result<(), GuestMemoryError>;
 
     /// Check whether the given guest address range falls entirely within plugged memory.
@@ -1373,6 +1456,28 @@ impl GuestMemoryExtension for GuestMemoryMmap {
         for (region, region_bitmap) in self.iter().zip(dirty_bitmap) {
             if let Some(bitmap) = (**region).bitmap() {
                 set_bits(bitmap, region_bitmap);
+            }
+        }
+    }
+
+    fn take_discarded(&self) -> DirtyBitmap {
+        self.iter()
+            .map(|region| {
+                let mut pages = vec![0; (region.size() / host_page_size()).div_ceil(64)];
+                for (i, (_, plugged)) in region.slots().enumerate() {
+                    if plugged {
+                        region.take_discarded_pages(i, &mut pages[region.slot_words(i)]);
+                    }
+                }
+                pages
+            })
+            .collect()
+    }
+
+    fn store_discarded(&self, discarded: &DirtyBitmap) {
+        for (region, pages) in self.iter().zip(discarded) {
+            for i in 0..region.discarded.len() {
+                region.store_discarded_pages(i, &pages[region.slot_words(i)]);
             }
         }
     }
@@ -2466,6 +2571,94 @@ mod tests {
         for huge_pages in [HugePageConfig::None, HugePageConfig::Transparent] {
             check_discard_range_on_memfd(huge_pages);
         }
+    }
+
+    #[test]
+    fn test_discard_range_records_freed_pages() {
+        let page_size = host_page_size();
+        let mem = into_region_ext(
+            anonymous(
+                &[(GuestAddress(0), 4 * page_size)],
+                false,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        );
+
+        mem.discard_range(GuestAddress(page_size as u64), 2 * page_size)
+            .unwrap();
+        assert_eq!(mem.take_discarded(), vec![vec![0b110]]);
+        assert_eq!(mem.take_discarded(), vec![vec![0]]);
+
+        mem.discard_range(GuestAddress(0x20), page_size)
+            .unwrap_err();
+        assert_eq!(mem.take_discarded(), vec![vec![0]]);
+
+        mem.store_discarded(&vec![vec![0b1001]]);
+        assert_eq!(mem.take_discarded(), vec![vec![0b1001]]);
+    }
+
+    #[test]
+    fn test_take_discarded_keeps_unplugged_slots() {
+        let slot_size = 64 * host_page_size();
+        let mmap_region = anonymous(
+            &[(GuestAddress(0), 2 * slot_size)],
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+        let region = GuestRegionMmapExt::hotpluggable_from_mmap_region(mmap_region, 0, slot_size);
+        region.plugged.lock().unwrap().set(0, true);
+        let mem = GuestMemoryMmap::from_regions(vec![region]).unwrap();
+
+        mem.discard_range(GuestAddress(0), 2 * slot_size).unwrap();
+        assert_eq!(mem.take_discarded(), vec![vec![u64::MAX, 0]]);
+        assert_eq!(mem.take_discarded(), vec![vec![0, 0]]);
+
+        mem.iter()
+            .next()
+            .unwrap()
+            .plugged
+            .lock()
+            .unwrap()
+            .set(1, true);
+        assert_eq!(mem.take_discarded(), vec![vec![0, u64::MAX]]);
+    }
+
+    #[test]
+    fn test_discard_range_on_hugetlb_records_whole_pages() {
+        if free_hugepages_2m() < 2 {
+            println!("Skipping: fewer than two free 2 MiB hugepages available");
+            return;
+        }
+        let page_size = HugePageConfig::Hugetlbfs2M.page_size();
+        let mem = into_region_ext(
+            anonymous(
+                &[(GuestAddress(0), 2 * page_size)],
+                true,
+                HugePageConfig::Hugetlbfs2M,
+            )
+            .unwrap(),
+        );
+        mem.write(&vec![1; 2 * page_size], GuestAddress(0)).unwrap();
+        mem.reset_dirty();
+
+        mem.discard_range(GuestAddress(0), page_size + host_page_size())
+            .unwrap();
+
+        let pages = page_size / host_page_size();
+        let mut discarded = vec![0; 2 * pages / 64];
+        discarded[..pages / 64].fill(u64::MAX);
+        let taken = mem.take_discarded();
+        assert_eq!(taken, vec![discarded]);
+        mem.store_discarded(&taken);
+        assert_eq!(mem.take_discarded(), taken);
+        let mut dirty = vec![0; 2 * pages / 64];
+        dirty[pages / 64] = 1;
+        assert_eq!(mem.take_dirty(), vec![dirty]);
     }
 
     #[test]
