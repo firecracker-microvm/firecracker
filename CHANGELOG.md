@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- [#6508](https://github.com/firecracker-microvm/firecracker/issues/6508): GDB
+  can inspect memory and set software breakpoints in AArch64 guest kernels using
+  64 KiB translation granules.
 - [#6226](https://github.com/firecracker-microvm/firecracker/pull/6226),
   [#6227](https://github.com/firecracker-microvm/firecracker/pull/6227),
   [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228),

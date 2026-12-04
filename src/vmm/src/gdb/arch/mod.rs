@@ -4,6 +4,8 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+#[cfg(any(target_arch = "aarch64", test))]
+mod aarch64_translation;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::*;
 
