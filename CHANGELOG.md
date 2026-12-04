@@ -163,6 +163,11 @@ and this project adheres to
 
 ### Fixed
 
+- Fixed discarded guest memory not being marked dirty. Diff snapshots now
+  include the zeroed contents of pages discarded through balloon inflation,
+  free page hinting, or free page reporting, rather than retaining stale
+  contents when merged into an earlier memory snapshot.
+
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
   jail when their minor number is below 100. The kernel pads such minors with

@@ -1415,7 +1415,14 @@ impl GuestMemoryExtension for GuestMemoryMmap {
     fn discard_range(&self, addr: GuestAddress, range_len: usize) -> Result<(), GuestMemoryError> {
         self.try_for_each_region_in_range(addr, range_len, |region, start, len| {
             region.discard_range(start, len)
-        })
+        })?;
+        // A discarded range now reads as zeros, but neither KVM's dirty log nor Firecracker's
+        // bitmap saw it change, because the guest did not write it. Mark it dirty so that a diff
+        // snapshot writes those zeros over whatever the base memory file holds there. Otherwise
+        // the discarded pages keep their old contents in every later diff snapshot. This is a
+        // no-op without dirty page tracking.
+        self.mark_dirty(addr, range_len);
+        Ok(())
     }
 
     fn check_range_plugged(&self, addr: GuestAddress, len: usize) -> Result<(), GuestMemoryError> {
@@ -2380,6 +2387,38 @@ mod tests {
                 .unwrap_err(),
             GuestMemoryError::InvalidGuestAddress(_)
         );
+    }
+
+    #[test]
+    fn test_discard_range_marks_dirty() {
+        // A guest restored from a memory file with dirty page tracking frees a page through the
+        // balloon: the next diff snapshot must write that page, now zero, over the old copy in
+        // the base memory file.
+        let page_size: usize = 0x1000;
+        let mut memory_file = TempFile::new().unwrap().into_file();
+        memory_file.set_len(2 * page_size as u64).unwrap();
+        memory_file.write_all(&vec![2u8; 2 * page_size]).unwrap();
+        let mem = into_region_ext(
+            snapshot_file(
+                memory_file,
+                &[(GuestAddress(0), 2 * page_size)],
+                true,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        );
+        mem.reset_dirty();
+
+        mem.discard_range(GuestAddress(page_size as u64), page_size)
+            .unwrap();
+
+        let slice = mem
+            .get_slices(GuestAddress(0), 2 * page_size)
+            .flatten()
+            .next()
+            .unwrap();
+        assert!(!slice.bitmap().dirty_at(0));
+        assert!(slice.bitmap().dirty_at(page_size));
     }
 
     #[test]
