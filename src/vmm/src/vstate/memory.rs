@@ -789,6 +789,8 @@ impl GuestRegionMmapExt {
             // SAFETY: `get_slice` bounds `edge` within this region's mapping,
             // and plugged memory is writable.
             unsafe { std::ptr::write_bytes(edge.ptr_guard_mut().as_ptr(), 0, edge.len()) };
+            // A write through the raw pointer marks nothing.
+            edge.bitmap().mark_dirty(0, edge.len());
         }
         Ok(())
     }
@@ -2392,12 +2394,13 @@ mod tests {
         let mem = into_region_ext(
             anonymous(
                 &[(GuestAddress(0), 2 * page_size)],
-                false,
+                true,
                 HugePageConfig::Hugetlbfs2M,
             )
             .unwrap(),
         );
         mem.write(&vec![1; 2 * page_size], GuestAddress(0)).unwrap();
+        mem.reset_dirty();
 
         mem.discard_range(GuestAddress(0), host_page_size())
             .unwrap();
@@ -2418,6 +2421,12 @@ mod tests {
         ]
         .concat();
         assert_eq!(actual, expected);
+
+        let pages = page_size / host_page_size();
+        let mut dirty = vec![0; 2 * pages / 64];
+        dirty[..pages / 64].fill(u64::MAX);
+        dirty[pages / 64] = 1;
+        assert_eq!(mem.take_dirty(), vec![dirty]);
     }
 
     #[test]
