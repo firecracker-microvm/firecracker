@@ -7,7 +7,7 @@ use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::utils::Version;
@@ -392,6 +392,8 @@ pub enum RestoreFromSnapshotGuestMemoryError {
     Uffd(#[from] GuestMemoryFromUffdError),
     /// Error creating guest memory from a shared memfd: {0}
     SharedMemfd(GuestMemoryFromUffdError),
+    /// Snapshot memory layers require the File memory backend
+    LayersRequireFileBackend,
 }
 
 /// Loads a Microvm snapshot producing a 'paused' Microvm.
@@ -458,6 +460,11 @@ pub fn restore_from_snapshot(
     let mem_backend_path = &params.mem_backend.backend_path;
     let mem_state = &microvm_state.vm_state.memory;
 
+    if !params.mem_file_layers.is_empty() && params.mem_backend.backend_type != MemBackendType::File
+    {
+        return Err(RestoreFromSnapshotGuestMemoryError::LayersRequireFileBackend.into());
+    }
+
     let (guest_memory, uffd) = match params.mem_backend.backend_type {
         MemBackendType::File => {
             if vm_resources.machine_config.huge_pages.is_hugetlbfs() {
@@ -469,6 +476,7 @@ pub fn restore_from_snapshot(
             (
                 guest_memory_from_file(
                     mem_backend_path,
+                    &params.mem_file_layers,
                     mem_state,
                     track_dirty_pages,
                     vm_resources.machine_config.huge_pages,
@@ -598,6 +606,7 @@ pub enum GuestMemoryFromFileError {
 
 fn guest_memory_from_file(
     mem_file_path: &Path,
+    mem_file_layers: &[PathBuf],
     mem_state: &GuestMemoryState,
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
@@ -609,6 +618,10 @@ fn guest_memory_from_file(
         track_dirty_pages,
         huge_pages,
     )?;
+    // Before memory slots, vCPUs or devices exist, so nothing has touched guest memory yet.
+    if !mem_file_layers.is_empty() {
+        memory::map_snapshot_file_layers(&guest_mem, mem_file_layers, huge_pages)?;
+    }
     Ok(guest_mem)
 }
 
@@ -858,6 +871,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            mem_file_layers: vec![],
         }
     }
 
