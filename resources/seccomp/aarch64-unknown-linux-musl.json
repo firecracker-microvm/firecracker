@@ -4,6 +4,162 @@
         "filter_action": "allow",
         "filter": [
             {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15222,
+                        "comment": "VFIO_DEVICE_BIND_IOMMUFD"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15223,
+                        "comment": "VFIO_DEVICE_ATTACH_IOMMUFD_PT"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15224,
+                        "comment": "VFIO_DEVICE_DETACH_IOMMUFD_PT"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15232,
+                        "comment": "IOMMU_DESTROY"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15233,
+                        "comment": "IOMMU_IOAS_ALLOC"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15237,
+                        "comment": "IOMMU_IOAS_MAP"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15238,
+                        "comment": "IOMMU_IOAS_UNMAP"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15241,
+                        "comment": "IOMMU_HWPT_ALLOC"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15242,
+                        "comment": "IOMMU_GET_HW_INFO"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15248,
+                        "comment": "IOMMU_VIOMMU_ALLOC"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15249,
+                        "comment": "IOMMU_VDEVICE_ALLOC"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15251,
+                        "comment": "IOMMU_VEVENTQ_ALLOC"
+                    }
+                ]
+            },
+            {
                 "syscall": "newfstatat",
                 "comment": "Used when creating snapshots in vmm::vstate::vm::snapshot_memory_to_path through std::fs::File::metadata"
             },
@@ -1486,6 +1642,58 @@
         "default_action": "trap",
         "filter_action": "allow",
         "filter": [
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15223,
+                        "comment": "VFIO_DEVICE_ATTACH_IOMMUFD_PT"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15232,
+                        "comment": "IOMMU_DESTROY"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15241,
+                        "comment": "IOMMU_HWPT_ALLOC"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Virtual SMMUv3 over IOMMUFD",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15245,
+                        "comment": "IOMMU_HWPT_INVALIDATE"
+                    }
+                ]
+            },
             {
                 "syscall": "exit"
             },

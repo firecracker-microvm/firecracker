@@ -76,6 +76,7 @@ pub fn create_fdt(
     device_manager: &DeviceManager,
     gic_device: &GICDevice,
     initrd: &Option<InitrdConfig>,
+    efi: Option<super::acpi::EfiBootInfo>,
 ) -> Result<Vec<u8>, FdtError> {
     // Allocate stuff necessary for storing the blob.
     let mut fdt_writer = FdtWriter::new()?;
@@ -96,7 +97,7 @@ pub fn create_fdt(
     fdt_writer.property_u32("interrupt-parent", GIC_PHANDLE)?;
     create_cpu_nodes(&mut fdt_writer, &vcpu_mpidr)?;
     create_memory_node(&mut fdt_writer, guest_mem)?;
-    create_chosen_node(&mut fdt_writer, cmdline, initrd)?;
+    create_chosen_node(&mut fdt_writer, cmdline, initrd, efi)?;
     create_gic_node(&mut fdt_writer, gic_device)?;
     create_timer_node(&mut fdt_writer)?;
     create_clock_node(&mut fdt_writer)?;
@@ -267,6 +268,7 @@ fn create_chosen_node(
     fdt: &mut FdtWriter,
     cmdline: CString,
     initrd: &Option<InitrdConfig>,
+    efi: Option<super::acpi::EfiBootInfo>,
 ) -> Result<(), FdtError> {
     let chosen = fdt.begin_node("chosen")?;
     // Workaround to be able to reuse an existing property_*() method; in property_string() method,
@@ -276,6 +278,17 @@ fn create_chosen_node(
         .map_err(|_| vm_fdt::Error::InvalidString)?;
     fdt.property_string("bootargs", cmdline_string.as_str())?;
 
+    if let Some(efi) = efi {
+        fdt.property_u64("linux,uefi-system-table", efi.system_table)?;
+        fdt.property_u64("linux,uefi-mmap-start", efi.memory_map)?;
+        fdt.property_u32("linux,uefi-mmap-size", efi.memory_map_size)?;
+        fdt.property_u32(
+            "linux,uefi-mmap-desc-size",
+            super::acpi::EFI_DESCRIPTOR_SIZE,
+        )?;
+        fdt.property_u32("linux,uefi-mmap-desc-ver", 1)?;
+        fdt.property_u32("linux,uefi-secure-boot", 2)?;
+    }
     if let Some(initrd_config) = initrd {
         fdt.property_u64("linux,initrd-start", initrd_config.address.raw_value())?;
         fdt.property_u64(
@@ -722,6 +735,7 @@ mod tests {
             &device_manager,
             &gic,
             &Some(initrd),
+            None,
         )
         .unwrap();
         let generated_fdt = device_tree::DeviceTree::load(&dtb_bytes).unwrap();

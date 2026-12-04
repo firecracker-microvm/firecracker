@@ -372,6 +372,36 @@ pub fn build_microvm_for_boot(
         )?;
     }
 
+    let nested_smmu = cfg!(target_arch = "aarch64")
+        && vm_resources
+            .boot_source
+            .config
+            .boot_args
+            .as_deref()
+            .is_some_and(|args| {
+                args.split_whitespace()
+                    .any(|arg| arg == "firecracker.smmuv3=on")
+            });
+    #[cfg(target_arch = "aarch64")]
+    if nested_smmu {
+        let args = vm_resources
+            .boot_source
+            .config
+            .boot_args
+            .as_deref()
+            .expect("option was present");
+        if !args.split_whitespace().any(|arg| arg == "acpi=on")
+            || vm_resources.device_passthrough.configs.len() != 1
+            || vm_resources.machine_config.pcie_hotplug_ports == 0
+        {
+            return Err(AttachDeviceError::PciTransport(
+                crate::device_manager::pci_mngr::PciManagerError::NestedSmmuPlacement,
+            )
+            .into());
+        }
+        device_manager.enable_nested_smmu()?;
+        device_manager.attach_root_ports(&kvm_vm)?;
+    }
     attach_vfio_devices(
         &mut device_manager,
         &vm,
@@ -387,7 +417,9 @@ pub fn build_microvm_for_boot(
         vm_resources.serial_rate_limiter(),
     )?;
 
-    device_manager.attach_root_ports(&kvm_vm)?;
+    if !nested_smmu {
+        device_manager.attach_root_ports(&kvm_vm)?;
+    }
 
     device_manager.attach_vmgenid_device(&kvm_vm)?;
     device_manager.attach_vmclock_device(&kvm_vm)?;

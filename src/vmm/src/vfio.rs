@@ -54,10 +54,20 @@ const PCI_CONFIG_IO_BAR: u32 = 1 << 0;
 const PCI_CONFIG_MEMORY_BAR_64BIT: u32 = 1 << 2;
 // Prefetchable BAR bit
 const PCI_CONFIG_BAR_PREFETCHABLE: u32 = 1 << 3;
+const PCI_EXT_CAP_PASID: u16 = 0x001b;
+const PCI_EXT_CAP_NEXT_SHIFT: u32 = 20;
 
 /// VfioError
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum VfioError {
+    #[cfg(target_arch = "aarch64")]
+    /// IOMMUFD could not initialize: {0}
+    Iommufd(#[from] iommufd_ioctls::IommufdError),
+    #[cfg(target_arch = "aarch64")]
+    /// Nested SMMUv3 could not initialize: {0}
+    NestedSmmu(#[from] crate::arch::aarch64::nested_iommu::Error),
+    /// No usable PCI configuration space for the virtual PASID capability
+    PasidCapability,
     /// Failed to allocate guest address for BAR
     BarAllocation,
     /// Mmap failed: {0:?}
@@ -173,7 +183,8 @@ pub struct VfioDevice {
     pub config: DevicePassthroughConfig,
     /// SBDF of the device in the configuration space
     pub sbdf: PciSBDF,
-    device: InternalVfioDevice,
+    device: Arc<InternalVfioDevice>,
+    pasid: Option<VfioPasid>,
     bars: VfioBars,
     bar_mappings: Vec<VfioBarMapping>,
     /// Areas of the BARs which are emulated instead of being mapped into the guest.
@@ -200,7 +211,45 @@ impl VfioDevice {
         config: DevicePassthroughConfig,
         sbdf: PciSBDF,
     ) -> Result<VfioDevice, VfioError> {
-        vfio_init_device(container, vm, config, sbdf)
+        let device = vfio_open_device(container.clone(), config.sbdf)?;
+        vfio_init_device(device, vm, config, sbdf, None)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn new_nested(
+        vm: &Arc<KvmVm>,
+        config: DevicePassthroughConfig,
+        sbdf: PciSBDF,
+    ) -> Result<(Self, crate::arch::aarch64::nested_iommu::NestedSmmu), VfioError> {
+        use iommufd_ioctls::IommuFd;
+        use vfio_ioctls::VfioIommufd;
+
+        let ops = Arc::new(VfioIommufd::new(
+            Arc::new(IommuFd::new()?),
+            None,
+            Some(vfio_create_kvm_device(vm)?),
+        )?);
+        let device = vfio_open_device(ops.clone(), config.sbdf)?;
+        vfio_dma_map_guest_memory(ops.as_ref(), vm.guest_memory())?;
+        let doorbell = vm
+            .get_irqchip()
+            .msi_properties()
+            .ok_or(crate::arch::aarch64::nested_iommu::Error::DeviceCapabilities)?[0]
+            + 0x1_0040;
+        let smmu = crate::arch::aarch64::nested_iommu::NestedSmmu::new(
+            vm,
+            &ops,
+            device.clone(),
+            u32::from(sbdf) & 0xffff,
+        )?;
+        let vfio = vfio_init_device(
+            device,
+            vm,
+            config,
+            sbdf,
+            Some((doorbell, smmu.pasid_capability)),
+        )?;
+        Ok((vfio, smmu))
     }
 
     fn maybe_relocate_all_bars(&mut self) {
@@ -411,6 +460,18 @@ impl PciDevice for VfioDevice {
         offset: u8,
         data: &[u8],
     ) -> Option<Arc<Barrier>> {
+        if let Some(pasid) = self.pasid.as_mut().filter(|cap| cap.contains(reg_idx)) {
+            if reg_idx == pasid.register + 1 {
+                let mut bytes = pasid.control.to_le_bytes();
+                for (index, byte) in (usize::from(offset)..).zip(data) {
+                    if let Some(control) = index.checked_sub(2).and_then(|i| bytes.get_mut(i)) {
+                        *control = *byte;
+                    }
+                }
+                pasid.control = u16::from_le_bytes(bytes) & (pasid.capability | 1) & 7;
+            }
+            return None;
+        }
         let mut handled: bool = false;
         if BAR0_REG_IDX <= reg_idx && reg_idx < BAR0_REG_IDX + u16::from(NUM_BAR_REGS) {
             // reg_idx is in [BAR0_REG, BAR0_REG+NUM_BAR_REGS), so the difference is 0..5.
@@ -477,6 +538,13 @@ impl PciDevice for VfioDevice {
         None
     }
     fn read_config_register(&mut self, reg_idx: u16) -> u32 {
+        if let Some(pasid) = self.pasid.as_ref().filter(|cap| cap.contains(reg_idx)) {
+            return if reg_idx == pasid.register {
+                pasid.header
+            } else {
+                u32::from(pasid.capability) | (u32::from(pasid.control) << 16)
+            };
+        }
         let mut result: u32 = 0;
         if BAR0_REG_IDX <= reg_idx && reg_idx < BAR0_REG_IDX + u16::from(NUM_BAR_REGS) {
             // reg_idx is in [BAR0_REG, BAR0_REG+NUM_BAR_REGS), so the difference is 0..5.
@@ -508,6 +576,81 @@ impl PciDevice for VfioDevice {
             }
         }
         result
+    }
+}
+
+#[derive(Debug)]
+struct VfioPasid {
+    register: u16,
+    header: u32,
+    capability: u16,
+    control: u16,
+}
+
+impl VfioPasid {
+    fn contains(&self, register: u16) -> bool {
+        (self.register..=self.register + 1).contains(&register)
+    }
+
+    fn new(
+        config: &[u32; PCI_CONFIG_SPACE_REGS as usize],
+        masks: &mut Vec<VfioRegisterMask>,
+        capability: u16,
+    ) -> Result<Self, VfioError> {
+        let mut offset = PCI_CONFIG_EXTENDED_CAPABILITY_OFFSET;
+        let mut seen = [false; PCI_CONFIG_SPACE_REGS as usize];
+        let (register, header) = loop {
+            if offset < PCI_CONFIG_EXTENDED_CAPABILITY_OFFSET || offset % 4 != 0 {
+                return Err(VfioError::PasidCapability);
+            }
+            let register = offset / 4;
+            if std::mem::replace(&mut seen[usize::from(register)], true) {
+                return Err(VfioError::PasidCapability);
+            }
+            let header = config[usize::from(register)];
+            if header & 0xffff == u32::from(PCI_EXT_CAP_PASID) {
+                if register + 1 >= PCI_CONFIG_SPACE_REGS {
+                    return Err(VfioError::PasidCapability);
+                }
+                break (register, header);
+            }
+            let next = (header >> PCI_EXT_CAP_NEXT_SHIFT) as u16;
+            if next != 0 {
+                offset = next;
+                continue;
+            }
+
+            if header == 0 && offset == PCI_CONFIG_EXTENDED_CAPABILITY_OFFSET {
+                break (register, u32::from(PCI_EXT_CAP_PASID) | (1 << 16));
+            }
+
+            // Append at the end of PCIe config space, outside the emulated device BARs.
+            const PASID_REGISTER: u16 = PCI_CONFIG_SPACE_REGS - 2;
+            if register >= PASID_REGISTER
+                || seen[usize::from(PASID_REGISTER)]
+                || seen[usize::from(PASID_REGISTER + 1)]
+                || config[usize::from(PASID_REGISTER)..] != [0, 0]
+            {
+                return Err(VfioError::PasidCapability);
+            }
+            let pointer = u32::from(PASID_REGISTER * 4) << PCI_EXT_CAP_NEXT_SHIFT;
+            if let Some(mask) = masks.iter_mut().find(|mask| mask.register == register) {
+                mask.value |= pointer;
+            } else {
+                masks.push(VfioRegisterMask {
+                    register,
+                    mask: (1 << PCI_EXT_CAP_NEXT_SHIFT) - 1,
+                    value: pointer,
+                });
+            }
+            break (PASID_REGISTER, u32::from(PCI_EXT_CAP_PASID) | (1 << 16));
+        };
+        Ok(Self {
+            register,
+            header,
+            capability,
+            control: 0,
+        })
     }
 }
 
@@ -1280,26 +1423,33 @@ fn vfio_unmap_bar_mapping(vm: &KvmVm, mapping: &VfioBarMapping) {
 
 /// This will open a VFIO device, attach its group both to the KVM VFIO device and to the VFIO
 /// container. It will setup MSIx irqs and BAR DMAs.
-fn vfio_init_device(
-    container: &Arc<VfioContainer>,
-    vm: &Arc<KvmVm>,
-    config: DevicePassthroughConfig,
-    sbdf: PciSBDF,
-) -> Result<VfioDevice, VfioError> {
+fn vfio_open_device(
+    ops: Arc<dyn vfio_ioctls::VfioOps>,
+    host_sbdf: PciSBDF,
+) -> Result<Arc<InternalVfioDevice>, VfioError> {
     let sysfs_path = format!(
         "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.{:x}",
-        config.sbdf.segment(),
-        config.sbdf.bus(),
-        config.sbdf.device(),
-        config.sbdf.function()
+        host_sbdf.segment(),
+        host_sbdf.bus(),
+        host_sbdf.device(),
+        host_sbdf.function()
     );
     debug!("Opening device at path: {}", sysfs_path);
 
-    let device = InternalVfioDevice::new(
+    Ok(Arc::new(InternalVfioDevice::new(
         Path::new(&sysfs_path),
-        container.clone() as Arc<dyn vfio_ioctls::VfioOps>,
+        ops,
         false,
-    )?;
+    )?))
+}
+
+fn vfio_init_device(
+    device: Arc<InternalVfioDevice>,
+    vm: &Arc<KvmVm>,
+    config: DevicePassthroughConfig,
+    sbdf: PciSBDF,
+    nested: Option<(u64, u16)>,
+) -> Result<VfioDevice, VfioError> {
     vfio_device_reset_command_reg(&device);
     device.reset();
 
@@ -1312,7 +1462,10 @@ fn vfio_init_device(
 
     let mut config_space = [0_u32; PCI_CONFIG_SPACE_REGS as usize];
     device.region_read(VFIO_PCI_CONFIG_REGION_INDEX, config_space.as_mut_bytes(), 0);
-    let (msix_cap_and_register, masks) = vfio_get_pci_capabilities(&config_space);
+    let (msix_cap_and_register, mut masks) = vfio_get_pci_capabilities(&config_space);
+    let pasid = nested
+        .map(|(_, capability)| VfioPasid::new(&config_space, &mut masks, capability))
+        .transpose()?;
 
     // Only devices with MSI-X cap and irqs are supported
     let Some((msix_cap, msix_register)) = msix_cap_and_register else {
@@ -1323,8 +1476,9 @@ fn vfio_init_device(
     // and encoded as N - 1). This fits into u16 without issues.
     #[allow(clippy::cast_possible_truncation)]
     let msix_num = msix_irq_info.count as u16;
-    let msix_vectors =
+    let mut msix_vectors =
         KvmVm::create_msix_group(vm.clone(), msix_num).map_err(VfioError::MsixConfig)?;
+    msix_vectors.doorbell = nested.map(|(doorbell, _)| doorbell);
     let msix_config = MsixConfig::new(Arc::new(msix_vectors), sbdf);
 
     // We set VFIO irqs here on device setup. There is no reason to add additional tracking
@@ -1386,6 +1540,7 @@ fn vfio_init_device(
         config,
         sbdf,
         device,
+        pasid,
         bars,
         bar_mappings,
         emulated_areas,
@@ -1410,7 +1565,7 @@ fn vfio_deinit_device(device: &VfioDevice) {
 /// Must be called when the first VFIO group is attached to the container. The kernel drops the
 /// mappings when the last group is detached, including on errors.
 pub fn vfio_dma_map_guest_memory(
-    container: &VfioContainer,
+    container: &dyn vfio_ioctls::VfioOps,
     guest_memory: &GuestMemoryMmap,
 ) -> Result<(), VfioError> {
     for region in guest_memory.iter() {
@@ -1436,6 +1591,12 @@ pub fn vfio_dma_map_guest_memory(
 pub fn vfio_create_kvm_vfio_device_and_vfio_container(
     vm: &KvmVm,
 ) -> Result<Arc<VfioContainer>, VfioError> {
+    Ok(Arc::new(VfioContainer::new(Some(vfio_create_kvm_device(
+        vm,
+    )?))?))
+}
+
+fn vfio_create_kvm_device(vm: &KvmVm) -> Result<Arc<VfioDeviceFd>, VfioError> {
     let mut vfio_dev = kvm_create_device {
         type_: kvm_device_type_KVM_DEV_TYPE_VFIO,
         fd: 0,
@@ -1446,9 +1607,7 @@ pub fn vfio_create_kvm_vfio_device_and_vfio_container(
         .create_device(&mut vfio_dev)
         .map_err(VfioError::KvmCreateVfioDevice)?;
 
-    let device_fd = VfioDeviceFd::new_from_kvm(kvm_device_fd);
-    let container = VfioContainer::new(Some(Arc::new(device_fd)))?;
-    Ok(Arc::new(container))
+    Ok(Arc::new(VfioDeviceFd::new_from_kvm(kvm_device_fd)))
 }
 
 #[cfg(test)]
@@ -1710,6 +1869,30 @@ mod tests {
 
         let masks = vfio_read_extended_caps(&config_space);
         assert!(masks.is_empty());
+    }
+
+    #[test]
+    fn test_vfio_pasid_appends_to_filtered_capability_chain() {
+        let mut config = [0; PCI_CONFIG_SPACE_REGS as usize];
+        let first = PCI_CONFIG_EXTENDED_CAPABILITY_OFFSET / 4;
+        config[usize::from(first)] = 0x0001_0010; // SR-IOV, hidden from the guest.
+        let mut masks = vfio_read_extended_caps(&config);
+        let pasid = VfioPasid::new(&config, &mut masks, 0x1406).unwrap();
+        assert_eq!(pasid.header, 0x0001_001b);
+        assert_eq!(pasid.capability, 0x1406);
+        assert_eq!(masks[0].register, first);
+        assert_eq!(masks[0].value, u32::from(pasid.register * 4) << 20);
+        assert_eq!(masks[0].mask & 0xffff, 0);
+    }
+
+    #[test]
+    fn test_vfio_pasid_rejects_cyclic_capabilities() {
+        let mut config = [0; PCI_CONFIG_SPACE_REGS as usize];
+        config[usize::from(PCI_CONFIG_EXTENDED_CAPABILITY_OFFSET / 4)] = 0x1001_0001;
+        assert!(matches!(
+            VfioPasid::new(&config, &mut Vec::new(), 0x1406),
+            Err(VfioError::PasidCapability)
+        ));
     }
 
     #[test]

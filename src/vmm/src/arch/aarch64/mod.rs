@@ -1,6 +1,7 @@
 // Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+mod acpi;
 pub(crate) mod cache_info;
 mod fdt;
 /// Module for the global interrupt controller configuration.
@@ -9,8 +10,10 @@ pub mod gic;
 pub mod kvm;
 /// Layout for this aarch64 system.
 pub mod layout;
+pub(crate) mod nested_iommu;
 /// Logic for configuring aarch64 registers.
 pub mod regs;
+mod smmuv3;
 /// Architecture specific vCPU code
 pub mod vcpu;
 /// Architecture specific VM state code
@@ -40,6 +43,8 @@ use crate::{DeviceManager, Kvm, Vcpu, VcpuConfig, align_up};
 /// Errors thrown while configuring aarch64 system.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum ConfigurationError {
+    /// Failed to configure ACPI direct boot: {0}
+    SetupAcpi(#[from] acpi::Error),
     /// Invalid PCI MMIO64 configuration: {0}
     PciMmio64(#[from] crate::vmm_config::pci_mmio::PciMmio64Error),
     /// Failed to read the guest physical address width: {0}
@@ -187,6 +192,7 @@ pub fn configure_system_for_boot(
         .as_cstring()
         .expect("Cannot create cstring from cmdline string");
 
+    let efi = acpi::configure(vm, device_manager, &vcpu_mpidr, &cmdline)?;
     let fdt = fdt::create_fdt(
         vm.guest_memory(),
         vcpu_mpidr,
@@ -194,6 +200,7 @@ pub fn configure_system_for_boot(
         device_manager,
         vm.get_irqchip(),
         initrd,
+        efi,
     )?;
 
     let fdt_address = GuestAddress(get_fdt_addr(vm.guest_memory()));

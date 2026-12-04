@@ -115,6 +115,14 @@ pub enum PciRootPortRestoreError {
 }
 
 impl PciRootPort {
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn expose_upstream_dma_routing(&mut self) {
+        // The isolated VFIO endpoint can only reach other addresses through the IOMMU.
+        // Advertise ACS Request Redirect and Upstream Forwarding as permanently enabled.
+        self.configuration
+            .set_nested_dma_routing(self.pcie_cap_offset);
+    }
+
     /// Create a new root port.
     ///
     /// * `sbdf` - the root port's own SBDF

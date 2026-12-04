@@ -142,6 +142,11 @@ impl Fadt {
         self.iapc_boot_arch = U16::new(flags);
     }
 
+    /// Set the ARM boot architecture flags.
+    pub fn set_arm_boot_arch(&mut self, flags: u16) {
+        self.arm_boot_arch = U16::new(flags);
+    }
+
     /// Set the hypervisor vendor ID
     pub fn set_hypervisor_vendor_id(&mut self, hypervisor_vendor_id: [u8; 8]) {
         self.hypervisor_vendor_id = hypervisor_vendor_id;

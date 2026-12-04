@@ -390,6 +390,15 @@ impl DeviceManager {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn enable_nested_smmu(&mut self) -> Result<(), AttachDeviceError> {
+        let VirtioDevices::Pci(devices) = &mut self.virtio_devices else {
+            return Err(AttachDeviceError::NotSupported);
+        };
+        devices.use_nested_smmu = true;
+        Ok(())
+    }
+
     pub(crate) fn enclave_devices(&mut self) -> Option<&mut NeDevices> {
         match &mut self.virtio_devices {
             VirtioDevices::Enclave(enclave_devices) => Some(enclave_devices),
