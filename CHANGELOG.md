@@ -61,6 +61,9 @@ and this project adheres to
   configuration file, where guest memory is shared at boot and the handshake
   carries the memfd alone. See
   [docs/snapshotting/shared-memfd.md](docs/snapshotting/shared-memfd.md).
+- [#6099](https://github.com/firecracker-microvm/firecracker/issues/6099): Added
+  support for creating snapshot memory files on 2 MiB hugetlbfs mounts and
+  restoring them directly with the `File` memory backend.
 
 ### Changed
 
@@ -72,6 +75,9 @@ and this project adheres to
   architecture can address (1022 GiB on aarch64, `usize::MAX` minus the MMIO
   gaps on x86_64) instead of silently clamping it and failing later with an
   out-of-memory error at boot.
+- [#6099](https://github.com/firecracker-microvm/firecracker/issues/6099):
+  `PUT /snapshot/create` now opens the memory file for reading as well as
+  writing, so an existing memory file must be readable by Firecracker.
 - [#2046](https://github.com/firecracker-microvm/firecracker/issues/2046): The
   PL061 GPIO controller backing the new aarch64 power button is always attached
   and uses one extra GSI, which reduces the GSIs left for VirtIO devices. With

@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, Write};
+use std::io::{Cursor, Seek, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -21,7 +22,8 @@ use kvm_bindings::{
 use kvm_ioctls::VmFd;
 use serde::{Deserialize, Serialize};
 use userfaultfd::Uffd;
-use vm_memory::{GuestMemoryBackend, WriteVolatile};
+use vm_memory::bitmap::BitmapSlice;
+use vm_memory::{GuestMemoryBackend, VolatileMemoryError, VolatileSlice, WriteVolatile};
 use vmm_sys_util::errno;
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::terminal::Terminal;
@@ -33,13 +35,15 @@ use crate::nitro_enclave::enclave_vm::EnclaveVm;
 use crate::pci::PciSBDF;
 use crate::pci::msix::MsixTableEntry;
 use crate::persist::CreateSnapshotError;
+use crate::utils::u64_to_usize;
+use crate::vmm_config::machine_config::HugePageConfig;
 use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
 use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{
-    GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion, GuestMemoryState, GuestRegionMmap,
-    GuestRegionMmapExt, MemoryError,
+    self, GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion, GuestMemoryState,
+    GuestRegionMmap, GuestRegionMmapExt, MemoryError,
 };
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle};
@@ -679,7 +683,11 @@ impl KvmVm {
         // Need to check this here, as we create the file in the line below
         let file_existed = mem_file_path.exists();
 
+        // Open for reading too: hugetlbfs files are written through a shared writable mapping,
+        // which needs a read-write descriptor. Opening once means the file checked below is the
+        // one written, which a separate reopen could not guarantee.
         let mut file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
@@ -690,12 +698,30 @@ impl KvmVm {
         let mem_size_mib = mem_size_mib(self.guest_memory());
         let expected_size = mem_size_mib * 1024 * 1024;
 
-        if file_existed {
-            let file_size = file
-                .metadata()
-                .map_err(|e| MemoryBackingFile("get_metadata", e))?
-                .len();
+        let file_size = file
+            .metadata()
+            .map_err(|e| MemoryBackingFile("get_metadata", e))?
+            .len();
 
+        let hugetlbfs_page_size = memory::hugetlbfs_page_size(&file)?;
+        if let Some(page_size) = hugetlbfs_page_size {
+            // hugetlbfs does not report holes, so a separate diff layer cannot tell unchanged pages
+            // from zero pages. A diff must be merged into an existing memory file instead.
+            if snapshot_type == SnapshotType::Diff && !(file_existed && file_size == expected_size)
+            {
+                return Err(HugetlbfsDiffLayer);
+            }
+            // Validate against `2M` rather than this VM's own huge page config: the file must be
+            // restorable with `2M`, the only hugetlbfs page size supported, however guest memory
+            // is backed now (a 4 KiB-backed guest can be snapshotted onto hugetlbfs).
+            memory::validate_snapshot_file_page_size(
+                Some(page_size),
+                HugePageConfig::Hugetlbfs2M,
+                &self.guest_memory().describe().regions(),
+            )?;
+        }
+
+        if file_existed {
             // Here we only truncate the file if the size mismatches.
             // - For full snapshots, the entire file's contents will be overwritten anyway. We have
             //   to avoid truncating here to deal with the edge case where it represents the
@@ -713,7 +739,18 @@ impl KvmVm {
         file.set_len(expected_size)
             .map_err(|e| MemoryBackingFile("set_length", e))?;
 
-        self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
+        if let Some(page_size) = hugetlbfs_page_size {
+            // hugetlbfs does not implement `write(2)`, so write through a temporary shared mapping.
+            let mut mapping = memory::SharedFileMapping::new(&file, u64_to_usize(expected_size))?;
+            let mut destination = HugetlbfsWriter {
+                file: &file,
+                page_size: page_size as u64,
+                mapping: Cursor::new(mapping.as_mut_slice()),
+            };
+            self.snapshot_memory_to_file(&mut destination, snapshot_type, sync_snapshot_files)
+        } else {
+            self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
+        }
     }
 
     /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty pages it
@@ -737,7 +774,7 @@ impl KvmVm {
 
         match snapshot_type {
             SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap),
-            SnapshotType::Full => guest_memory.dump(file),
+            SnapshotType::Full => file.dump_full(guest_memory),
         }
         .map_err(Memory)
         .inspect_err(put_back)?;
@@ -857,6 +894,14 @@ impl KvmVm {
 /// and guest memory writes during the copy.
 trait MemoryFile: WriteVolatile + Seek + Write {
     fn sync_all(&self) -> std::io::Result<()>;
+
+    /// Writes all of `guest_memory`, laid out as a snapshot memory file.
+    fn dump_full(&mut self, guest_memory: &GuestMemoryMmap) -> Result<(), MemoryError>
+    where
+        Self: Sized,
+    {
+        guest_memory.dump(self)
+    }
 }
 
 impl MemoryFile for File {
@@ -898,6 +943,104 @@ fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
     }
 
     Ok(bitmap)
+}
+
+/// Calls `fallocate(2)` on `len` bytes of `file` at `offset`, keeping its size.
+fn fallocate(
+    file: &std::fs::File,
+    mode: libc::c_int,
+    offset: u64,
+    len: u64,
+) -> std::io::Result<()> {
+    let offset = libc::off_t::try_from(offset).map_err(std::io::Error::other)?;
+    let len = libc::off_t::try_from(len).map_err(std::io::Error::other)?;
+    // SAFETY: `file` owns a valid file descriptor, and `fallocate` only changes its allocation.
+    let ret = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            mode | libc::FALLOC_FL_KEEP_SIZE,
+            offset,
+            len,
+        )
+    };
+    if ret != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Deallocates `len` bytes of `file` at `offset`, keeping its size, so the range reads as zeros.
+fn punch_hole(file: &std::fs::File, offset: u64, len: usize) -> Result<(), MemoryError> {
+    fallocate(file, libc::FALLOC_FL_PUNCH_HOLE, offset, len as u64).map_err(MemoryError::PunchHole)
+}
+
+/// Writes into a `MAP_NORESERVE` shared mapping of a hugetlbfs file.
+///
+/// Writing to a huge page that the pool cannot provide would raise `SIGBUS`, so each write first
+/// allocates the pages it covers, which fails with `ENOSPC` instead.
+struct HugetlbfsWriter<'a> {
+    file: &'a std::fs::File,
+    page_size: u64,
+    mapping: Cursor<&'a mut [u8]>,
+}
+
+impl HugetlbfsWriter<'_> {
+    /// Allocates the huge pages that writing `len` bytes at the current position covers.
+    fn allocate(&self, len: usize) -> std::io::Result<()> {
+        let size = self.mapping.get_ref().len() as u64;
+        let start = self.mapping.position().min(size);
+        let end = start.saturating_add(len as u64).min(size);
+        let aligned_start = start - start % self.page_size;
+        let aligned_end = end.div_ceil(self.page_size) * self.page_size;
+        if aligned_end > aligned_start {
+            fallocate(self.file, 0, aligned_start, aligned_end - aligned_start)?;
+        }
+        Ok(())
+    }
+}
+
+impl WriteVolatile for HugetlbfsWriter<'_> {
+    fn write_volatile<B: BitmapSlice>(
+        &mut self,
+        buf: &VolatileSlice<B>,
+    ) -> Result<usize, VolatileMemoryError> {
+        self.allocate(buf.len())
+            .map_err(VolatileMemoryError::IOError)?;
+        self.mapping.write_volatile(buf)
+    }
+}
+
+impl Write for HugetlbfsWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.allocate(buf.len())?;
+        self.mapping.write(buf)
+    }
+
+    /// Writes go straight to the shared mapping, so there is nothing to flush.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl MemoryFile for HugetlbfsWriter<'_> {
+    fn sync_all(&self) -> std::io::Result<()> {
+        self.file.sync_all()
+    }
+
+    /// Leaves zero huge pages as holes, punching them in case the file is reused, so the file
+    /// only takes pool pages for memory the guest holds.
+    fn dump_full(&mut self, guest_memory: &GuestMemoryMmap) -> Result<(), MemoryError> {
+        let file = self.file;
+        let page_size = u64_to_usize(self.page_size);
+        guest_memory
+            .dump_skipping_zero_chunks(self, page_size, |offset, len| punch_hole(file, offset, len))
+    }
+}
+
+impl Seek for HugetlbfsWriter<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.mapping.seek(pos)
+    }
 }
 
 #[cfg(test)]
@@ -1558,5 +1701,78 @@ pub(crate) mod tests {
             .allocate(1024, 1024, AllocPolicy::FirstMatch)
             .unwrap();
         assert_eq!(range + 1024, range_new.start());
+    }
+
+    /// Returns a path for a new file on a 2 MiB hugetlbfs mount, if the host has one and at least
+    /// `pages` free huge pages.
+    fn hugetlbfs_snapshot_path(name: &str, pages: usize) -> Option<std::path::PathBuf> {
+        if memory::tests::free_hugepages_2m() < pages {
+            return None;
+        }
+        let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+        let mount = mounts
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .find(|fields| {
+                fields.len() > 3
+                    && fields[2] == "hugetlbfs"
+                    && fields[3].split(',').any(|option| option == "pagesize=2M")
+            })?;
+        Some(Path::new(mount[1]).join(format!("fc-test-{}-{name}", std::process::id())))
+    }
+
+    #[test]
+    fn test_hugetlbfs_diff_snapshot_merges_into_existing_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        use vm_memory::Bytes;
+
+        let page_size = HugePageConfig::Hugetlbfs2M.page_size();
+        let mem_size = 3 * page_size;
+        // The full snapshot allocates two huge pages and leaves the third as a hole.
+        let Some(path) = hugetlbfs_snapshot_path("diff-merge", 2) else {
+            println!("Skipping: no 2 MiB hugetlbfs mount with two free huge pages");
+            return;
+        };
+        let vm = setup_vm_with_memory(mem_size);
+
+        // A separate diff layer is rejected.
+        assert_matches!(
+            vm.snapshot_memory_to_path(&path, SnapshotType::Diff, false),
+            Err(CreateSnapshotError::HugetlbfsDiffLayer)
+        );
+
+        // Page 0 does not change after the full snapshot; page 1 does.
+        vm.guest_memory().write(&[1; 8], GuestAddress(0)).unwrap();
+        vm.guest_memory()
+            .write(&[2; 8], GuestAddress(page_size as u64))
+            .unwrap();
+        vm.snapshot_memory_to_path(&path, SnapshotType::Full, false)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().blocks() * 512,
+            2 * page_size as u64
+        );
+        vm.guest_memory()
+            .write(&[3; 8], GuestAddress(page_size as u64))
+            .unwrap();
+
+        // A diff merged into the full snapshot keeps unchanged memory and adds the changes.
+        vm.snapshot_memory_to_path(&path, SnapshotType::Diff, false)
+            .unwrap();
+        let mut expected = vec![0; mem_size];
+        expected[..8].copy_from_slice(&[1; 8]);
+        expected[page_size..page_size + 8].copy_from_slice(&[3; 8]);
+        assert!(std::fs::read(&path).unwrap() == expected);
+
+        // A diff into a memory file of another size is rejected, and the file is left intact.
+        let larger_vm = setup_vm_with_memory(2 * mem_size);
+        assert_matches!(
+            larger_vm.snapshot_memory_to_path(&path, SnapshotType::Diff, false),
+            Err(CreateSnapshotError::HugetlbfsDiffLayer)
+        );
+        assert!(std::fs::read(&path).unwrap() == expected);
+
+        std::fs::remove_file(&path).unwrap();
     }
 }
