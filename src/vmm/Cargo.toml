@@ -10,8 +10,8 @@ bench = false
 
 [features]
 default = []
-tracing = ["log-instrument"]
-gdb = ["gdbstub", "gdbstub_arch"]
+tracing = ["dep:log-instrument"]
+gdb = ["dep:gdbstub", "dep:gdbstub_arch"]
 fuzzing = []
 
 [dependencies]

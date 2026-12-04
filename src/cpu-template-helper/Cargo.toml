@@ -10,7 +10,7 @@ name = "cpu-template-helper"
 bench = false
 
 [features]
-tracing = ["log-instrument", "vmm/tracing"]
+tracing = ["dep:log-instrument", "vmm/tracing"]
 
 [dependencies]
 clap = { version = "4.6.1", features = ["derive", "string"] }

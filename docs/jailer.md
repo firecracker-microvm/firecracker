@@ -11,6 +11,23 @@ Experimental gnu builds are not supported.
 
 ## Jailer Usage
 
+Use `jailer --version` to print its version:
+
+```bash
+$ jailer --version
+Jailer v1.19.0-dev
+```
+
+Enabled build features appear as sorted, dot-separated SemVer build metadata.
+For example, a binary built with `tracing` reports:
+
+```bash
+$ jailer --version
+Jailer v1.19.0-dev+tracing
+```
+
+Builds without enabled features have no build metadata suffix.
+
 The jailer is invoked in this manner:
 
 ```bash
