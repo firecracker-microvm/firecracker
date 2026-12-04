@@ -248,7 +248,10 @@ impl RequestHeader {
     /// When running on a big endian platform, this code should not compile, and support
     /// for explicit little endian reads is required.
     #[cfg(target_endian = "little")]
-    fn read_from(memory: &GuestMemoryMmap, addr: GuestAddress) -> Result<Self, VirtioBlockError> {
+    fn read_from<M: Bytes<GuestAddress, E = GuestMemoryError>>(
+        memory: &M,
+        addr: GuestAddress,
+    ) -> Result<Self, VirtioBlockError> {
         let request_header: RequestHeader = memory
             .read_obj(addr)
             .map_err(VirtioBlockError::GuestMemory)?;
@@ -266,9 +269,9 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn parse(
+    pub fn parse<M: Bytes<GuestAddress, E = GuestMemoryError>>(
         avail_desc: &DescriptorChain,
-        mem: &GuestMemoryMmap,
+        mem: &M,
         num_disk_sectors: u64,
     ) -> Result<Request, VirtioBlockError> {
         // The head contains the request type which MUST be readable.
@@ -358,9 +361,9 @@ impl Request {
         Ok(req)
     }
 
-    fn validate_discard_ranges(
+    fn validate_discard_ranges<M: Bytes<GuestAddress, E = GuestMemoryError>>(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &M,
         num_disk_sectors: u64,
     ) -> Result<(), VirtioBlockError> {
         if self.data_len != DISCARD_RANGE_SIZE {
@@ -494,6 +497,60 @@ impl Request {
                 }
             }
         }
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use std::mem::ManuallyDrop;
+
+    use super::*;
+    use crate::vstate::memory::verification::AnyGuestMemory;
+
+    /// Largest disk the file engine can address: the backing file's length fits an `off_t`.
+    const MAX_DISK_SECTORS: u64 = (i64::MAX as u64) >> SECTOR_SHIFT;
+
+    /// The byte range a parsed request hands to the file engine lies within the disk.
+    ///
+    /// This is the precondition of the `read`/`write`/`fallocate`/`BLKDISCARD` calls the engine
+    /// makes on the request's behalf: the guest chooses the descriptor chain, the request header
+    /// and the discard range, and `parse` must still only let through requests whose
+    /// `[offset, offset + len)` does not overflow and ends at or before the end of the disk.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
+    fn verify_parse_bounds_transfer_to_disk() {
+        let chain: DescriptorChain = kani::any();
+        let num_disk_sectors: u64 = kani::any_where(|&n| n <= MAX_DISK_SECTORS);
+        // Never dropped: Kani would otherwise model the drop glue of every error it can hold.
+        let parsed = ManuallyDrop::new(Request::parse(&chain, &AnyGuestMemory, num_disk_sectors));
+        let Ok(req) = &*parsed else {
+            return;
+        };
+        let disk_len = num_disk_sectors << SECTOR_SHIFT;
+
+        let (offset, len) = match req.r#type {
+            RequestType::In | RequestType::Out => {
+                kani::cover!();
+                assert!(req.data_len.is_multiple_of(SECTOR_SIZE));
+                // `offset()` scales by shifting, which does not detect overflow.
+                assert_eq!(
+                    req.sector.checked_mul(u64::from(SECTOR_SIZE)),
+                    Some(req.offset())
+                );
+                (req.offset(), req.data_len)
+            }
+            RequestType::Discard => {
+                kani::cover!();
+                assert!(req.data_len > 0);
+                assert!(req.data_len <= MAX_DISCARD_SECTORS * SECTOR_SIZE);
+                // `process` passes `sector` to `discard` as the byte offset.
+                (req.sector, req.data_len)
+            }
+            RequestType::Flush | RequestType::GetDeviceID | RequestType::Unsupported(_) => return,
+        };
+        let end = offset.checked_add(u64::from(len)).unwrap();
+        assert!(end <= disk_len);
     }
 }
 
