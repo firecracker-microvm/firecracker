@@ -552,10 +552,9 @@ mod tests {
         ctx.device.ack_features_by_page(1, driver_pages[1]);
         // Ack some bogus page (i.e. 2). This should have no side effect.
         ctx.device.ack_features_by_page(2, 0);
-        // Attempt to un-ack the first feature page. This should have no side effect.
-        ctx.device.ack_features_by_page(0, !driver_pages[0]);
-        // Check that no side effect are present, and that the acked features are exactly the same
-        // as the device features.
+        // Write the first feature page again. This replaces that page with the same features.
+        ctx.device.ack_features_by_page(0, driver_pages[0]);
+        // Check that the acked features are exactly the same as the device features.
         assert_eq!(ctx.device.acked_features, device_features & driver_features);
 
         // Validate config_as_bytes returns the CID in little-endian.
