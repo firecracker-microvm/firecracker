@@ -61,6 +61,22 @@ and this project adheres to
   configuration file, where guest memory is shared at boot and the handshake
   carries the memfd alone. See
   [docs/snapshotting/shared-memfd.md](docs/snapshotting/shared-memfd.md).
+- [#6042](https://github.com/firecracker-microvm/firecracker/pull/6042),
+  [#6068](https://github.com/firecracker-microvm/firecracker/pull/6068),
+  [#6085](https://github.com/firecracker-microvm/firecracker/pull/6085),
+  [#6114](https://github.com/firecracker-microvm/firecracker/pull/6114),
+  [#6183](https://github.com/firecracker-microvm/firecracker/pull/6183),
+  [#6219](https://github.com/firecracker-microvm/firecracker/pull/6219),
+  [#6241](https://github.com/firecracker-microvm/firecracker/pull/6241),
+  [#6252](https://github.com/firecracker-microvm/firecracker/pull/6252),
+  [#6316](https://github.com/firecracker-microvm/firecracker/pull/6316),
+  [#6356](https://github.com/firecracker-microvm/firecracker/pull/6356),
+  [#6474](https://github.com/firecracker-microvm/firecracker/pull/6474),
+  [#6479](https://github.com/firecracker-microvm/firecracker/pull/6479),
+  [#6520](https://github.com/firecracker-microvm/firecracker/pull/6520),
+  [#6537](https://github.com/firecracker-microvm/firecracker/pull/6537): Added
+  support for PCI device passthrough with VFIO. See
+  [Device Passthrough](docs/device-passthrough.md) for details.
 
 ### Changed
 
