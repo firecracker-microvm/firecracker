@@ -113,9 +113,15 @@ arm64_sys_reg!(KVM_REG_ARM_PTIMER_CNT, 3, 3, 14, 0, 1);
 // Translation Table Base Register
 // https://developer.arm.com/documentation/ddi0595/2021-03/AArch64-Registers/TTBR1-EL1--Translation-Table-Base-Register-1--EL1-
 arm64_sys_reg!(TTBR1_EL1, 3, 0, 2, 0, 1);
+// System Control Register: MMU enable and translation-table endianness.
+arm64_sys_reg!(SCTLR_EL1, 3, 0, 1, 0, 0);
 // Translation Control Register
 // https://developer.arm.com/documentation/ddi0601/2024-09/AArch64-Registers/TCR-EL1--Translation-Control-Register--EL1-
 arm64_sys_reg!(TCR_EL1, 3, 0, 2, 0, 2);
+// Extended translation control, present only with FEAT_TCR2.
+arm64_sys_reg!(TCR2_EL1, 3, 0, 2, 0, 3);
+// Memory Model Feature Register 3: availability of extended translation control.
+arm64_sys_reg!(ID_AA64MMFR3_EL1, 3, 0, 0, 7, 3);
 // AArch64 Memory Model Feature Register
 // https://developer.arm.com/documentation/100798/0400/register-descriptions/aarch64-system-registers/id-aa64mmfr0-el1--aarch64-memory-model-feature-register-0--el1
 arm64_sys_reg!(ID_AA64MMFR0_EL1, 3, 0, 0, 7, 0);

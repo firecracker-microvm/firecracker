@@ -5,6 +5,8 @@
 mod arch;
 /// Event loop for connection to GDB server
 mod event_loop;
+/// Bounded, translated debugger memory accesses.
+mod memory;
 /// Target for gdb
 pub mod target;
 
