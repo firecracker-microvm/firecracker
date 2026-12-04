@@ -10,7 +10,7 @@ use crate::arch::x86_64::generated::hyperv::*;
 use crate::arch::x86_64::generated::hyperv_tlfs::*;
 use crate::arch::x86_64::generated::msr_index::*;
 use crate::arch::x86_64::generated::perf_event::*;
-use crate::cpu_config::x86_64::cpuid::common::GetCpuidError;
+use crate::cpu_config::x86_64::cpuid::common::{GetCpuidError, cpuid_is_feature_set};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error, displaydoc::Display)]
 /// MSR related errors.
@@ -257,6 +257,73 @@ pub fn msr_should_serialize(index: u32) -> bool {
         .any(|range| range.contains(index))
 }
 
+/// Returns whether the guest CPUID announces the MSR.
+///
+/// KVM's MSR index list describes the host. Some MSRs on that list are only meaningful when the
+/// guest CPUID announces the feature behind them. A CPU template can mask such a feature, so the
+/// MSR must not stay in the snapshot: the restore host may not support it, and the guest was never
+/// told that it exists.
+///
+/// `arch_capabilities` is the guest's `IA32_ARCH_CAPABILITIES` value, or 0 if the guest CPUID does
+/// not expose that MSR.
+pub fn msr_is_announced_by_cpuid(
+    index: u32,
+    cpuid: &kvm_bindings::CpuId,
+    arch_capabilities: u64,
+) -> bool {
+    macro_rules! any_cpuid_feature {
+        ($leaf:expr, $subleaf:expr, $reg:tt, [$($bit:expr),+]) => {
+            false $(|| cpuid_is_feature_set!(cpuid, $leaf, $subleaf, $reg, $bit))+
+        };
+    }
+
+    // CPUID.(EAX=07H,ECX=0):EDX[26,27,31] announce IBRS, STIBP and SSBD. On AMD,
+    // CPUID.80000008H:EBX[14,15,24] announce the same MSR through the extended leaf.
+    if index == MSR_IA32_SPEC_CTRL {
+        return any_cpuid_feature!(0x7, 0, edx, [26, 27, 31])
+            || any_cpuid_feature!(0x8000_0008, 0, ebx, [14, 15, 24]);
+    }
+
+    // PRED_CMD accompanies the speculation control MSR on Intel and carries IBPB on AMD.
+    if index == MSR_IA32_PRED_CMD {
+        return any_cpuid_feature!(0x7, 0, edx, [26, 27, 31])
+            || any_cpuid_feature!(0x8000_0008, 0, ebx, [12, 14, 15]);
+    }
+
+    // IA32_TSX_CTRL exists only when the guest sees IA32_ARCH_CAPABILITIES and its TSX_CTRL bit.
+    if index == MSR_IA32_TSX_CTRL {
+        return cpuid_is_feature_set!(cpuid, 0x7, 0, edx, 29)
+            && arch_capabilities & ArchCapaMSRFlags::TSX_CTRL.bits() != 0;
+    }
+
+    // CPUID.80000008H:EBX[25] announces the AMD virtual SSBD control MSR.
+    if index == MSR_AMD64_VIRT_SPEC_CTRL {
+        return cpuid_is_feature_set!(cpuid, 0x8000_0008, 0, ebx, 25);
+    }
+
+    // CPUID.(EAX=0DH,ECX=1):EAX[3] announces XSAVES and IA32_XSS, and [4] announces XFD.
+    if index == MSR_IA32_XSS {
+        return cpuid_is_feature_set!(cpuid, 0xd, 1, eax, 3);
+    }
+    if matches!(index, MSR_IA32_XFD | MSR_IA32_XFD_ERR) {
+        return cpuid_is_feature_set!(cpuid, 0xd, 1, eax, 4);
+    }
+
+    // MTRR MSRs, including the MTRRcap register, depend on CPUID.01H:EDX[12].
+    if index == MSR_MTRRcap || (0x200..0x300).contains(&index) {
+        return cpuid_is_feature_set!(cpuid, 0x1, 0, edx, 12);
+    }
+
+    // Machine check MSRs depend on CPUID.01H:EDX[7].
+    if (MSR_IA32_MCG_CAP..=MSR_IA32_MCG_CTL).contains(&index)
+        || (MSR_IA32_MC0_CTL..MSR_IA32_MC0_CTL + 0x80).contains(&index)
+    {
+        return cpuid_is_feature_set!(cpuid, 0x1, 0, edx, 7);
+    }
+
+    true
+}
+
 /// Returns the list of serializable MSR indices.
 ///
 /// # Arguments
@@ -486,6 +553,121 @@ mod tests {
         // AMX tile state does not survive a restore without these.
         assert!(msr_should_serialize(MSR_IA32_XFD));
         assert!(msr_should_serialize(MSR_IA32_XFD_ERR));
+    }
+
+    fn cpuid_from_entries(entries: &[(u32, u32, u32, u32, u32, u32)]) -> kvm_bindings::CpuId {
+        let entries = entries
+            .iter()
+            .map(
+                |&(function, index, eax, ebx, ecx, edx)| kvm_bindings::kvm_cpuid_entry2 {
+                    function,
+                    index,
+                    eax,
+                    ebx,
+                    ecx,
+                    edx,
+                    ..Default::default()
+                },
+            )
+            .collect::<Vec<_>>();
+        kvm_bindings::CpuId::from_entries(&entries).unwrap()
+    }
+
+    #[test]
+    fn test_msr_is_announced_by_cpuid_spec_ctrl() {
+        let no_features = cpuid_from_entries(&[(0x7, 0, 0, 0, 0, 0)]);
+        assert!(!msr_is_announced_by_cpuid(
+            MSR_IA32_SPEC_CTRL,
+            &no_features,
+            0
+        ));
+        assert!(!msr_is_announced_by_cpuid(
+            MSR_IA32_PRED_CMD,
+            &no_features,
+            0
+        ));
+
+        for bit in [26, 27, 31] {
+            let cpuid = cpuid_from_entries(&[(0x7, 0, 0, 0, 0, 1 << bit)]);
+            assert!(msr_is_announced_by_cpuid(MSR_IA32_SPEC_CTRL, &cpuid, 0));
+            assert!(msr_is_announced_by_cpuid(MSR_IA32_PRED_CMD, &cpuid, 0));
+        }
+
+        // AMD announces the same features through CPUID.80000008H:EBX.
+        for bit in [14, 15, 24] {
+            let cpuid = cpuid_from_entries(&[(0x8000_0008, 0, 0, 1 << bit, 0, 0)]);
+            assert!(msr_is_announced_by_cpuid(MSR_IA32_SPEC_CTRL, &cpuid, 0));
+        }
+    }
+
+    #[test]
+    fn test_msr_is_announced_by_cpuid_tsx_ctrl() {
+        let arch_capabilities = cpuid_from_entries(&[(0x7, 0, 0, 0, 0, 1 << 29)]);
+        let tsx_ctrl = ArchCapaMSRFlags::TSX_CTRL.bits();
+
+        assert!(!msr_is_announced_by_cpuid(
+            MSR_IA32_TSX_CTRL,
+            &arch_capabilities,
+            0
+        ));
+        assert!(msr_is_announced_by_cpuid(
+            MSR_IA32_TSX_CTRL,
+            &arch_capabilities,
+            tsx_ctrl
+        ));
+
+        // The MSR is not saved when CPUID does not expose ARCH_CAPABILITIES at all.
+        let no_arch_capabilities = cpuid_from_entries(&[(0x7, 0, 0, 0, 0, 0)]);
+        assert!(!msr_is_announced_by_cpuid(
+            MSR_IA32_TSX_CTRL,
+            &no_arch_capabilities,
+            tsx_ctrl
+        ));
+    }
+
+    #[test]
+    fn test_msr_is_announced_by_cpuid_feature_ranges() {
+        let no_features = cpuid_from_entries(&[(0x1, 0, 0, 0, 0, 0)]);
+        for index in [MSR_MTRRcap, 0x200, MSR_IA32_MCG_CAP, MSR_IA32_MC0_CTL] {
+            assert!(!msr_is_announced_by_cpuid(index, &no_features, 0));
+        }
+
+        let mtrr_and_mce = cpuid_from_entries(&[(0x1, 0, 0, 0, 0, (1 << 7) | (1 << 12))]);
+        for index in [MSR_MTRRcap, 0x200, MSR_IA32_MCG_CAP, MSR_IA32_MC0_CTL] {
+            assert!(msr_is_announced_by_cpuid(index, &mtrr_and_mce, 0));
+        }
+
+        // MSRs without a feature dependency stay serializable.
+        assert!(msr_is_announced_by_cpuid(MSR_IA32_TSC, &no_features, 0));
+    }
+
+    #[test]
+    fn test_msr_is_announced_by_cpuid_xstate() {
+        let xsavec = cpuid_from_entries(&[(0xd, 1, 1 << 3, 0, 0, 0)]);
+        assert!(msr_is_announced_by_cpuid(MSR_IA32_XSS, &xsavec, 0));
+        assert!(!msr_is_announced_by_cpuid(MSR_IA32_XFD, &xsavec, 0));
+        assert!(!msr_is_announced_by_cpuid(MSR_IA32_XFD_ERR, &xsavec, 0));
+
+        let xfd = cpuid_from_entries(&[(0xd, 1, 1 << 4, 0, 0, 0)]);
+        assert!(msr_is_announced_by_cpuid(MSR_IA32_XFD, &xfd, 0));
+        assert!(msr_is_announced_by_cpuid(MSR_IA32_XFD_ERR, &xfd, 0));
+    }
+
+    #[test]
+    fn test_msr_is_announced_by_cpuid_virt_ssbd() {
+        let no_features = cpuid_from_entries(&[(0x8000_0008, 0, 0, 0, 0, 0)]);
+        assert!(!msr_is_announced_by_cpuid(
+            MSR_AMD64_VIRT_SPEC_CTRL,
+            &no_features,
+            0
+        ));
+
+        let virt_ssbd = cpuid_from_entries(&[(0x8000_0008, 0, 0, 1 << 25, 0, 0)]);
+        assert!(msr_is_announced_by_cpuid(
+            MSR_AMD64_VIRT_SPEC_CTRL,
+            &virt_ssbd,
+            0
+        ));
     }
 
     #[test]

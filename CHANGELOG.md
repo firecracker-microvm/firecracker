@@ -163,6 +163,11 @@ and this project adheres to
 
 ### Fixed
 
+- [#6534](https://github.com/firecracker-microvm/firecracker/issues/6534): Fixed
+  snapshots saving MSRs that the guest CPUID does not announce. A CPU template
+  that masks a feature now also removes the corresponding MSRs from the saved
+  set, so the snapshot can be restored on a host whose KVM does not support them.
+
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
   jail when their minor number is below 100. The kernel pads such minors with
