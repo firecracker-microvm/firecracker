@@ -12,6 +12,7 @@ from tenacity import Retrying, stop_after_delay, wait_fixed
 
 from framework.guest_stats import MeminfoGuest
 from framework.utils import (
+    get_resident_memory,
     get_stable_rss_mem,
     make_guest_dirty_memory,
     start_fast_page_fault_helper,
@@ -664,8 +665,9 @@ def test_memory_scrub(uvm, method):
     check_guest_dmesg_for_stalls(microvm.ssh)
 
 
+@pytest.mark.parametrize("track_dirty_pages", [True, False])
 @pytest.mark.parametrize("method", ["traditional", "hinting", "reporting"])
-def test_diff_snapshot_after_discard(uvm, method):
+def test_diff_snapshot_after_discard(uvm, method, track_dirty_pages):
     """
     Test that a diff snapshot stores the memory that the balloon discarded.
 
@@ -678,7 +680,9 @@ def test_diff_snapshot_after_discard(uvm, method):
     # Free page reporting and hinting fragment guest memory VMAs
     # making it harder to identify them in the memory monitor.
     microvm.memory_monitor = None
-    microvm.basic_config(vcpu_count=2, mem_size_mib=256, track_dirty_pages=True)
+    microvm.basic_config(
+        vcpu_count=2, mem_size_mib=256, track_dirty_pages=track_dirty_pages
+    )
     microvm.add_net_iface()
 
     microvm.api.balloon.put(
@@ -700,19 +704,24 @@ def test_diff_snapshot_after_discard(uvm, method):
 
     # SIGKILL frees the helper's memory without another write to it, so only
     # the discard changes these pages after the base snapshot.
-    microvm.ssh.check_output(f"kill -s {signal.SIGKILL} {pid}")
+    microvm.ssh.check_output(
+        f"kill -s {signal.SIGKILL} {pid}; tail --pid={pid} -s 0.05 -f /dev/null"
+    )
 
     if method == "traditional":
         microvm.api.balloon.patch(amount_mib=RSS_TEST_BALLOON_SIZE_MIB)
         wait_for_balloon_actual(microvm, RSS_TEST_BALLOON_SIZE_MIB)
     elif method == "hinting":
-        time.sleep(1)
         microvm.api.balloon_hinting_start.patch()
-    elif method == "reporting":
-        # Reporting can take up to 2 seconds to complete
-        time.sleep(2)
 
-    assert rss_before > get_stable_rss_mem(microvm)
+    # The guest hints and reports its free pages in the background. Wait for half
+    # of the helper's memory, so that the snapshots below are taken after discards.
+    for attempt in Retrying(
+        stop=stop_after_delay(10), wait=wait_fixed(0.1), reraise=True
+    ):
+        with attempt:
+            assert get_resident_memory(microvm.ps) < rss_before - 64 * 1024
+    get_stable_rss_mem(microvm)
 
     diff = microvm.snapshot_diff(mem_path="mem_diff", vmstate_path="vmstate_diff")
     full = microvm.snapshot_full(mem_path="mem_full", vmstate_path="vmstate_full")
