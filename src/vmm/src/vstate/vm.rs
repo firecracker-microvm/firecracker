@@ -716,9 +716,10 @@ impl KvmVm {
         self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
     }
 
-    /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty pages it
-    /// covers, then flushes it and, if asked, syncs it. If any of that fails, the pages taken are
-    /// marked dirty again.
+    /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty and
+    /// discarded pages it covers, then flushes it and, if asked, syncs it. A diff writes zeros
+    /// for the pages discarded and not written again. If any of that fails, the pages taken are
+    /// marked dirty and discarded again.
     fn snapshot_memory_to_file<F: MemoryFile>(
         &self,
         file: &mut F,
@@ -733,10 +734,14 @@ impl KvmVm {
             (SnapshotType::Diff, false) => self.resident_pages()?,
             (SnapshotType::Full, false) => DirtyBitmap::new(),
         };
-        let put_back = |_: &CreateSnapshotError| guest_memory.store_dirty_bitmap(&dirty_bitmap);
+        let discarded = guest_memory.take_discarded();
+        let put_back = |_: &CreateSnapshotError| {
+            guest_memory.store_dirty_bitmap(&dirty_bitmap);
+            guest_memory.store_discarded(&discarded);
+        };
 
         match snapshot_type {
-            SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap),
+            SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap, &discarded),
             SnapshotType::Full => guest_memory.dump(file),
         }
         .map_err(Memory)
@@ -1037,6 +1042,51 @@ pub(crate) mod tests {
             vm.snapshot_memory_to_file(&mut file, snapshot_type, true)
                 .unwrap();
             assert!(!is_dirty(), "{snapshot_type:?} succeeded");
+        }
+    }
+
+    #[test]
+    fn test_diff_memory_snapshot_zeroes_discarded_pages() {
+        use std::os::unix::fs::FileExt;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::Bytes;
+
+        let page_size = host_page_size();
+        for track_dirty_pages in [true, false] {
+            let mut vm = setup_vm();
+            let regions = anonymous(
+                &[(GuestAddress(0), 4 * page_size)],
+                track_dirty_pages,
+                HugePageConfig::None,
+            );
+            vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+            vm.guest_memory()
+                .write(&vec![1; 4 * page_size], GuestAddress(0))
+                .unwrap();
+            let mut file = TempFile::new().unwrap().into_file();
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Full, false)
+                .unwrap();
+
+            vm.guest_memory()
+                .discard_range(GuestAddress(page_size as u64), page_size)
+                .unwrap();
+            let mut failing_file = TestMemoryFile {
+                file: TempFile::new().unwrap().into_file(),
+                state: TestMemoryFileState::Fails("write"),
+            };
+            vm.snapshot_memory_to_file(&mut failing_file, SnapshotType::Diff, false)
+                .unwrap_err();
+            file.rewind().unwrap();
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, false)
+                .unwrap();
+
+            let mut memory = vec![0; 4 * page_size];
+            file.read_exact_at(&mut memory, 0).unwrap();
+            let mut expected = vec![1; 4 * page_size];
+            expected[page_size..2 * page_size].fill(0);
+            assert_eq!(memory, expected, "track_dirty_pages: {track_dirty_pages}");
         }
     }
 

@@ -163,6 +163,13 @@ and this project adheres to
 
 ### Fixed
 
+- [#6494](https://github.com/firecracker-microvm/firecracker/issues/6494): Fixed
+  diff snapshots keeping the old contents of guest memory freed by the balloon
+  device (inflation, free page hinting or free page reporting) or by virtio-mem
+  unplug, when merged onto the snapshot they are based on. Diff snapshots now
+  write zeros for the pages freed since the previous snapshot and not written
+  again, with or without `track_dirty_pages`.
+
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
   jail when their minor number is below 100. The kernel pads such minors with
