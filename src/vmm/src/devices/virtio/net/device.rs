@@ -1095,6 +1095,7 @@ pub mod tests {
     use std::mem;
     use std::net::Ipv4Addr;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::str::FromStr;
     use std::time::Duration;
 
@@ -2078,14 +2079,24 @@ pub mod tests {
         assert_eq!(&buf[..1000], &frame[..1000]);
     }
 
+    /// Makes every read and write on the tap fail with EBADF, without closing its fd.
+    fn break_tap_fd(th: &TestHelper) {
+        let opath = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open("/dev/null")
+            .unwrap();
+        // SAFETY: both fds are valid and dup2 keeps the tap's fd number open.
+        let ret = unsafe { libc::dup2(opath.as_raw_fd(), th.net.lock().unwrap().tap.as_raw_fd()) };
+        assert_ne!(ret, -1);
+    }
+
     #[test]
     fn test_tx_tap_failure() {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
-        // force the next write to the tap to return an error by simply closing the fd
-        // SAFETY: its a valid fd
-        unsafe { libc::close(th.net.lock().unwrap().tap.as_raw_fd()) };
+        break_tap_fd(&th);
 
         let desc_list = [(0, 1000, 0)];
         th.add_desc_chain(NetQueue::Tx, 0, &desc_list);
@@ -2102,9 +2113,6 @@ pub mod tests {
                 .has_pending_interrupt(VirtioInterruptType::Queue(TX_INDEX as u16))
         );
         th.txq.check_used_elem(0, 0, 0);
-
-        // dropping th would double close the tap fd, so leak it
-        std::mem::forget(th);
     }
 
     #[test]
@@ -2300,9 +2308,7 @@ pub mod tests {
         let mem = single_region_mem(2 * MAX_BUFFER_SIZE);
         let mut th = TestHelper::get_default(&mem);
         th.activate_net();
-        // force the next write to the tap to return an error by simply closing the fd
-        // SAFETY: its a valid fd
-        unsafe { libc::close(th.net.lock().unwrap().tap.as_raw_fd()) };
+        break_tap_fd(&th);
 
         // The RX queue is empty and there is a deferred frame.
         th.net().rx_buffer.used_descriptors = 1;
@@ -2323,9 +2329,6 @@ pub mod tests {
         );
         th.simulate_event(NetEvent::Tap);
         assert_eq!(th.net().metrics.tap_read_fails.count(), 1);
-
-        // dropping th would double close the tap fd, so leak it
-        std::mem::forget(th);
     }
 
     #[test]
