@@ -1644,6 +1644,45 @@
         "filter": [
             {
                 "syscall": "ioctl",
+                "comment": "Map or unmap VFIO BARs for DMA on PCI configuration writes",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15221,
+                        "comment": "VFIO_DEVICE_FEATURE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Map or unmap VFIO BARs for DMA on PCI configuration writes",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15238,
+                        "comment": "IOMMU_IOAS_UNMAP"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Map or unmap VFIO BARs for DMA on PCI configuration writes",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15247,
+                        "comment": "IOMMU_IOAS_MAP_FILE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
                 "comment": "Virtual SMMUv3 over IOMMUFD",
                 "args": [
                     {
