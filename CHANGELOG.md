@@ -168,6 +168,10 @@ and this project adheres to
   `snapshot-editor edit-vmstate remove-regs` now stay out of later snapshots
   too. See
   [Where can I resume my snapshots?](docs/snapshotting/snapshot-support.md#where-can-i-resume-my-snapshots).
+- [#6497](https://github.com/firecracker-microvm/firecracker/pull/6497): The
+  default seccomp filter for the `blk_worker` thread now constrains the `futex`
+  operations to the same ones already allowed for the `vmm`, `vcpu` and `api`
+  threads, instead of allowing any `futex` operation.
 
 ### Deprecated
 
