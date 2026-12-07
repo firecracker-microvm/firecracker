@@ -179,6 +179,13 @@ and this project adheres to
 
 ### Fixed
 
+- [#XXXX](https://github.com/firecracker-microvm/firecracker/pull/XXXX): Fixed
+  virtio-mem not returning the memory of a wholly unplugged slot to the host
+  when guest memory is backed by a memfd (with a memory backend or a vhost-user
+  device) on host kernels before 5.10.250 and 6.1.150. These kernels refuse to
+  free a mapping that is not writable, and Firecracker protected the slot
+  before discarding it.
+
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
   jail when their minor number is below 100. The kernel pads such minors with

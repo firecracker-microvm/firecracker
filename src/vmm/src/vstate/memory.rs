@@ -685,19 +685,21 @@ impl GuestRegionMmapExt {
         })
     }
 
-    /// (un)plug a slot from an Hotpluggable memory region
+    /// (un)plug a slot from an Hotpluggable memory region. When the slot is unplugged, `discard`
+    /// runs once it is out of KVM and before it is protected.
     pub(crate) fn update_slot(
         &self,
         vm: &KvmVm,
         mem_slot: &GuestMemorySlot<'_>,
         plug: bool,
+        discard: impl FnOnce(),
     ) -> Result<(), VmError> {
         // This function can only be called on hotpluggable regions!
         assert!(self.region_type == GuestRegionType::Hotpluggable);
 
-        let mut bitmap_guard = self.plugged.lock().unwrap();
+        // `discard` reads the bitmap, so the lock is not held across it.
         let idx = (mem_slot.slot - self.slot_from) as usize;
-        if bitmap_guard[idx] == plug {
+        if self.plugged.lock().unwrap()[idx] == plug {
             return Ok(());
         }
 
@@ -713,20 +715,22 @@ impl GuestRegionMmapExt {
                     .expect("cannot roll back the virtio-mem slot protection");
                 return Err(err);
             }
-            bitmap_guard.set(idx, true);
         } else {
             // to remove it we need to pass a size of zero
             let mut removed_region = kvm_region;
             removed_region.memory_size = 0;
             vm.set_user_memory_region(removed_region)?;
+            // Linux before 5.10.250 and 6.1.150 fails MADV_REMOVE with EACCES on a mapping that
+            // is not writable, so the memory is discarded before it is protected.
+            discard();
             // make it protected _after_ removing it from KVM
             if let Err(err) = mem_slot.protect(true) {
                 vm.set_user_memory_region(kvm_region)
                     .expect("cannot roll back the virtio-mem slot in KVM");
                 return Err(err.into());
             }
-            bitmap_guard.set(idx, false);
         }
+        self.plugged.lock().unwrap().set(idx, plug);
         Ok(())
     }
 

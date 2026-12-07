@@ -512,9 +512,11 @@ impl VirtioMem {
     }
 
     /// Applies the request to a single KVM slot: updates KVM first and, only if that succeeds,
-    /// commits the block state for the blocks the request touches and (when unplugging) discards
-    /// them. Committing after the KVM update keeps the block state consistent with KVM on a partial
-    /// failure, and a block is never discarded before it is committed as unplugged.
+    /// discards the blocks the request touches (when unplugging) and commits their block state.
+    /// Committing after the KVM update keeps the block state consistent with KVM on a partial
+    /// failure, and a block is never discarded while its KVM update can still fail. A slot that
+    /// leaves KVM is discarded before it is protected: if protecting it fails, its blocks stay
+    /// plugged, with contents that the driver gave up when it asked to unplug them.
     ///
     /// Returns `true` if the slot's discard failed. That is not fatal and is not reported to the
     /// driver; the caller aggregates it into a single metric per request.
@@ -542,9 +544,28 @@ impl VirtioMem {
             .iter()
             .find(|r| r.region_type == GuestRegionType::Hotpluggable)
             .expect("there should be one and only one hotpluggable region");
+        let addr = GuestAddress(self.config.addr + touched.start as u64 * self.config.block_size);
+        let len = self
+            .nb_blocks_to_len(touched.len())
+            .expect("touched.len() is bounded by a single KVM slot's block count");
+        let discard = || {
+            self.guest_memory()
+                .discard_range(addr, len)
+                .inspect_err(|err| error!("virtio-mem: Failed to discard memory range: {}", err))
+                .is_err()
+        };
+        let mut discard_failed = false;
         hp_region
-            .update_slot(&self.vm, &hp_region.mem_slot(slot_num), keep_plugged)
+            .update_slot(
+                &self.vm,
+                &hp_region.mem_slot(slot_num),
+                keep_plugged,
+                || discard_failed = discard(),
+            )
             .map_err(VirtioMemError::UpdateKvmSlot)?;
+        if !plug && keep_plugged {
+            discard_failed = discard();
+        }
 
         let plugged_before = self.plugged_blocks[touched.clone()].count_ones();
         self.plugged_blocks[touched.clone()].fill(plug);
@@ -558,19 +579,7 @@ impl VirtioMem {
                 .expect("plugged_after is bounded by a single KVM slot's block count"),
         );
 
-        if !plug {
-            let addr =
-                GuestAddress(self.config.addr + touched.start as u64 * self.config.block_size);
-            if let Err(err) = self.guest_memory().discard_range(
-                addr,
-                self.nb_blocks_to_len(touched.len())
-                    .expect("touched.len() is bounded by a single KVM slot's block count"),
-            ) {
-                error!("virtio-mem: Failed to discard memory range: {}", err);
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(discard_failed)
     }
 
     /// Plugs/unplugs the given range, one KVM slot at a time.
@@ -1282,6 +1291,43 @@ mod tests {
             .unchecked_block_range(&RequestedRange { addr, nb_blocks: 2 });
         assert!(th.device().plugged_blocks[block_range.start]);
         assert!(!th.device().plugged_blocks[block_range.start + 1]);
+    }
+
+    #[test]
+    fn test_unplugged_slot_is_writable_when_discarded() {
+        use std::os::fd::AsRawFd;
+
+        let mem_dev = default_virtio_mem();
+        let guest_mem = mem_dev.vm.guest_memory().clone();
+        let mut th = test_helper(mem_dev, &guest_mem);
+        th.device().update_requested_size(1024).unwrap();
+        let addr = th.device().guest_address();
+        let resp = emulate_request(
+            &mut th,
+            &guest_mem,
+            Request::Plug(RequestedRange { addr, nb_blocks: 1 }),
+        );
+        assert!(resp.is_ack());
+
+        let hp_region = guest_mem
+            .iter()
+            .find(|r| r.region_type == GuestRegionType::Hotpluggable)
+            .unwrap();
+        let (slot, _) = hp_region.slots_intersecting_range(addr, 1).next().unwrap();
+        // A read from a file into memory that is not writable fails, where a write through a
+        // pointer would kill the test.
+        let zeros = std::fs::File::open("/dev/zero").unwrap();
+        let host_addr = guest_mem.get_host_address(addr).unwrap();
+        // SAFETY: the kernel checks the destination, and fails the read if it is not writable.
+        let writable = || unsafe { libc::read(zeros.as_raw_fd(), host_addr.cast(), 1) == 1 };
+        let mut writable_at_discard = false;
+        hp_region
+            .update_slot(&th.device().vm, &slot, false, || {
+                writable_at_discard = writable()
+            })
+            .unwrap();
+        assert!(writable_at_discard);
+        assert!(!writable());
     }
 
     #[test]
