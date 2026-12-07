@@ -1,6 +1,6 @@
 # Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Helpers that wait for a process, port or socket to be ready."""
+"""Helpers that wait for a process, port, socket or device to be ready or gone."""
 
 import uuid
 
@@ -91,3 +91,28 @@ def kill_and_wait_on_guest(vm, process_name, timeout=5.0):
         with attempt:
             exit_code, _, _ = vm.ssh.run(f"pgrep {process_name}")
             assert exit_code == 1, f"{process_name} is still running on guest"
+
+
+def attached_devices(vm):
+    """Return the IDs of the hot-pluggable devices Firecracker has attached."""
+    config = vm.api.vm_config.get().json()
+    return (
+        {drive["drive_id"] for drive in config["drives"]}
+        | {pmem["id"] for pmem in config["pmem"]}
+        | {iface["iface_id"] for iface in config["network-interfaces"]}
+        | {device["id"] for device in config["device-passthrough"]}
+    )
+
+
+def wait_for_device_unplug(vm, device_id, timeout=30.0):
+    """Wait for Firecracker to detach a device, once the guest has removed it.
+
+    The guest's pciehp driver waits 5 seconds before it removes a device, and
+    a guest on a busy host can take several times that to do the rest.
+    """
+    for attempt in Retrying(
+        wait=wait_fixed(0.5), stop=stop_after_delay(timeout), reraise=True
+    ):
+        with attempt:
+            attached = attached_devices(vm)
+            assert device_id not in attached, f"{device_id} still attached: {attached}"
