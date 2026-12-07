@@ -413,6 +413,8 @@ impl Balloon {
                             MAX_PAGES_IN_DESC
                         );
 
+                        queue.add_used(head.index, 0)?;
+                        needs_interrupt = true;
                         // Skip descriptor.
                         continue;
                     }
@@ -1377,6 +1379,26 @@ pub(crate) mod tests {
 
             invoke_handler_for_queue_event(&mut balloon, INFLATE_INDEX);
             check_request_completion(&infq, 1);
+
+            // Check that the page was not zeroed.
+            for i in 0..0x1000 {
+                assert_eq!(mem.read_obj::<u8>(GuestAddress((1 << 12) + i)).unwrap(), 1);
+            }
+        }
+
+        // Invalid case: descriptor has more than 'MAX_PAGES_IN_DESC' pfns.
+        {
+            mem.write_obj::<u32>(0x1, GuestAddress(page_addr)).unwrap();
+            set_request(
+                &infq,
+                2,
+                page_addr,
+                u32::try_from((MAX_PAGES_IN_DESC + 1) * SIZE_OF_U32).unwrap(),
+                VIRTQ_DESC_F_NEXT,
+            );
+
+            invoke_handler_for_queue_event(&mut balloon, INFLATE_INDEX);
+            check_request_completion(&infq, 2);
 
             // Check that the page was not zeroed.
             for i in 0..0x1000 {
