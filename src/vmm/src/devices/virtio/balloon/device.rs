@@ -425,16 +425,20 @@ impl Balloon {
                         break;
                     }
 
+                    let desc_start_idx = pfn_buffer_idx;
                     // This is safe, `len` was validated above.
                     for index in (0..len).step_by(SIZE_OF_U32) {
-                        let addr = head
+                        let Some(page_frame_number) = head
                             .addr
                             .checked_add(index as u64)
-                            .ok_or(BalloonError::MalformedDescriptor)?;
-
-                        let page_frame_number = mem
-                            .read_obj::<u32>(addr)
-                            .map_err(|_| BalloonError::MalformedDescriptor)?;
+                            .and_then(|addr| mem.read_obj::<u32>(addr).ok())
+                        else {
+                            error!("Inflate descriptor has unreadable pfn array, skipping.");
+                            // Drop the pfns already read from this descriptor, so that none of its
+                            // pages are discarded.
+                            pfn_buffer_idx = desc_start_idx;
+                            break;
+                        };
 
                         self.pfn_buffer[pfn_buffer_idx] = page_frame_number;
                         pfn_buffer_idx += 1;
@@ -1033,6 +1037,7 @@ impl VirtioDevice for Balloon {
 #[cfg(test)]
 pub(crate) mod tests {
     use itertools::iproduct;
+    use vm_memory::GuestMemoryBackend;
 
     use super::super::BALLOON_CONFIG_SPACE_SIZE;
     use super::*;
@@ -1404,6 +1409,50 @@ pub(crate) mod tests {
             for i in 0..0x1000 {
                 assert_eq!(mem.read_obj::<u8>(GuestAddress((1 << 12) + i)).unwrap(), 1);
             }
+        }
+    }
+
+    #[test]
+    fn test_inflate_unreadable_pfn_array() {
+        let mut balloon = Balloon::new(0, true, 0, false, false).unwrap();
+        let mem = default_mem();
+        let interrupt = default_interrupt();
+        let infq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        balloon.set_queue(INFLATE_INDEX, infq.create_queue());
+        balloon.set_queue(DEFLATE_INDEX, infq.create_queue());
+        balloon.activate(mem.clone(), interrupt).unwrap();
+
+        // Fill the second and third pages with non-zero bytes.
+        for i in 0..0x2000 {
+            mem.write_obj::<u8>(1, GuestAddress((1 << 12) + i)).unwrap();
+        }
+
+        // A valid request for the second page. Its pfn array is placed past the queue, which
+        // starts at address 0, so that adding the second request does not overwrite it.
+        let page_addr = 0x800;
+        mem.write_obj::<u32>(0x1, GuestAddress(page_addr)).unwrap();
+        set_request(&infq, 0, page_addr, SIZE_OF_U32.try_into().unwrap(), 0);
+
+        // A request whose pfn array starts at the last u32 of guest memory: the first pfn (the
+        // third page) is readable, the second is not.
+        let bad_addr = mem.last_addr().raw_value() - 3;
+        mem.write_obj::<u32>(0x2, GuestAddress(bad_addr)).unwrap();
+        set_request(
+            &infq,
+            1,
+            bad_addr,
+            2 * u32::try_from(SIZE_OF_U32).unwrap(),
+            0,
+        );
+
+        invoke_handler_for_queue_event(&mut balloon, INFLATE_INDEX);
+        check_request_completion(&infq, 1);
+        assert_eq!(infq.used.ring[0].get().id, 0);
+
+        // Check that the second page was zeroed, but not the third.
+        for i in 0..0x1000 {
+            assert_eq!(mem.read_obj::<u8>(GuestAddress((1 << 12) + i)).unwrap(), 0);
+            assert_eq!(mem.read_obj::<u8>(GuestAddress((2 << 12) + i)).unwrap(), 1);
         }
     }
 
