@@ -404,18 +404,14 @@ impl Balloon {
                 let max_len = MAX_PAGES_IN_DESC * SIZE_OF_U32;
                 valid_descs_found = true;
 
-                if !head.is_write_only() && len.is_multiple_of(SIZE_OF_U32) {
-                    // Check descriptor pfn count.
-                    if len > max_len {
-                        error!(
-                            "Inflate descriptor has bogus page count {} > {}, skipping.",
-                            len / SIZE_OF_U32,
-                            MAX_PAGES_IN_DESC
-                        );
-
-                        // Skip descriptor.
-                        continue;
-                    }
+                // Check descriptor pfn count.
+                if len > max_len {
+                    error!(
+                        "Inflate descriptor has bogus page count {} > {}, skipping.",
+                        len / SIZE_OF_U32,
+                        MAX_PAGES_IN_DESC
+                    );
+                } else if !head.is_write_only() && len.is_multiple_of(SIZE_OF_U32) {
                     // Break loop if `pfn_buffer` will be overrun by adding all pfns from current
                     // desc.
                     if MAX_PAGE_COMPACT_BUFFER - pfn_buffer_idx < len / SIZE_OF_U32 {
@@ -1377,6 +1373,26 @@ pub(crate) mod tests {
 
             invoke_handler_for_queue_event(&mut balloon, INFLATE_INDEX);
             check_request_completion(&infq, 1);
+
+            // Check that the page was not zeroed.
+            for i in 0..0x1000 {
+                assert_eq!(mem.read_obj::<u8>(GuestAddress((1 << 12) + i)).unwrap(), 1);
+            }
+        }
+
+        // Invalid case: descriptor has more than 'MAX_PAGES_IN_DESC' pfns.
+        {
+            mem.write_obj::<u32>(0x1, GuestAddress(page_addr)).unwrap();
+            set_request(
+                &infq,
+                2,
+                page_addr,
+                u32::try_from((MAX_PAGES_IN_DESC + 1) * SIZE_OF_U32).unwrap(),
+                VIRTQ_DESC_F_NEXT,
+            );
+
+            invoke_handler_for_queue_event(&mut balloon, INFLATE_INDEX);
+            check_request_completion(&infq, 2);
 
             // Check that the page was not zeroed.
             for i in 0..0x1000 {
