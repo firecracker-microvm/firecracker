@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Basic tests scenarios for snapshot save/restore."""
 
+# Disable pylint C0302: Too many lines in module
+# pylint: disable=C0302
 import dataclasses
 import filecmp
 import hashlib
@@ -700,14 +702,24 @@ def test_vmgenid(uvm, microvm_factory, snapshot_type):
 @pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 def test_physical_counter_reset_aarch64(uvm_configured):
     """
-    Test that the CNTPCT_EL0 register is reset on VM boot.
-    We assume the smallest VM will not consume more than
-    some MAX_VALUE cycles to be created and snapshotted.
-    The MAX_VALUE is selected by doing a manual run of this test and
-    seeing what the actual counter value is. The assumption here is that
-    if resetting will not occur the guest counter value will be huge as it
-    will be a copy of host value. The host value in its turn will be huge because
-    it will include host OS boot + CI prep + other CI tests ...
+    Test that the guest's physical counter (CNTPCT_EL0) is reset on VM boot.
+
+    An arm64 host has one counter, which ticks at a fixed rate from the moment
+    the host powers on. A guest can read it in two ways:
+
+    - As the virtual counter. KVM restarts it from zero when it creates the
+      vCPUs, so it tells how long the VM has existed.
+    - As the physical counter. Unless the VMM restarts it, the guest reads the
+      host's value and learns how long the host has been up. Firecracker
+      restarts it from zero right after creating the vCPUs.
+
+    A snapshot holds both. The test boots a VM, snapshots it and checks that:
+
+    - The physical counter is not meaningfully ahead of the virtual one.
+      Restarted a moment after the virtual one, it is slightly behind. If
+      Firecracker does not restart it, it is ahead by the uptime of the host.
+    - Both are below a limit that the host's counter is likely well past, to
+      make sure that the guest is not somehow reading the host's counter.
     """
     vm = uvm_configured
     vm.add_net_iface()
@@ -717,11 +729,21 @@ def test_physical_counter_reset_aarch64(uvm_configured):
     vm.kill()
     snap_editor = host.get_binary("snapshot-editor")
 
-    cntpct_el0 = hex(0x603000000013DF01)
-    # If a CPU runs at 3GHz, it will have a counter value of 8_000_000_000
-    # in 2.66 seconds. The host surely will run for more than 2.66 seconds before
-    # executing this test.
-    max_value = 8_000_000_000
+    # The IDs KVM gives the two counters: KVM_REG_ARM_PTIMER_CNT for the
+    # physical one and KVM_REG_ARM_TIMER_CNT for the virtual one.
+    physical_id = hex(0x603000000013DF01)
+    virtual_id = hex(0x603000000013DF1A)
+    # About 100 seconds if the counter ticks every nanosecond, more if it ticks
+    # slower. A VM is snapshotted seconds after it boots, while the host has
+    # likely been up for longer than that by the time this test runs.
+    max_ticks = 100_000_000_000
+    # The snapshot saves the counters one register read at a time, in an order
+    # that is not fixed across kernel versions. If the virtual one is read
+    # first, the physical one is ahead by the gap between the two reads minus
+    # the boot-time reset gap. A second at a 1 GHz counter covers that, while
+    # an unreset physical counter is ahead by the host's uptime, which is far
+    # more.
+    read_gap_ticks = 1_000_000_000
 
     cmd = [
         str(snap_editor),
@@ -732,20 +754,22 @@ def test_physical_counter_reset_aarch64(uvm_configured):
     ]
     _, stdout, _ = utils.check_output(cmd)
 
-    # The output will look like this:
+    # The output lists every register of every vCPU as an ID and a value:
     # kvm_mp_state: 0x0
     # mpidr: 0x80000000
-    # 0x6030000000100000 0x0000000e0
-    # 0x6030000000100002 0xffff00fe33c0
+    # 0x6030000000100000 0x00000000000000e0
+    # 0x6030000000100002 0x0000ffff00fe33c0
+    counters = {}
     for line in stdout.splitlines():
         parts = line.split()
-        if len(parts) == 2:
-            reg_id, reg_value = parts
-            if reg_id == cntpct_el0:
-                assert int(reg_value, 16) < max_value
-                break
-    else:
-        raise RuntimeError("Did not find CNTPCT_EL0 register in snapshot")
+        # Keep the first vCPU's values: the vCPUs are saved one after the
+        # other, so counters of different vCPUs are not read at the same time.
+        if len(parts) == 2 and parts[0] in (physical_id, virtual_id):
+            counters.setdefault(parts[0], int(parts[1], 16))
+    assert counters.keys() == {physical_id, virtual_id}, "counters not in snapshot"
+
+    assert counters[physical_id] <= counters[virtual_id] + read_gap_ticks
+    assert counters[virtual_id] < max_ticks
 
 
 @pin_guest_kernel(GUEST_KERNEL_DEFAULT)
