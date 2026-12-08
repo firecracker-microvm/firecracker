@@ -179,6 +179,11 @@ and this project adheres to
 
 ### Fixed
 
+- [#6546](https://github.com/firecracker-microvm/firecracker/issues/6546): Fixed
+  the balloon device not returning rejected inflate descriptors to the guest,
+  and aborting the whole inflate batch when a page frame number array was
+  unreadable.
+
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
   jail when their minor number is below 100. The kernel pads such minors with
