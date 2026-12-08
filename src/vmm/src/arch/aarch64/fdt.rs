@@ -99,7 +99,7 @@ pub fn create_fdt(
     // containing description of the interrupt controller for this VM.
     fdt_writer.property_u32("interrupt-parent", GIC_PHANDLE)?;
     create_cpu_nodes(&mut fdt_writer, &vcpu_mpidr)?;
-    create_memory_node(&mut fdt_writer, guest_mem)?;
+    create_memory_nodes(&mut fdt_writer, guest_mem)?;
     create_chosen_node(&mut fdt_writer, cmdline, initrd)?;
     create_gic_node(&mut fdt_writer, gic_device)?;
     create_timer_node(&mut fdt_writer)?;
@@ -228,7 +228,7 @@ fn create_cpu_nodes(fdt: &mut FdtWriter, vcpu_mpidr: &[u64]) -> Result<(), FdtEr
     Ok(())
 }
 
-fn create_memory_node(fdt: &mut FdtWriter, guest_mem: &GuestMemoryMmap) -> Result<(), FdtError> {
+fn create_memory_nodes(fdt: &mut FdtWriter, guest_mem: &GuestMemoryMmap) -> Result<(), FdtError> {
     // See https://github.com/torvalds/linux/blob/master/Documentation/devicetree/booting-without-of.txt#L960
     // for an explanation of this.
 
@@ -241,29 +241,41 @@ fn create_memory_node(fdt: &mut FdtWriter, guest_mem: &GuestMemoryMmap) -> Resul
     // remap, kernel drivers cannot get virtual addresses to read data from device memory. Leaving
     // this memory region out allows Linux kernel modules to remap and thus read this region.
 
-    // Pick the first (and only) memory region
-    let dram_region = guest_mem
+    let ranges: Vec<_> = guest_mem
         .iter()
-        .find(|region| region.region_type == GuestRegionType::Dram)
-        .unwrap();
-    // Find the start of memory after the system memory region
-    let start_addr = dram_region
-        .start_addr()
-        .unchecked_add(super::layout::SYSTEM_MEM_SIZE);
-    // Size of the memory is the region size minus the system memory size
-    let mem_size = dram_region
-        .len()
-        .checked_sub(super::layout::SYSTEM_MEM_SIZE)
-        .ok_or_else(|| {
-            FdtError::GuestMemoryTooSmall(dram_region.len(), super::layout::SYSTEM_MEM_SIZE)
-        })?;
-
-    let mem_reg_prop = &[start_addr.raw_value(), mem_size];
-    let mem = fdt.begin_node("memory@ram")?;
-    fdt.property_string("device_type", "memory")?;
-    fdt.property_array_u64("reg", mem_reg_prop)?;
-    fdt.end_node(mem)?;
-
+        .filter(|region| region.region_type == GuestRegionType::Dram)
+        .map(|region| {
+            (
+                region.start_addr(),
+                usize::try_from(region.len()).expect("mapped RAM fits usize"),
+            )
+        })
+        .collect();
+    let reserved_end = super::layout::DRAM_MEM_START + super::layout::SYSTEM_MEM_SIZE;
+    let mut count = 0;
+    for &(base, size) in &ranges {
+        let end = base.raw_value() + size as u64;
+        let start = base.raw_value().max(reserved_end);
+        if end <= start {
+            continue;
+        }
+        let name = if ranges.len() == 1 {
+            "memory@ram".to_string()
+        } else {
+            format!("memory@{start:x}")
+        };
+        let mem = fdt.begin_node(&name)?;
+        fdt.property_string("device_type", "memory")?;
+        fdt.property_array_u64("reg", &[start, end - start])?;
+        fdt.end_node(mem)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(FdtError::GuestMemoryTooSmall(
+            ranges.iter().map(|&(_, size)| size as u64).sum(),
+            super::layout::SYSTEM_MEM_SIZE,
+        ));
+    }
     Ok(())
 }
 
@@ -639,12 +651,55 @@ mod tests {
     use crate::vstate::memory::GuestAddress;
     use crate::{EventManager, Kvm};
 
+    fn cells(node: &device_tree::Node, name: &str) -> Vec<u32> {
+        node.props
+            .iter()
+            .find(|(key, _)| key == name)
+            .unwrap()
+            .1
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|cell| u32::from_be_bytes(*cell))
+            .collect()
+    }
+
+    fn fragmented_memory() -> GuestMemoryMmap {
+        let regions = crate::vstate::memory::anonymous(
+            &[
+                (GuestAddress(super::super::layout::DRAM_MEM_START), 16 << 20),
+                (
+                    GuestAddress(super::super::layout::DRAM_MEM_START + (32 << 20)),
+                    16 << 20,
+                ),
+            ],
+            false,
+            crate::vmm_config::machine_config::HugePageConfig::None,
+        )
+        .unwrap();
+        crate::vstate::memory::test_utils::into_region_ext(regions)
+    }
+
+    #[test]
+    fn test_memory_fdt_preserves_all_ram_fragments_without_numa() {
+        let mut writer = FdtWriter::new().unwrap();
+        let root = writer.begin_node("").unwrap();
+        create_memory_nodes(&mut writer, &fragmented_memory()).unwrap();
+        writer.end_node(root).unwrap();
+        let tree = device_tree::DeviceTree::load(&writer.finish().unwrap()).unwrap();
+        assert_eq!(tree.root.children.len(), 2);
+        assert_eq!(
+            cells(&tree.root.children[1], "reg"),
+            [0, 0x8200_0000, 0, 16 << 20]
+        );
+    }
+
     #[test]
     fn test_memory_node_rejects_guest_smaller_than_system_mem() {
         let mem = arch_mem(u64_to_usize(crate::arch::aarch64::layout::SYSTEM_MEM_SIZE) - 0x1000);
         let mut fdt = FdtWriter::new().unwrap();
         assert!(matches!(
-            create_memory_node(&mut fdt, &mem),
+            create_memory_nodes(&mut fdt, &mem),
             Err(FdtError::GuestMemoryTooSmall(..))
         ));
     }
