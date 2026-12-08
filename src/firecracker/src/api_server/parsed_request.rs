@@ -8,6 +8,7 @@ use serde::ser::Serialize;
 use serde_json::Value;
 use vmm::devices::virtio::device::VirtioDeviceType;
 use vmm::logger::{Level, error_unrestricted, info_unrestricted, log_enabled};
+use vmm::mmds::data_store::MmdsDatastoreError;
 use vmm::rpc_interface::{VmmAction, VmmActionError, VmmData};
 
 use super::ApiServer;
@@ -232,6 +233,17 @@ impl ParsedRequest {
                             vmm_action_error
                         );
                         Response::new(Version::Http11, StatusCode::PayloadTooLarge)
+                    }
+                    VmmActionError::Mmds(MmdsDatastoreError::GetDisabled) => {
+                        error_unrestricted!(
+                            "Received Error. Status code: 405 Method Not Allowed. Message: {}",
+                            vmm_action_error
+                        );
+                        let mut response =
+                            Response::new(Version::Http11, StatusCode::MethodNotAllowed);
+                        response.allow_method(Method::Put);
+                        response.allow_method(Method::Patch);
+                        response
                     }
                     _ => {
                         error_unrestricted!(
@@ -681,6 +693,12 @@ pub mod tests {
 
         let expected_response = http_response(&json, 400);
         assert_eq!(buf.into_inner(), expected_response.as_bytes());
+
+        let response = ParsedRequest::convert_to_response(&Err(VmmActionError::Mmds(
+            MmdsDatastoreError::GetDisabled,
+        )));
+        assert_eq!(response.status(), StatusCode::MethodNotAllowed);
+        assert_eq!(response.allow(), vec![Method::Put, Method::Patch]);
     }
 
     #[test]

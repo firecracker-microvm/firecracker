@@ -274,6 +274,13 @@ pub enum VmmData {
     HintingStatus(HintingStatus),
 }
 
+fn mmds_get_data(mmds: MutexGuard<'_, Mmds>) -> Result<VmmData, VmmActionError> {
+    if !mmds.is_host_get_enabled() {
+        return Err(VmmActionError::Mmds(MmdsDatastoreError::GetDisabled));
+    }
+    Ok(VmmData::MmdsValue(mmds.data_store_value()))
+}
+
 fn mmds_patch_data(
     mut mmds: MutexGuard<'_, Mmds>,
     value: serde_json::Value,
@@ -487,12 +494,11 @@ impl<'a> PrebootApiController<'a> {
                 );
                 Ok(VmmData::FullVmConfig((&*self.vm_resources).into()))
             }
-            GetMMDS => Ok(VmmData::MmdsValue(
+            GetMMDS => mmds_get_data(
                 self.vm_resources
                     .locked_mmds_or_default()
-                    .map_err(VmmActionError::MmdsConfig)?
-                    .data_store_value(),
-            )),
+                    .map_err(VmmActionError::MmdsConfig)?,
+            ),
             GetVmMachineConfig => Ok(VmmData::MachineConfiguration(
                 self.vm_resources.machine_config.clone(),
             )),
@@ -820,16 +826,15 @@ impl RuntimeApiController {
                 .memory_hotplug_status()
                 .map(VmmData::VirtioMemStatus)
                 .map_err(VmmActionError::InternalVmm),
-            GetMMDS => Ok(VmmData::MmdsValue(
+            GetMMDS => mmds_get_data(
                 self.vmm
                     .lock()
                     .expect("Poisoned lock")
                     .get_mmds()
                     .ok_or(VmmActionError::Mmds(MmdsDatastoreError::NotInitialized))?
                     .lock()
-                    .expect("Poisoned lock")
-                    .data_store_value(),
-            )),
+                    .expect("Poisoned lock"),
+            ),
             GetVmMachineConfig => Ok(VmmData::MachineConfiguration(
                 self.vmm
                     .lock()
@@ -1240,6 +1245,27 @@ mod tests {
     }
 
     #[test]
+    fn test_preboot_get_mmds_disabled() {
+        let mut mmds = Mmds::default();
+        mmds.put_data(serde_json::json!({"foo": "bar"})).unwrap();
+        mmds.disable_host_get();
+        let mmds = Arc::new(Mutex::new(mmds));
+
+        assert!(matches!(
+            preboot_request_with_mmds(VmmAction::GetMMDS, mmds.clone()),
+            Err(VmmActionError::Mmds(MmdsDatastoreError::GetDisabled))
+        ));
+        // The guest can still read the data store.
+        assert_eq!(
+            mmds.lock()
+                .unwrap()
+                .get_value("/foo".to_string(), data_store::OutputFormat::Json)
+                .unwrap(),
+            "\"bar\""
+        );
+    }
+
+    #[test]
     fn test_preboot_put_mmds() {
         let mmds = Arc::new(Mutex::new(Mmds::default()));
 
@@ -1460,6 +1486,7 @@ mod tests {
                 version: MmdsVersion::default(),
                 network_interfaces: Vec::new(),
                 imds_compat: false,
+                disable_host_get: false,
             },
         )));
         check_unsupported(runtime_request(VmmAction::UpdateMachineConfiguration(

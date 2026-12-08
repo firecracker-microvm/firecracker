@@ -144,6 +144,7 @@ specification:
 |                           | version                  |    O     |       O        |      O       |        O         |   **R**    |      O       |     O      |      O      |     O      |       O        |
 |                           | ipv4_address             |    O     |       O        |      O       |        O         |   **R**    |      O       |     O      |      O      |     O      |       O        |
 |                           | imds_compat              |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
+|                           | disable_host_get         |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |       O        |
 | `MmdsContentsObject`      | (any)                    |    O     |       O        |      O       |        O         |   **R**    |      O       |     O      |      O      |     O      |       O        |
 | `NetworkInterface`        | guest_mac                |    O     |       O        |      O       |        O         |   **R**    |      O       |     O      |      O      |     O      |       O        |
 |                           | host_dev_name            |    O     |       O        |      O       |        O         |   **R**    |      O       |     O      |      O      |     O      |       O        |

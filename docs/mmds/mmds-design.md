@@ -48,7 +48,8 @@ configurable and defaults to 51200 bytes. When increasing this limit, one must
 take into consideration that storing and retrieving large amount of data may
 induce bottlenecks for the HTTP REST API processing, which is based on
 `micro-http` crate. MMDS contents can be retrieved using the Firecracker API,
-via a `GET` request to the `/mmds` resource.
+via a `GET` request to the `/mmds` resource, unless `disable_host_get` is set in
+the MMDS configuration.
 
 ## The data store
 
@@ -62,7 +63,8 @@ can be retrieved using the Firecracker API server from host and using the
 embedded MMDS HTTP/TCP/IPv4 network stack from guest. MMDS data store is upper
 bounded to the value of the `--mmds-size-limit` command line parameter. If left
 unconfigured, it will default to the value of `--http-api-max-payload-size`,
-which is 51200 bytes by default.
+which is 51200 bytes by default. Retrieving the data store contents from host
+can be disabled by setting `disable_host_get` in the MMDS configuration.
 
 ## Dumbo
 
