@@ -12,7 +12,11 @@ use super::persist::{DeviceStates, MmdsState, VirtioDeviceState};
 use crate::EventManager;
 use crate::device_manager::DevicePersistError;
 use crate::devices::pci::PciSegment;
+#[cfg(target_arch = "x86_64")]
+use crate::devices::pci::bar_placement::pci_root_windows;
+use crate::devices::pci::bar_placement::place_grouped_vfio_bars;
 use crate::devices::pci::root_port::{PciRootPortRestoreError, PciRootPortState};
+use crate::devices::pci::static_topology::StaticTopology;
 use crate::devices::virtio::balloon::Balloon;
 use crate::devices::virtio::balloon::persist::BalloonConstructorArgs;
 use crate::devices::virtio::block::device::Block;
@@ -38,6 +42,7 @@ use crate::pci::bus::PciBusError;
 use crate::resources::VmResources;
 use crate::seccomp::BpfProgram;
 use crate::snapshot::Persist;
+use crate::vfio::{BarWindow, PreparedVfioDevice, StaticBarReservations};
 use crate::vfio::{
     VfioContainer, VfioDevice, VfioError, vfio_create_kvm_vfio_device_and_vfio_container,
     vfio_dma_map_guest_memory,
@@ -60,7 +65,7 @@ pub enum PciPlacement {
 }
 
 pub struct PciDevices {
-    /// PCIe segment of the VMM. We currently support a single PCIe segment.
+    /// Shared ECAM transport and bus registry for the configured PCI roots.
     pub pci_segment: PciSegment,
     /// All VirtIO PCI devices of the system
     pub virtio_devices: HashMap<VirtioDeviceId, Arc<Mutex<VirtioPciDevice>>>,
@@ -70,6 +75,9 @@ pub struct PciDevices {
     // Rust drops items in declaration order, so make sure the `container` is dropped after all vfio
     // devices
     vfio_container: Option<Arc<VfioContainer>>,
+    pub(crate) topology: Option<Box<StaticTopology>>,
+    topology_ranges: Vec<(Vec<u8>, u64, u64, bool)>,
+    numa_nodes: usize,
 }
 
 impl std::fmt::Debug for PciDevices {
@@ -84,6 +92,8 @@ impl std::fmt::Debug for PciDevices {
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum PciManagerError {
+    /// Invalid explicit PCI topology: {0}
+    Topology(String),
     /// Resource allocation error: {0}
     ResourceAllocation(#[from] vm_allocator::Error),
     /// Device {0} sets dmb_size_mib, which this transport does not support
@@ -135,6 +145,9 @@ impl PciDevices {
             virtio_devices: HashMap::new(),
             vfio_devices: Vec::new(),
             vfio_container: None,
+            topology: None,
+            topology_ranges: Vec::new(),
+            numa_nodes: vm.common.numa.as_ref().map_or(0, |numa| numa.nodes.len()),
         })
     }
 
@@ -248,6 +261,9 @@ impl PciDevices {
 
     /// Attach the configured number of PCIe root ports.
     pub(crate) fn attach_root_ports(&mut self, vm: &Arc<KvmVm>) -> Result<(), PciManagerError> {
+        if self.topology.is_some() {
+            return Ok(());
+        }
         self.pci_segment.attach_root_ports(vm)
     }
 
@@ -258,7 +274,24 @@ impl PciDevices {
     ) -> Result<(), acpi_tables::aml::AmlError> {
         use acpi_tables::Aml;
 
-        self.pci_segment().append_aml_bytes(dsdt_data)
+        if let Some(plan) = &self.topology {
+            let segment = &self.pci_segment;
+            for root in &plan.config.roots {
+                let mem32 = self.root_windows(root.bus, false);
+                let mem64 = self.root_windows(root.bus, true);
+                PciSegment::append_configured_root(
+                    dsdt_data,
+                    segment.mmio_config_address,
+                    root,
+                    &mem32,
+                    &mem64,
+                    &segment.pci_irq_slots,
+                )?;
+            }
+            Ok(())
+        } else {
+            self.pci_segment().append_aml_bytes(dsdt_data)
+        }
     }
 
     pub(crate) fn detach_pci_virtio_device(
@@ -347,12 +380,146 @@ impl PciDevices {
         }
     }
 
+    /// Validate every configured root, bridge and endpoint before opening host devices.
+    pub(crate) fn configure_static_topology(
+        &mut self,
+        topology: &crate::vmm_config::pci_topology::PciTopologyConfig,
+        configs: &[DevicePassthroughConfig],
+    ) -> Result<(), PciManagerError> {
+        if !self.pci_segment.root_ports.is_empty() {
+            return Err(PciManagerError::Topology(
+                "static graph cannot use hotplug ports".into(),
+            ));
+        }
+        let plan = StaticTopology::new(topology, configs, self.numa_nodes)
+            .map_err(PciManagerError::Topology)?;
+        for address in topology
+            .bridges
+            .iter()
+            .map(|b| b.pci_address)
+            .chain(configs.iter().filter_map(|c| c.pci_address))
+        {
+            if self
+                .pci_segment
+                .pci_buses
+                .get(address.bus)
+                .is_some_and(|bus| bus.lock().unwrap().get_device(address.device).is_some())
+            {
+                return Err(PciManagerError::Topology(
+                    "configured PCI address is already occupied".into(),
+                ));
+            }
+        }
+        self.topology = Some(Box::new(plan));
+        Ok(())
+    }
+
+    /// BAR windows belonging to a configured root, including root-zero virtio BARs.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn root_windows(&self, root_bus: u8, prefetch: bool) -> Vec<(u64, u64)> {
+        let segment = &self.pci_segment;
+        let aperture = if prefetch {
+            (segment.start_of_mem64_area, segment.end_of_mem64_area)
+        } else {
+            (segment.start_of_mem32_area, segment.end_of_mem32_area)
+        };
+        self.topology.as_ref().map_or_else(
+            || vec![aperture],
+            |plan| pci_root_windows(plan, &self.topology_ranges, root_bus, prefetch, aperture),
+        )
+    }
+
+    /// Open upstream VFIO devices, allocate BARs within the supplied graph, and install it.
+    pub(crate) fn attach_static_vfio_devices(
+        &mut self,
+        vm: &Arc<KvmVm>,
+        configs: &[DevicePassthroughConfig],
+    ) -> Result<(), PciManagerError> {
+        let plan = self
+            .topology
+            .as_deref()
+            .ok_or_else(|| PciManagerError::Topology("missing PCI graph".into()))?;
+        if configs.is_empty() {
+            plan.install(&self.pci_segment.pci_buses, &[])?;
+            return Ok(());
+        }
+        if !self.vfio_devices.is_empty() {
+            return Err(PciManagerError::Topology(
+                "static devices must be attached together".into(),
+            ));
+        }
+        let container = vfio_create_kvm_vfio_device_and_vfio_container(vm.as_ref())?;
+        let mut prepared = Vec::new();
+        for config in configs {
+            prepared.push(PreparedVfioDevice::new(&container, config.clone())?);
+        }
+        vfio_dma_map_guest_memory(&container, vm.guest_memory())?;
+        let paths: Vec<_> = configs.iter().map(|c| plan.paths[&c.id].clone()).collect();
+        let requirements: Vec<_> = prepared
+            .iter()
+            .enumerate()
+            .flat_map(|(i, d)| d.requirements().into_iter().map(move |r| (i, r)))
+            .collect();
+        let allocation =
+            place_grouped_vfio_bars(&mut vm.resource_allocator(), requirements.clone(), &paths)?;
+        let reservations = Arc::new(StaticBarReservations::new(vm.clone(), allocation.windows));
+        let placements = allocation.placements;
+        let ranges: Vec<_> = placements
+            .iter()
+            .map(|&(i, slot, addr)| {
+                let r = requirements
+                    .iter()
+                    .find(|(idx, r)| *idx == i && r.slot == slot)
+                    .unwrap()
+                    .1;
+                (
+                    paths[i].clone(),
+                    addr,
+                    r.size,
+                    r.window == BarWindow::Mmio64,
+                )
+            })
+            .collect();
+        plan.install(&self.pci_segment.pci_buses, &ranges)?;
+        self.vfio_container = Some(container);
+        for (index, device) in prepared.into_iter().enumerate() {
+            let sbdf = plan.address(&paths[index]);
+            let layout: Vec<_> = placements
+                .iter()
+                .filter_map(|&(i, slot, addr)| (i == index).then_some((slot, addr)))
+                .collect();
+            let device = device.finish(vm, sbdf, &layout, reservations.clone())?;
+            let areas = device.emulated_areas.clone();
+            let device = Arc::new(Mutex::new(device));
+            self.pci_segment
+                .pci_buses
+                .get(sbdf.bus())
+                .ok_or_else(|| PciBusError::InvalidBusNumber(sbdf.bus()))?
+                .lock()
+                .unwrap()
+                .add_device(sbdf.device(), device.clone())?;
+            for area in areas {
+                vm.common
+                    .mmio_bus
+                    .insert(device.clone(), area.gpa, area.size)?;
+            }
+            self.vfio_devices.push(device);
+        }
+        self.topology_ranges = ranges;
+        Ok(())
+    }
+
     /// Attach VFIO device and notify the guest about it
     pub fn hotplug_vfio_device(
         &mut self,
         vm: &Arc<KvmVm>,
         config: DevicePassthroughConfig,
     ) -> Result<(), PciManagerError> {
+        if self.topology.is_some() || config.pci_address.is_some() {
+            return Err(PciManagerError::Topology(
+                "static PCI topology does not support hotplug".into(),
+            ));
+        }
         let sbdf = self.attach_vfio_device(vm, config, PciPlacement::SecondaryBus)?;
 
         // Notify the guest the device is hot-plugged
@@ -431,7 +598,7 @@ impl PciDevices {
             let device = device.lock().expect("Poisoned lock");
             if device.config.id == id {
                 let bus = device.sbdf.bus();
-                if bus == 0 {
+                if bus == 0 || self.topology.is_some() {
                     return Err(PciManagerError::DeviceNotRemovable(id));
                 }
                 return Ok((idx, bus));
@@ -1017,6 +1184,61 @@ mod tests {
     use crate::vmm_config::pmem::PmemConfig;
     use crate::vmm_config::vsock::VsockDeviceConfig;
     use crate::vstate::resources::ResourceAllocator;
+
+    #[test]
+    fn test_static_pci_graph_does_not_add_hotplug_ports() {
+        use crate::vmm_config::pci_topology::{
+            PciAddress, PciBridgeConfig, PciBridgeKind, PciRootConfig, PciTopologyConfig,
+        };
+
+        for (base, size) in [
+            (crate::arch::MMIO64_MEM_START, crate::arch::MMIO64_MEM_SIZE),
+            (16 << 30, 8 << 30),
+            (2 << 40, 2 << 40),
+        ] {
+            let vmm = default_vmm();
+            let vm = vmm.vm.as_kvm().unwrap().clone();
+            *vm.resource_allocator() = ResourceAllocator::with_mmio64_range(base, size).unwrap();
+            let mut pci = PciDevices::new(&vm, 0).unwrap();
+            let topology = PciTopologyConfig {
+                roots: vec![
+                    PciRootConfig {
+                        bus: 0,
+                        last_bus: 2,
+                        numa_node: None,
+                    },
+                    PciRootConfig {
+                        bus: 25,
+                        last_bus: 25,
+                        numa_node: None,
+                    },
+                ],
+                bridges: vec![PciBridgeConfig {
+                    pci_address: PciAddress {
+                        bus: 0,
+                        device: 13,
+                        function: 0,
+                    },
+                    secondary_bus: 2,
+                    subordinate_bus: 2,
+                    kind: PciBridgeKind::RootPort,
+                }],
+            };
+            pci.configure_static_topology(&topology, &[]).unwrap();
+            pci.attach_static_vfio_devices(&vm, &[]).unwrap();
+            pci.attach_root_ports(&vm).unwrap();
+
+            assert!(pci.pci_segment.root_ports.is_empty());
+            assert_eq!(pci.pci_segment.next_device_sbdf().unwrap().device(), 1);
+            let root = pci.pci_segment.pci_buses.root_bus().lock().unwrap();
+            let mut bridge = root.get_device(13).unwrap().lock().unwrap();
+            assert_eq!(bridge.read_config_register(6), 0x0002_0200);
+            assert!(pci.pci_segment.pci_buses.get(25).is_some());
+            assert!(pci.pci_segment.pci_buses.get(1).is_none());
+            assert_eq!(pci.pci_segment.start_of_mem64_area, base);
+            assert_eq!(pci.pci_segment.end_of_mem64_area, base + size - 1);
+        }
+    }
 
     #[test]
     fn test_device_manager_persistence() {

@@ -1,6 +1,7 @@
 // Copyright 2019 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
 use std::convert::From;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -104,6 +105,13 @@ pub enum CustomCpuTemplateOrPath {
 pub struct VmmConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numa: Option<crate::numa::NumaConfig>,
+    /// Explicit PCI topology, consumed before boot.
+    #[serde(
+        default,
+        rename = "pci-topology",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pci_topology: Option<crate::vmm_config::pci_topology::PciTopologyConfig>,
     pub balloon: Option<BalloonDeviceConfig>,
     pub drives: Vec<BlockDeviceConfig>,
     pub boot_source: BootSourceConfig,
@@ -134,6 +142,8 @@ pub struct VmmConfig {
 pub struct VmResources {
     /// Explicit cold-boot NUMA configuration.
     pub numa: Option<crate::numa::NumaConfig>,
+    /// Explicit cold-boot PCI graph.
+    pub pci_topology: Option<crate::vmm_config::pci_topology::PciTopologyConfig>,
     /// The vCpu and memory configuration for this microVM.
     pub machine_config: MachineConfig,
     /// The boot source spec (contains both config and builder) for this microVM.
@@ -210,6 +220,15 @@ impl VmResources {
         metadata_json: Option<&str>,
         pci_enabled: bool,
     ) -> Result<Self, ResourcesError> {
+        if vmm_config.pci_topology.is_some() {
+            let mut ids = BTreeSet::new();
+            for config in &vmm_config.device_passthrough {
+                // The flat device builder otherwise replaces entries with the same ID.
+                if !ids.insert(&config.id) {
+                    return Err(DevicePassthroughConfigError::DuplicateId(config.id.clone()).into());
+                }
+            }
+        }
         if let Some(logger_config) = vmm_config.logger {
             crate::logger::LOGGER.update(logger_config)?;
         }
@@ -297,12 +316,13 @@ impl VmResources {
         }
 
         resources.numa = vmm_config.numa;
-        resources.validate_numa().map_err(ResourcesError::Numa)?;
+        resources.pci_topology = vmm_config.pci_topology;
 
         for config in vmm_config.device_passthrough {
             resources.device_passthrough.add(config)?;
         }
 
+        resources.validate_numa().map_err(ResourcesError::Numa)?;
         Ok(resources)
     }
 
@@ -320,8 +340,28 @@ impl VmResources {
                 return Err("NUMA does not support memory hotplug or ballooning".into());
             }
         }
-        if self.enclave.is_some() && self.numa.is_some() {
-            return Err("NUMA requires KVM".into());
+        if self.enclave.is_some() && (self.numa.is_some() || self.pci_topology.is_some()) {
+            return Err("NUMA and static PCI topology require KVM".into());
+        }
+        if let Some(topology) = &self.pci_topology {
+            if self.machine_config.pcie_hotplug_ports != 0 {
+                return Err("static PCI topology cannot use hotplug ports".into());
+            }
+            if !cfg!(target_arch = "x86_64") || !self.pci_enabled {
+                return Err("explicit PCI topology requires x86_64 and --enable-pci".into());
+            }
+            crate::devices::pci::static_topology::StaticTopology::new(
+                topology,
+                &self.device_passthrough.configs,
+                self.numa.as_ref().map_or(0, |n| n.nodes.len()),
+            )?;
+        } else if self
+            .device_passthrough
+            .configs
+            .iter()
+            .any(|c| c.pci_address.is_some())
+        {
+            return Err("explicit endpoint addresses require pci-topology".into());
         }
         Ok(())
     }
@@ -798,12 +838,42 @@ impl From<&VmResources> for VmmConfig {
             enclave: resources.enclave.clone(),
             device_passthrough: resources.device_passthrough.configs.clone(),
             numa: resources.numa.clone(),
+            pci_topology: resources.pci_topology.clone(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_static_topology_rejects_duplicate_vfio_ids() {
+        let kernel = TempFile::new().unwrap();
+        let json = serde_json::json!({
+            "boot-source": { "kernel_image_path": kernel.as_path() },
+            "drives": [],
+            "pci-topology": { "roots": [{ "bus": 0, "last_bus": 0 }], "bridges": [] },
+            "device-passthrough": [
+                { "id": "gpu", "sbdf": "0000:01:00.0" },
+                { "id": "gpu", "sbdf": "0000:02:00.0",
+                  "pci_address": { "bus": 0, "device": 1, "function": 0 } }
+            ]
+        });
+        let error = VmResources::from_json(
+            &json.to_string(),
+            &InstanceInfo::default(),
+            HTTP_MAX_PAYLOAD_SIZE,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ResourcesError::DevicePassthroughConfig(DevicePassthroughConfigError::DuplicateId(id))
+                if id == "gpu"
+        ));
+    }
+
     #[test]
     fn test_pci_mmio64_requires_pci() {
         use crate::vmm_config::pci_mmio::PciMmio64Config;
@@ -970,6 +1040,7 @@ mod tests {
     fn default_vm_resources() -> VmResources {
         VmResources {
             numa: None,
+            pci_topology: None,
             machine_config: MachineConfig::default(),
             boot_source: default_boot_cfg(),
             block: default_blocks(),

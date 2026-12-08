@@ -94,6 +94,25 @@ pub enum VfioError {
     SparseMmapAreaOverlapsMsixTable(u8, u64, u64, u64, u64),
 }
 
+/// BAR slot in an explicitly configured endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BarSlot {
+    Bar(u8),
+}
+/// Allocator window selected by the BAR's PCI flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarWindow {
+    Mmio32,
+    Mmio64,
+}
+/// Hardware requirement used by static graph resource allocation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BarRequirement {
+    pub slot: BarSlot,
+    pub size: u64,
+    pub window: BarWindow,
+}
+
 /// An opened upstream VFIO device whose guest BAR addresses have not been assigned.
 pub(crate) struct PreparedVfioDevice {
     config: DevicePassthroughConfig,
@@ -133,6 +152,64 @@ impl PreparedVfioDevice {
             config_space,
         })
     }
+    pub(crate) fn requirements(&self) -> Vec<BarRequirement> {
+        let mut requirements = Vec::new();
+        let mut index = 0u8;
+        while index < NUM_BAR_REGS {
+            let info = &self.bar_infos[usize::from(index)];
+            let wide = info.bar_value & PCI_CONFIG_MEMORY_BAR_64BIT != 0;
+            if wide && index == NUM_BAR_REGS - 1 {
+                break;
+            }
+            if info.size.is_power_of_two() && info.bar_value & PCI_CONFIG_IO_BAR == 0 {
+                requirements.push(BarRequirement {
+                    slot: BarSlot::Bar(index),
+                    size: info.size,
+                    window: if wide && info.bar_value & PCI_CONFIG_BAR_PREFETCHABLE != 0 {
+                        BarWindow::Mmio64
+                    } else {
+                        BarWindow::Mmio32
+                    },
+                });
+            }
+            index += if wide { 2 } else { 1 };
+        }
+        requirements
+    }
+    pub(crate) fn finish(
+        self,
+        vm: &Arc<KvmVm>,
+        sbdf: PciSBDF,
+        placements: &[(BarSlot, u64)],
+        reservations: Arc<StaticBarReservations>,
+    ) -> Result<VfioDevice, VfioError> {
+        let mut bars = Bars::default();
+        for &(BarSlot::Bar(index), addr) in placements {
+            let info = &self.bar_infos[usize::from(index)];
+            let prefetch = (info.bar_value & PCI_CONFIG_BAR_PREFETCHABLE != 0).into();
+            if info.bar_value & PCI_CONFIG_MEMORY_BAR_64BIT != 0 {
+                bars.set_bar_64(index, addr, info.size, prefetch);
+            } else {
+                bars.set_bar_32(
+                    index,
+                    u32::try_from(addr).map_err(|_| VfioError::BarAllocation)?,
+                    u32::try_from(info.size).map_err(|_| VfioError::BarAllocation)?,
+                    prefetch,
+                );
+            }
+        }
+        vfio_finish_device(
+            self,
+            vm,
+            sbdf,
+            Some(VfioBars {
+                guest_bars: bars,
+                vmm_bars: bars,
+                vm: vm.clone(),
+                static_reservations: Some(reservations),
+            }),
+        )
+    }
 }
 
 /// Each used BAR has exactly one emulated area covering the whole BAR.
@@ -151,6 +228,35 @@ pub struct VfioBarEmulatedArea {
 }
 
 /// Wrapper around `Bars` types to automate dropping
+///
+/// Static endpoints share ownership of bridge-sized reservations, including padding.
+#[derive(Debug)]
+pub(crate) struct StaticBarReservations {
+    vm: Arc<KvmVm>,
+    windows: Vec<(BarWindow, RangeInclusive)>,
+}
+
+impl StaticBarReservations {
+    pub(crate) fn new(vm: Arc<KvmVm>, windows: Vec<(BarWindow, RangeInclusive)>) -> Self {
+        Self { vm, windows }
+    }
+}
+
+impl Drop for StaticBarReservations {
+    fn drop(&mut self) {
+        let mut allocator = self.vm.resource_allocator();
+        for (kind, range) in self.windows.iter().rev() {
+            let parent = match kind {
+                BarWindow::Mmio32 => &mut allocator.mmio32_memory,
+                BarWindow::Mmio64 => &mut allocator.mmio64_memory,
+            };
+            // Every exact extent is owned once, until its last endpoint is gone.
+            parent.free(range).unwrap();
+        }
+    }
+}
+
+/// BAR registers and their allocator ownership.
 #[derive(Debug)]
 struct VfioBars {
     /// BARs as the guest sees them, with the addresses the guest wrote to their registers.
@@ -159,6 +265,7 @@ struct VfioBars {
     /// ones to give back on drop. They follow `guest_bars` on BAR relocation.
     vmm_bars: Bars,
     vm: Arc<KvmVm>,
+    static_reservations: Option<Arc<StaticBarReservations>>,
 }
 
 impl VfioBars {
@@ -175,12 +282,16 @@ impl VfioBars {
             guest_bars: bars,
             vmm_bars: bars,
             vm,
+            static_reservations: None,
         })
     }
 }
 
 impl Drop for VfioBars {
     fn drop(&mut self) {
+        if self.static_reservations.is_some() {
+            return;
+        }
         let mut resource_allocator_lock = self.vm.resource_allocator();
         let resource_allocator = resource_allocator_lock.deref_mut();
         vfio_deallocate_memory_ranges_for_bars(resource_allocator, &self.vmm_bars);
@@ -1200,6 +1311,10 @@ fn vfio_maybe_relocate_bar(
     bar_mappings: &mut [VfioBarMapping],
     vm: &KvmVm,
 ) {
+    if bars.static_reservations.is_some() {
+        bars.guest_bars = bars.vmm_bars;
+        return;
+    }
     let old_base = bars.vmm_bars.get_bar_addr(bar_idx);
     let new_base = bars.guest_bars.get_bar_addr(bar_idx);
     if new_base == old_base {
@@ -1403,13 +1518,14 @@ fn vfio_init_device(
     config: DevicePassthroughConfig,
     sbdf: PciSBDF,
 ) -> Result<VfioDevice, VfioError> {
-    vfio_finish_device(PreparedVfioDevice::new(container, config)?, vm, sbdf)
+    vfio_finish_device(PreparedVfioDevice::new(container, config)?, vm, sbdf, None)
 }
 
 fn vfio_finish_device(
     prepared: PreparedVfioDevice,
     vm: &Arc<KvmVm>,
     sbdf: PciSBDF,
+    allocated: Option<VfioBars>,
 ) -> Result<VfioDevice, VfioError> {
     let PreparedVfioDevice {
         config,
@@ -1444,7 +1560,10 @@ fn vfio_finish_device(
     };
 
     // There is no direct access to `regions` in `VfioDevice`, so need to work around this
-    let bars = VfioBars::new(vm.clone(), &bar_infos)?;
+    let bars = match allocated {
+        Some(bars) => bars,
+        None => VfioBars::new(vm.clone(), &bar_infos)?,
+    };
 
     let (areas, emulated_areas) = vfio_calculate_bar_areas_optional(
         &bars.vmm_bars,
@@ -1484,7 +1603,6 @@ fn vfio_finish_device(
         masks,
         vm: vm.clone(),
     };
-
     Ok(vfio_device)
 }
 
@@ -1571,6 +1689,95 @@ mod tests {
                 HandleBarAccessResult::Unhandled
             ));
         }
+    }
+
+    #[test]
+    fn test_static_bar_reservations_live_until_last_endpoint_and_prevent_relocation() {
+        use crate::devices::pci::bar_placement::place_grouped_vfio_bars;
+        let vm = Arc::new(setup_vm());
+        let original32 = vm.resource_allocator().mmio32_memory.clone();
+        let original64 = vm.resource_allocator().mmio64_memory.clone();
+        let requirements = vec![
+            (
+                0,
+                BarRequirement {
+                    slot: BarSlot::Bar(0),
+                    size: 16 << 20,
+                    window: BarWindow::Mmio32,
+                },
+            ),
+            (
+                0,
+                BarRequirement {
+                    slot: BarSlot::Bar(2),
+                    size: 32 << 20,
+                    window: BarWindow::Mmio32,
+                },
+            ),
+            (
+                1,
+                BarRequirement {
+                    slot: BarSlot::Bar(0),
+                    size: 4096,
+                    window: BarWindow::Mmio64,
+                },
+            ),
+        ];
+        let allocation = place_grouped_vfio_bars(
+            &mut vm.resource_allocator(),
+            requirements.clone(),
+            &[vec![0, 13, 0], vec![0, 14, 0]],
+        )
+        .unwrap();
+        let owner = Arc::new(StaticBarReservations::new(vm.clone(), allocation.windows));
+        let mut endpoints: Vec<_> = (0..2)
+            .map(|device| {
+                let mut bars = Bars::default();
+                for &(index, slot, address) in &allocation.placements {
+                    if index != device {
+                        continue;
+                    }
+                    let BarSlot::Bar(bar) = slot;
+                    let size = requirements
+                        .iter()
+                        .find(|(d, b)| *d == device && b.slot == slot)
+                        .unwrap()
+                        .1
+                        .size;
+                    if device == 0 {
+                        bars.set_bar_32(
+                            bar,
+                            u32::try_from(address).unwrap(),
+                            u32::try_from(size).unwrap(),
+                            BarPrefetchable::No,
+                        );
+                    } else {
+                        bars.set_bar_64(bar, address, size, BarPrefetchable::Yes);
+                    }
+                }
+                VfioBars {
+                    guest_bars: bars,
+                    vmm_bars: bars,
+                    vm: vm.clone(),
+                    static_reservations: Some(owner.clone()),
+                }
+            })
+            .collect();
+        drop(owner);
+
+        let bar = endpoints[0].vmm_bars.get_bar_addr(0);
+        endpoints[0]
+            .guest_bars
+            .write(0, 0, &0xf0000000u32.to_le_bytes());
+        let before = vm.resource_allocator().mmio32_memory.clone();
+        vfio_maybe_relocate_bar(&mut endpoints[0], 0, &mut [], &mut [], &vm);
+        assert_eq!(endpoints[0].guest_bars.get_bar_addr(0), bar);
+        assert_eq!(vm.resource_allocator().mmio32_memory, before);
+        drop(endpoints.remove(0));
+        assert_ne!(vm.resource_allocator().mmio32_memory, original32);
+        drop(endpoints);
+        assert_eq!(vm.resource_allocator().mmio32_memory, original32);
+        assert_eq!(vm.resource_allocator().mmio64_memory, original64);
     }
 
     fn dummy_raw_bar_info(bar_value: u32, size: u64) -> VfioBarInfo {
