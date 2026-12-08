@@ -361,6 +361,14 @@ impl DeviceManager {
         }
     }
 
+    pub(crate) fn enable_peer_dma(&mut self, vm: &KvmVm) -> Result<(), AttachDeviceError> {
+        let VirtioDevices::Pci(devices) = &mut self.virtio_devices else {
+            return Err(AttachDeviceError::NotSupported);
+        };
+        devices.enable_peer_dma(vm)?;
+        Ok(())
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn append_aml_bytes(
         &self,
@@ -1428,6 +1436,7 @@ pub(crate) mod tests {
         let cfg = DevicePassthroughConfig {
             id: "dev0".to_string(),
             sbdf: PciSBDF::new(0, 1, 0, 0),
+            peer_dma: false,
         };
 
         let mut vmm = default_vmm();

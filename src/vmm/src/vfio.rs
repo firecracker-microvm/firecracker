@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Barrier};
 
 use arrayvec::ArrayVec;
+use iommufd_ioctls::IommuFd;
 use kvm_bindings::{
     KVM_MEM_READONLY, kvm_create_device, kvm_device_type_KVM_DEV_TYPE_VFIO,
     kvm_userspace_memory_region,
@@ -16,6 +17,7 @@ pub use vfio_ioctls::{
     VfioContainer, VfioDevice as InternalVfioDevice, VfioDeviceFd, VfioRegionInfoCap,
     VfioRegionInfoCapSparseMmap, VfioRegionSparseMmapArea,
 };
+use vfio_ioctls::{VfioIommufd, VfioRegionDmaRange};
 use vm_allocator::{AddressAllocator, AllocPolicy, RangeInclusive};
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 use vmm_sys_util::eventfd::EventFd;
@@ -60,7 +62,6 @@ const PCI_EXT_CAP_NEXT_SHIFT: u32 = 20;
 /// VfioError
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum VfioError {
-    #[cfg(target_arch = "aarch64")]
     /// IOMMUFD could not initialize: {0}
     Iommufd(#[from] iommufd_ioctls::IommufdError),
     #[cfg(target_arch = "aarch64")]
@@ -149,9 +150,7 @@ impl Drop for VfioBars {
 /// Information about the bar mapping
 #[derive(Debug, Copy, Clone)]
 struct VfioBarMapping {
-    #[cfg(target_arch = "aarch64")]
     bar_idx: u8,
-    #[cfg(target_arch = "aarch64")]
     bar_offset: u64,
     kvm_slot: u32,
     kvm_flags: u32,
@@ -160,13 +159,11 @@ struct VfioBarMapping {
     hva: u64,
 }
 
-#[cfg(target_arch = "aarch64")]
 struct VfioBarDma {
     ioas: Arc<iommufd_ioctls::IommufdIoas>,
     mappings: Vec<VfioBarDmaMapping>,
 }
 
-#[cfg(target_arch = "aarch64")]
 struct VfioBarDmaMapping {
     bar_idx: u8,
     iova: u64,
@@ -205,7 +202,6 @@ pub struct VfioDevice {
     pasid: Option<VfioPasid>,
     bars: VfioBars,
     bar_mappings: Vec<VfioBarMapping>,
-    #[cfg(target_arch = "aarch64")]
     bar_dma: Option<VfioBarDma>,
     /// Areas of the BARs which are emulated instead of being mapped into the guest.
     pub emulated_areas: VfioBarEmulatedAreas,
@@ -231,8 +227,35 @@ impl VfioDevice {
         config: DevicePassthroughConfig,
         sbdf: PciSBDF,
     ) -> Result<VfioDevice, VfioError> {
-        let device = vfio_open_device(container.clone(), config.sbdf)?;
+        let device = vfio_open_device(container.clone(), config.sbdf, false)?;
         vfio_init_device(device, vm, config, sbdf, None)
+    }
+
+    pub(crate) fn new_iommufd(
+        ops: &Arc<VfioIommufd>,
+        vm: &Arc<KvmVm>,
+        config: DevicePassthroughConfig,
+        sbdf: PciSBDF,
+    ) -> Result<Self, VfioError> {
+        let device = vfio_open_device(ops.clone(), config.sbdf, true)?;
+        let mut vfio = vfio_init_device(device, vm, config, sbdf, None)?;
+        if vfio.config.peer_dma {
+            vfio.bar_dma = Some(VfioBarDma {
+                ioas: Arc::clone(ops.ioas()),
+                mappings: Vec::new(),
+            });
+        }
+        Ok(vfio)
+    }
+
+    pub(crate) fn disable_bus_master(&self) {
+        let offset = u64::from(COMMAND_REG) * 4;
+        let mut command = 0u16;
+        self.device
+            .region_read(VFIO_PCI_CONFIG_REGION_INDEX, command.as_mut_bytes(), offset);
+        let command = command & !(COMMAND_BUS_MASTER_ENABLE as u16);
+        self.device
+            .region_write(VFIO_PCI_CONFIG_REGION_INDEX, command.as_bytes(), offset);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -241,15 +264,8 @@ impl VfioDevice {
         config: DevicePassthroughConfig,
         sbdf: PciSBDF,
     ) -> Result<(Self, crate::arch::aarch64::nested_iommu::NestedSmmu), VfioError> {
-        use iommufd_ioctls::IommuFd;
-        use vfio_ioctls::VfioIommufd;
-
-        let ops = Arc::new(VfioIommufd::new(
-            Arc::new(IommuFd::new()?),
-            None,
-            Some(vfio_create_kvm_device(vm)?),
-        )?);
-        let device = vfio_open_device(ops.clone(), config.sbdf)?;
+        let ops = vfio_create_iommufd(vm)?;
+        let device = vfio_open_device(ops.clone(), config.sbdf, false)?;
         vfio_dma_map_guest_memory(ops.as_ref(), vm.guest_memory())?;
         let doorbell = vm
             .get_irqchip()
@@ -276,18 +292,17 @@ impl VfioDevice {
         Ok((vfio, smmu))
     }
 
-    #[cfg(target_arch = "aarch64")]
     fn map_bar_dma(&mut self, bar: Option<u8>) {
-        use vfio_ioctls::VfioRegionDmaRange;
-
         let Some(dma) = &mut self.bar_dma else {
             return;
         };
         for mapping in &self.bar_mappings {
             let bar_idx = mapping.bar_idx;
             let iova = mapping.gpa;
+            let pci_bar = self.bars.vmm_bars.bars[usize::from(bar_idx)];
             if bar.is_some_and(|index| index != bar_idx)
                 || dma.mappings.iter().any(|entry| entry.iova == iova)
+                || (self.config.peer_dma && !(pci_bar.is_64bit() && pci_bar.is_prefetchable()))
             {
                 continue;
             }
@@ -312,7 +327,11 @@ impl VfioDevice {
                 {
                     Ok(Some(buffer)) => buffer,
                     Ok(None) => {
-                        debug!("VFIO device does not support BAR DMA-BUF export");
+                        if self.config.peer_dma {
+                            warn!("[{}] VFIO device does not support BAR DMA-BUF export", self.config.id);
+                        } else {
+                            debug!("VFIO device does not support BAR DMA-BUF export");
+                        }
                         return;
                     }
                     Err(error) => {
@@ -342,7 +361,6 @@ impl VfioDevice {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
     fn unmap_bar_dma(&mut self, bar: Option<u8>) -> bool {
         let Some(dma) = &mut self.bar_dma else {
             return true;
@@ -369,7 +387,6 @@ impl VfioDevice {
         if self.bars.guest_bars.get_bar_addr(bar_idx) == self.bars.vmm_bars.get_bar_addr(bar_idx) {
             return true;
         }
-        #[cfg(target_arch = "aarch64")]
         if !self.unmap_bar_dma(Some(bar_idx)) {
             self.map_bar_dma(Some(bar_idx));
             let index = usize::from(bar_idx);
@@ -387,7 +404,6 @@ impl VfioDevice {
             &mut self.bar_mappings,
             &self.vm,
         );
-        #[cfg(target_arch = "aarch64")]
         self.map_bar_dma(Some(bar_idx));
         true
     }
@@ -570,7 +586,6 @@ fn vfio_device_memory_space_enabled(device: &InternalVfioDevice) -> bool {
     result & COMMAND_MEMORY_SPACE_ENABLE != 0
 }
 
-#[cfg(target_arch = "aarch64")]
 fn vfio_command_disables_memory(offset: u8, data: &[u8]) -> bool {
     offset == 0
         && data
@@ -661,11 +676,9 @@ impl PciDevice for VfioDevice {
 
             let mem_enabled_before = vfio_device_memory_space_enabled(&self.device);
 
-            #[cfg(target_arch = "aarch64")]
             let disabling_memory = self.bar_dma.is_some()
                 && mem_enabled_before
                 && vfio_command_disables_memory(offset, data);
-            #[cfg(target_arch = "aarch64")]
             if disabling_memory && !self.unmap_bar_dma(None) {
                 self.map_bar_dma(None);
                 return None;
@@ -677,11 +690,9 @@ impl PciDevice for VfioDevice {
 
             if !mem_enabled_before && vfio_device_memory_space_enabled(&self.device) {
                 self.maybe_relocate_all_bars();
-                #[cfg(target_arch = "aarch64")]
                 // VFIO DMA-BUFs become usable once the device decodes memory.
                 self.map_bar_dma(None);
             }
-            #[cfg(target_arch = "aarch64")]
             if disabling_memory && vfio_device_memory_space_enabled(&self.device) {
                 // The physical function kept decoding memory after the write.
                 self.map_bar_dma(None);
@@ -1144,9 +1155,7 @@ struct VfioBarInfo {
 /// Internal type to store areas needed to be mmaped for the device
 #[derive(Debug, Clone, Copy)]
 struct VfioBarMappableArea {
-    #[cfg(target_arch = "aarch64")]
     bar_idx: u8,
-    #[cfg(target_arch = "aarch64")]
     bar_offset: u64,
     gpa: u64,
     /// Offset to use when mmapping the vfio device fd in order to get the needed part of the
@@ -1287,9 +1296,7 @@ fn vfio_calculate_bar_areas(
                             ));
                         }
                         mmappable_areas.push(VfioBarMappableArea {
-                            #[cfg(target_arch = "aarch64")]
                             bar_idx,
-                            #[cfg(target_arch = "aarch64")]
                             bar_offset: area.offset,
                             gpa,
                             vfio_fd_offset: bar_info.offset + area.offset,
@@ -1314,9 +1321,7 @@ fn vfio_calculate_bar_areas(
                     //
                     if msix_table_offset != 0 {
                         mmappable_areas.push(VfioBarMappableArea {
-                            #[cfg(target_arch = "aarch64")]
                             bar_idx,
-                            #[cfg(target_arch = "aarch64")]
                             bar_offset: 0,
                             gpa: bar_gpa,
                             vfio_fd_offset: bar_info.offset,
@@ -1328,9 +1333,7 @@ fn vfio_calculate_bar_areas(
                     let last_area_size = bar_size - offset;
                     if last_area_size != 0 {
                         mmappable_areas.push(VfioBarMappableArea {
-                            #[cfg(target_arch = "aarch64")]
                             bar_idx,
-                            #[cfg(target_arch = "aarch64")]
                             bar_offset: offset,
                             gpa: bar_gpa + offset,
                             vfio_fd_offset: bar_info.offset + offset,
@@ -1526,9 +1529,7 @@ fn vfio_map_bar_mapping(
     }
 
     Ok(VfioBarMapping {
-        #[cfg(target_arch = "aarch64")]
         bar_idx: area.bar_idx,
-        #[cfg(target_arch = "aarch64")]
         bar_offset: area.bar_offset,
         kvm_slot: slot,
         kvm_flags,
@@ -1603,6 +1604,7 @@ fn vfio_unmap_bar_mapping(vm: &KvmVm, mapping: &VfioBarMapping) {
 fn vfio_open_device(
     ops: Arc<dyn vfio_ioctls::VfioOps>,
     host_sbdf: PciSBDF,
+    attach_ioas: bool,
 ) -> Result<Arc<InternalVfioDevice>, VfioError> {
     let sysfs_path = format!(
         "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.{:x}",
@@ -1616,7 +1618,7 @@ fn vfio_open_device(
     Ok(Arc::new(InternalVfioDevice::new(
         Path::new(&sysfs_path),
         ops,
-        false,
+        attach_ioas,
     )?))
 }
 
@@ -1720,7 +1722,6 @@ fn vfio_init_device(
         pasid,
         bars,
         bar_mappings,
-        #[cfg(target_arch = "aarch64")]
         bar_dma: None,
         emulated_areas,
         msix_state,
@@ -1734,7 +1735,6 @@ fn vfio_init_device(
 /// Performs device teardown.
 fn vfio_deinit_device(device: &mut VfioDevice) {
     device.device.reset();
-    #[cfg(target_arch = "aarch64")]
     device.unmap_bar_dma(None);
 
     for mapping in device.bar_mappings.iter() {
@@ -1777,6 +1777,14 @@ pub fn vfio_create_kvm_vfio_device_and_vfio_container(
     )?))?))
 }
 
+pub(crate) fn vfio_create_iommufd(vm: &KvmVm) -> Result<Arc<VfioIommufd>, VfioError> {
+    Ok(Arc::new(VfioIommufd::new(
+        Arc::new(IommuFd::new()?),
+        None,
+        Some(vfio_create_kvm_device(vm)?),
+    )?))
+}
+
 fn vfio_create_kvm_device(vm: &KvmVm) -> Result<Arc<VfioDeviceFd>, VfioError> {
     let mut vfio_dev = kvm_create_device {
         type_: kvm_device_type_KVM_DEV_TYPE_VFIO,
@@ -1800,7 +1808,6 @@ mod tests {
     use crate::pci::configuration::BarPrefetchable;
     use crate::vstate::vm::tests::setup_vm;
 
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn test_vfio_command_disables_memory() {
         assert!(vfio_command_disables_memory(0, &[0]));

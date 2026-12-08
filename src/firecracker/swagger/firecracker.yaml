@@ -1679,6 +1679,12 @@ definitions:
         description:
           Host PCI device identifier. Accepted formats - full SBDF ("0000:01:02.3") or
           short BDF ("01:02.3").
+      peer_dma:
+        type: boolean
+        default: false
+        description:
+          On x86_64, make this cold-plugged device's mappable prefetchable
+          64-bit BARs available to peer DMA from other assigned devices.
 
   Error:
     type: object

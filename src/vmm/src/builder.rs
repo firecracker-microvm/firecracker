@@ -832,6 +832,9 @@ fn attach_vfio_devices(
     configs: &[DevicePassthroughConfig],
 ) -> Result<(), StartMicrovmError> {
     let kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
+    if configs.iter().any(|config| config.peer_dma) {
+        device_manager.enable_peer_dma(kvm_vm)?;
+    }
     for config in configs.iter() {
         device_manager.attach_vfio_device(kvm_vm, config.clone())?;
     }

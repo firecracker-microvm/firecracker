@@ -50,7 +50,8 @@ thiserror = "2.0.18"
 userfaultfd = "0.9.0"
 utils = { path = "../utils" }
 vfio-bindings = "0.7.0"
-vfio-ioctls = { version = "0.10.1", default-features = false, features = ["kvm"] }
+vfio-ioctls = { version = "0.10.1", default-features = false, features = ["kvm", "vfio_cdev"] }
+iommufd-ioctls = "0.4.0"
 vhost = { version = "0.18.0", features = ["vhost-user-frontend"] }
 vm-allocator = { version = "0.1.4", features = ["serde"] }
 vm-memory = { version = "0.18.0", features = [
@@ -63,8 +64,6 @@ zerocopy = { version = "0.8.50" }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 iommufd-bindings = "0.2.0"
-iommufd-ioctls = "0.4.0"
-vfio-ioctls = { version = "0.10.1", default-features = false, features = ["vfio_cdev"] }
 vm-fdt = "0.3.0"
 
 [dev-dependencies]

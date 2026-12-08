@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use event_manager::{MutEventSubscriber, SubscriberOps};
 use serde::{Deserialize, Serialize};
+use vfio_ioctls::VfioIommufd;
 
 use super::persist::{DeviceStates, MmdsState, VirtioDeviceState};
 use crate::EventManager;
@@ -39,8 +40,8 @@ use crate::resources::VmResources;
 use crate::seccomp::BpfProgram;
 use crate::snapshot::Persist;
 use crate::vfio::{
-    VfioContainer, VfioDevice, VfioError, vfio_create_kvm_vfio_device_and_vfio_container,
-    vfio_dma_map_guest_memory,
+    VfioContainer, VfioDevice, VfioError, vfio_create_iommufd,
+    vfio_create_kvm_vfio_device_and_vfio_container, vfio_dma_map_guest_memory,
 };
 use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::machine_config::MAX_PCIE_HOTPLUG_PORTS;
@@ -70,10 +71,25 @@ pub struct PciDevices {
     // Rust drops items in declaration order, so make sure the `container` is dropped after all vfio
     // devices
     vfio_container: Option<Arc<VfioContainer>>,
+    vfio_iommufd: Option<Arc<VfioIommufd>>,
     #[cfg(target_arch = "aarch64")]
     pub(crate) use_nested_smmu: bool,
     #[cfg(target_arch = "aarch64")]
     pub(crate) nested_smmu: Option<crate::arch::aarch64::nested_iommu::NestedSmmu>,
+}
+
+impl Drop for PciDevices {
+    fn drop(&mut self) {
+        if self.vfio_iommufd.is_some() {
+            // Stop every DMA initiator before dropping any of the shared BAR mappings.
+            for device in &self.vfio_devices {
+                device
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .disable_bus_master();
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for PciDevices {
@@ -88,6 +104,8 @@ impl std::fmt::Debug for PciDevices {
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum PciManagerError {
+    /// Peer DMA requires x86_64 and cold-plugged VFIO devices
+    PeerDmaPlacement,
     #[cfg(target_arch = "aarch64")]
     /// The experimental SMMUv3 backend requires one cold-plugged PCI device
     NestedSmmuPlacement,
@@ -142,11 +160,22 @@ impl PciDevices {
             virtio_devices: HashMap::new(),
             vfio_devices: Vec::new(),
             vfio_container: None,
+            vfio_iommufd: None,
             #[cfg(target_arch = "aarch64")]
             use_nested_smmu: false,
             #[cfg(target_arch = "aarch64")]
             nested_smmu: None,
         })
+    }
+
+    pub(crate) fn enable_peer_dma(&mut self, vm: &KvmVm) -> Result<(), PciManagerError> {
+        if !cfg!(target_arch = "x86_64") {
+            return Err(PciManagerError::PeerDmaPlacement);
+        }
+        let ops = vfio_create_iommufd(vm)?;
+        vfio_dma_map_guest_memory(ops.as_ref(), vm.guest_memory())?;
+        self.vfio_iommufd = Some(ops);
+        Ok(())
     }
 
     fn attach_common(
@@ -364,6 +393,9 @@ impl PciDevices {
         vm: &Arc<KvmVm>,
         config: DevicePassthroughConfig,
     ) -> Result<(), PciManagerError> {
+        if config.peer_dma || self.vfio_iommufd.is_some() {
+            return Err(PciManagerError::PeerDmaPlacement);
+        }
         #[cfg(target_arch = "aarch64")]
         if self.use_nested_smmu {
             return Err(PciManagerError::NestedSmmuPlacement);
@@ -460,6 +492,10 @@ impl PciDevices {
             let (device, smmu) = VfioDevice::new_nested(vm, config, sbdf)?;
             self.nested_smmu = Some(smmu);
             return Ok(device);
+        }
+
+        if let Some(ops) = &self.vfio_iommufd {
+            return Ok(VfioDevice::new_iommufd(ops, vm, config, sbdf)?);
         }
 
         if self.vfio_container.is_none() {

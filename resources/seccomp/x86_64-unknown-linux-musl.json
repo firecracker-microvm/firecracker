@@ -4,6 +4,97 @@
         "filter_action": "allow",
         "filter": [
             {
+                "syscall": "ioctl",
+                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15222,
+                        "comment": "VFIO_DEVICE_BIND_IOMMUFD"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15223,
+                        "comment": "VFIO_DEVICE_ATTACH_IOMMUFD_PT"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15224,
+                        "comment": "VFIO_DEVICE_DETACH_IOMMUFD_PT"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15232,
+                        "comment": "IOMMU_DESTROY"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15233,
+                        "comment": "IOMMU_IOAS_ALLOC"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15237,
+                        "comment": "IOMMU_IOAS_MAP"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15238,
+                        "comment": "IOMMU_IOAS_UNMAP"
+                    }
+                ]
+            },
+            {
                 "syscall": "stat",
                 "comment": "Used when creating snapshots in vmm::vstate::vm::snapshot_memory_to_path through std::fs::File::metadata"
             },
@@ -1514,6 +1605,45 @@
         "default_action": "trap",
         "filter_action": "allow",
         "filter": [
+            {
+                "syscall": "ioctl",
+                "comment": "Map or unmap VFIO BARs for DMA on PCI configuration writes",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15221,
+                        "comment": "VFIO_DEVICE_FEATURE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Map or unmap VFIO BARs for DMA on PCI configuration writes",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15238,
+                        "comment": "IOMMU_IOAS_UNMAP"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Map or unmap VFIO BARs for DMA on PCI configuration writes",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15247,
+                        "comment": "IOMMU_IOAS_MAP_FILE"
+                    }
+                ]
+            },
             {
                 "syscall": "exit"
             },

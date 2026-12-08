@@ -285,6 +285,18 @@ Upstream PR with the possible fix: https://github.com/rust-vmm/vfio/pull/181
 
 ## Limitations
 
+### Experimental x86-64 peer DMA
+
+Set `"peer_dma": true` on the cold-plugged device whose prefetchable 64-bit
+BARs should be DMA targets. This switches all VFIO devices in the VM to one
+shared host IOMMUFD address space. Firecracker imports the configured
+device's mappable BAR ranges at their guest addresses when the guest enables
+PCI memory decoding. The host needs `/dev/iommu`, VFIO character devices, and
+VFIO BAR DMA-BUF export and IOMMUFD DMA-BUF import support.
+
+Configure every participating device before boot. This mode uses the host
+IOMMU and the guest DMA addresses correspond to guest physical addresses.
+
 ### Experimental Arm GH200 support
 
 With PCI enabled and GICv3/ITS available, an Arm Linux guest can request ACPI
