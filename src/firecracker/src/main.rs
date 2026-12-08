@@ -66,7 +66,7 @@ enum MainError {
     ParseArguments(#[from] utils::arg_parser::UtilsArgParserError),
     /// When printing Snapshot Data format: {0}
     PrintSnapshotDataFormat(#[from] SnapshotVersionError),
-    /// Invalid value for logger level: {0}.Possible values: [Error, Warning, Info, Debug]
+    /// Invalid value for logger level: {0}. Possible values: [Error, Warning, Info, Debug, Trace, Off]
     InvalidLogLevel(vmm::logger::LevelFilterFromStrError),
     /// Could not initialize logger: {0}
     LoggerInitialization(vmm::logger::LoggerUpdateError),
@@ -700,4 +700,19 @@ fn run_without_api(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_log_level_lists_supported_levels() {
+        let err = vmm::logger::LevelFilter::from_str("nope").unwrap_err();
+        assert_eq!(
+            MainError::InvalidLogLevel(err).to_string(),
+            "Invalid value for logger level: Failed to parse string to level filter: nope. \
+             Possible values: [Error, Warning, Info, Debug, Trace, Off]"
+        );
+    }
 }

@@ -179,6 +179,8 @@ and this project adheres to
 
 ### Fixed
 
+- List all supported log levels in the error for an invalid `--level` value.
+
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
   jail when their minor number is below 100. The kernel pads such minors with
