@@ -3,8 +3,9 @@
 //! Explicit cold-boot NUMA topology and host placement.
 use std::collections::BTreeSet;
 
+use acpi_tables::Sdt;
 use serde::{Deserialize, Serialize};
-use vm_memory::GuestAddress;
+use vm_memory::{Bytes, GuestAddress, GuestMemory};
 
 use crate::vstate::memory::{GuestRegionMmap, MemoryError};
 
@@ -202,6 +203,69 @@ impl NumaConfig {
                 .map(|i| n.host_cpus[i])
         })
     }
+
+    /// ACPI 6.x CPU/memory affinity and locality tables.
+    pub fn tables(&self, layout: &[(GuestAddress, usize, usize)]) -> (NumaTable, NumaTable) {
+        let mut srat = Vec::new();
+        srat.extend(1u32.to_le_bytes());
+        srat.extend(0u64.to_le_bytes());
+        for (domain, node) in self.nodes.iter().enumerate() {
+            for &cpu in &node.vcpus {
+                srat.extend([0, 16, u8::try_from(domain).unwrap(), cpu]);
+                srat.extend(1u32.to_le_bytes());
+                srat.extend([0, 0, 0, 0]);
+                srat.extend(0u32.to_le_bytes());
+            }
+        }
+        for &(base, length, domain) in layout {
+            srat.extend([1, 40]);
+            srat.extend(u32::try_from(domain).unwrap().to_le_bytes());
+            srat.extend(0u16.to_le_bytes());
+            srat.extend(base.0.to_le_bytes());
+            srat.extend((length as u64).to_le_bytes());
+            srat.extend(0u32.to_le_bytes());
+            srat.extend(1u32.to_le_bytes());
+            srat.extend(0u64.to_le_bytes());
+        }
+        let mut slit = (self.nodes.len() as u64).to_le_bytes().to_vec();
+        slit.extend(self.distances.iter().flatten());
+        (
+            NumaTable::new(b"SRAT", 3, srat),
+            NumaTable::new(b"SLIT", 1, slit),
+        )
+    }
+}
+
+/// Byte-encoded ACPI table with a standard checksummed 36-byte header.
+#[derive(Debug)]
+pub struct NumaTable(Vec<u8>);
+impl NumaTable {
+    fn new(signature: &[u8; 4], revision: u8, body: Vec<u8>) -> Self {
+        let mut bytes = Vec::new();
+        bytes.extend(signature);
+        bytes.extend(u32::try_from(36 + body.len()).unwrap().to_le_bytes());
+        bytes.extend([revision, 0]);
+        bytes.extend(b"FIRECKFCVMNUMA");
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(b"FCAT");
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(body);
+        bytes[9] = 0u8.wrapping_sub(bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b)));
+        Self(bytes)
+    }
+}
+impl Sdt for NumaTable {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn write_to_guest<M: GuestMemory>(
+        &mut self,
+        mem: &M,
+        address: GuestAddress,
+    ) -> acpi_tables::Result<()> {
+        mem.write_slice(&self.0, address)?;
+        Ok(())
+    }
 }
 
 /// Select one allowed CPU per NUMA node for opt-in host tests.
@@ -257,7 +321,7 @@ mod tests {
         }
     }
     #[test]
-    fn test_numa_layout() {
+    fn test_numa_layout_and_acpi() {
         let config = config();
         config.validate(64, 1048576).unwrap();
         for (base, size) in [
@@ -279,6 +343,16 @@ mod tests {
                         .map(|r| r.1)
                         .sum::<usize>(),
                     1usize << 39
+                );
+            }
+            let (srat, slit) = config.tables(&layout);
+            assert_eq!(srat.len(), 48 + 64 * 16 + layout.len() * 40);
+            assert_eq!(slit.len(), 48);
+            for table in [srat, slit] {
+                assert_eq!(table.0.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
+                assert_eq!(
+                    u32::from_le_bytes(table.0[4..8].try_into().unwrap()) as usize,
+                    table.len()
                 );
             }
         }
@@ -320,6 +394,8 @@ mod tests {
                 (GuestAddress(4 << 20), 2 << 20, 2)
             ]
         );
+        let (_, slit) = config.tables(&layout);
+        assert_eq!(&slit.0[44..], &[10, 21, 31, 21, 10, 21, 31, 21, 10]);
     }
 
     #[test]
@@ -350,6 +426,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn test_numa_resources_revalidate_preboot_updates() {
         use crate::resources::VmResources;
         let mut resources = VmResources {

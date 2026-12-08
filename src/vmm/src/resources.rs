@@ -102,6 +102,8 @@ pub enum CustomCpuTemplateOrPath {
 #[serde(rename_all = "kebab-case")]
 #[allow(missing_docs)]
 pub struct VmmConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numa: Option<crate::numa::NumaConfig>,
     pub balloon: Option<BalloonDeviceConfig>,
     pub drives: Vec<BlockDeviceConfig>,
     pub boot_source: BootSourceConfig,
@@ -294,6 +296,9 @@ impl VmResources {
             resources.set_enclave_config(enclave);
         }
 
+        resources.numa = vmm_config.numa;
+        resources.validate_numa().map_err(ResourcesError::Numa)?;
+
         for config in vmm_config.device_passthrough {
             resources.device_passthrough.add(config)?;
         }
@@ -304,8 +309,8 @@ impl VmResources {
     /// Validate again at boot, including changes made through the preboot API.
     pub fn validate_numa(&self) -> Result<(), String> {
         if let Some(numa) = &self.numa {
-            if !self.pci_enabled {
-                return Err("NUMA requires --enable-pci".into());
+            if !cfg!(target_arch = "x86_64") || !self.pci_enabled {
+                return Err("NUMA requires x86_64 and --enable-pci".into());
             }
             numa.validate(
                 self.machine_config.vcpu_count,
@@ -792,6 +797,7 @@ impl From<&VmResources> for VmmConfig {
             memory_hotplug: resources.memory_hotplug.clone(),
             enclave: resources.enclave.clone(),
             device_passthrough: resources.device_passthrough.configs.clone(),
+            numa: resources.numa.clone(),
         }
     }
 }
