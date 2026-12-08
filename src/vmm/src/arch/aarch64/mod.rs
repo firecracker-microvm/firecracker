@@ -194,6 +194,7 @@ pub fn configure_system_for_boot(
         device_manager,
         vm.get_irqchip(),
         initrd,
+        vm.common.numa.as_ref(),
     )?;
 
     let fdt_address = GuestAddress(get_fdt_addr(vm.guest_memory()));
@@ -285,21 +286,24 @@ pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Opti
 
 // Auxiliary function to get the address where the device tree blob is loaded.
 fn get_fdt_addr(mem: &GuestMemoryMmap) -> u64 {
-    // Find the first (and only) DRAM region.
-    let dram_region = mem
+    // NUMA can split the first contiguous RAM range into several mappings.
+    // Keep the FDT and initrd below the first hole, as for unsplit RAM.
+    let mut end = layout::DRAM_MEM_START;
+    for region in mem
         .iter()
-        .find(|region| region.region_type == GuestRegionType::Dram)
-        .unwrap();
+        .filter(|region| region.region_type == GuestRegionType::Dram)
+    {
+        if region.start_addr().0 != end {
+            break;
+        }
+        end = region.last_addr().0 + 1;
+    }
 
     // If the memory allocated is smaller than the size allocated for the FDT,
     // we return the start of the DRAM so that
     // we allow the code to try and load the FDT.
-    dram_region
-        .last_addr()
-        .checked_sub(layout::FDT_MAX_SIZE as u64 - 1)
-        .filter(|&addr| mem.address_in_range(addr))
-        .map(|addr| addr.raw_value())
-        .unwrap_or(layout::DRAM_MEM_START)
+    end.saturating_sub(layout::FDT_MAX_SIZE as u64)
+        .max(layout::DRAM_MEM_START)
 }
 
 /// Load linux kernel into guest memory.
@@ -477,5 +481,27 @@ mod tests {
 
         let mem = arch_mem(FDT_MAX_SIZE + 0x1000);
         assert_eq!(get_fdt_addr(&mem), 0x1000 + DRAM_MEM_START);
+    }
+
+    #[test]
+    fn test_boot_data_placement_ignores_numa_splits_but_stops_at_holes() {
+        let mib = 1 << 20;
+        let ranges = [
+            (GuestAddress(DRAM_MEM_START), 8 * mib),
+            (GuestAddress(DRAM_MEM_START + 8 * mib as u64), 56 * mib),
+            (GuestAddress(DRAM_MEM_START + 128 * mib as u64), 64 * mib),
+        ];
+        let regions = crate::vstate::memory::anonymous(
+            &ranges,
+            false,
+            crate::vmm_config::machine_config::HugePageConfig::None,
+        )
+        .unwrap();
+        let mem = crate::vstate::memory::test_utils::into_region_ext(regions);
+        assert_eq!(get_fdt_addr(&mem), DRAM_MEM_START + 62 * mib as u64);
+        assert_eq!(
+            initrd_load_addr(&mem, 16 * mib),
+            Some(DRAM_MEM_START + 46 * mib as u64)
+        );
     }
 }

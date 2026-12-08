@@ -1682,7 +1682,7 @@ definitions:
 
   NumaConfig:
     type: object
-    description: Explicit x86_64 cold-boot CPU, memory and PCI locality. Requires --enable-pci. Config-file only.
+    description: Explicit x86_64 or aarch64 cold-boot CPU, memory and PCI locality. Requires --enable-pci. Config-file only.
     required: [nodes, distances]
     properties:
       nodes:
@@ -1693,7 +1693,7 @@ definitions:
           $ref: "#/definitions/NumaNode"
       distances:
         type: array
-        description: Square row-major SLIT matrix. Local distance is 10; remote distances exceed 10.
+        description: Square row-major NUMA distance matrix. Local distance is 10; remote distances exceed 10. Must be symmetric on aarch64.
         items:
           type: array
           items:

@@ -20,6 +20,7 @@ use crate::devices::acpi::vmclock::{VMCLOCK_SIZE, VmClock};
 use crate::devices::acpi::vmgenid::{VMGENID_MEM_SIZE, VmGenId};
 use crate::devices::pci::PciSegment;
 use crate::initrd::InitrdConfig;
+use crate::numa::NumaConfig;
 use crate::pci::bus::PCI_MMIO_CONFIG_SIZE_PER_SEGMENT;
 use crate::vstate::memory::{Address, GuestMemoryMmap, GuestRegionType};
 
@@ -61,6 +62,8 @@ pub enum FdtError {
     CreateFdt(#[from] VmFdtError),
     /// Guest memory region of {0} bytes is smaller than the reserved system memory size of {1} bytes.
     GuestMemoryTooSmall(u64, u64),
+    /// Invalid guest NUMA layout: {0}
+    Numa(String),
     /// Read cache info error: {0}
     ReadCacheInfo(String),
     /// Failure in writing FDT in memory: {0}
@@ -76,6 +79,7 @@ pub fn create_fdt(
     device_manager: &DeviceManager,
     gic_device: &GICDevice,
     initrd: &Option<InitrdConfig>,
+    numa: Option<&NumaConfig>,
 ) -> Result<Vec<u8>, FdtError> {
     // Allocate stuff necessary for storing the blob.
     let mut fdt_writer = FdtWriter::new()?;
@@ -94,8 +98,11 @@ pub fn create_fdt(
     // This is not mandatory but we use it to point the root node to the node
     // containing description of the interrupt controller for this VM.
     fdt_writer.property_u32("interrupt-parent", GIC_PHANDLE)?;
-    create_cpu_nodes(&mut fdt_writer, &vcpu_mpidr)?;
-    create_memory_nodes(&mut fdt_writer, guest_mem)?;
+    create_cpu_nodes(&mut fdt_writer, &vcpu_mpidr, numa)?;
+    create_memory_nodes(&mut fdt_writer, guest_mem, numa)?;
+    if let Some(numa) = numa {
+        create_numa_distances(&mut fdt_writer, numa)?;
+    }
     create_chosen_node(&mut fdt_writer, cmdline, initrd)?;
     create_gic_node(&mut fdt_writer, gic_device)?;
     create_timer_node(&mut fdt_writer)?;
@@ -117,7 +124,11 @@ pub fn create_fdt(
 }
 
 // Following are the auxiliary function for creating the different nodes that we append to our FDT.
-fn create_cpu_nodes(fdt: &mut FdtWriter, vcpu_mpidr: &[u64]) -> Result<(), FdtError> {
+fn create_cpu_nodes(
+    fdt: &mut FdtWriter,
+    vcpu_mpidr: &[u64],
+    numa: Option<&NumaConfig>,
+) -> Result<(), FdtError> {
     // Since the L1 caches are not shareable among CPUs and they are direct attributes of the
     // cpu in the device tree, we process the L1 and non-L1 caches separately.
     // We use sysfs for extracting the cache information.
@@ -143,6 +154,13 @@ fn create_cpu_nodes(fdt: &mut FdtWriter, vcpu_mpidr: &[u64]) -> Result<(), FdtEr
         // Set the field to first 24 bits of the MPIDR - Multiprocessor Affinity Register.
         // See http://infocenter.arm.com/help/index.jsp?topic=/com.arm.doc.ddi0488c/BABHBJCI.html.
         fdt.property_u64("reg", mpidr & 0x7FFFFF)?;
+        if let Some(numa) = numa {
+            let domain = u8::try_from(cpu_index)
+                .ok()
+                .and_then(|index| numa.guest_node(index))
+                .ok_or_else(|| FdtError::Numa(format!("vCPU {cpu_index} has no NUMA domain")))?;
+            fdt.property_u32("numa-node-id", domain)?;
+        }
 
         for cache in l1_caches.iter() {
             // Please check out
@@ -224,7 +242,11 @@ fn create_cpu_nodes(fdt: &mut FdtWriter, vcpu_mpidr: &[u64]) -> Result<(), FdtEr
     Ok(())
 }
 
-fn create_memory_nodes(fdt: &mut FdtWriter, guest_mem: &GuestMemoryMmap) -> Result<(), FdtError> {
+fn create_memory_nodes(
+    fdt: &mut FdtWriter,
+    guest_mem: &GuestMemoryMmap,
+    numa: Option<&NumaConfig>,
+) -> Result<(), FdtError> {
     // See https://github.com/torvalds/linux/blob/master/Documentation/devicetree/booting-without-of.txt#L960
     // for an explanation of this.
 
@@ -247,15 +269,20 @@ fn create_memory_nodes(fdt: &mut FdtWriter, guest_mem: &GuestMemoryMmap) -> Resu
             )
         })
         .collect();
+    let layout = if let Some(numa) = numa {
+        numa.regions(&ranges).map_err(FdtError::Numa)?
+    } else {
+        ranges.iter().map(|&(base, size)| (base, size, 0)).collect()
+    };
     let reserved_end = super::layout::DRAM_MEM_START + super::layout::SYSTEM_MEM_SIZE;
     let mut count = 0;
-    for &(base, size) in &ranges {
+    for (base, size, domain) in layout {
         let end = base.raw_value() + size as u64;
         let start = base.raw_value().max(reserved_end);
         if end <= start {
             continue;
         }
-        let name = if ranges.len() == 1 {
+        let name = if numa.is_none() && ranges.len() == 1 {
             "memory@ram".to_string()
         } else {
             format!("memory@{start:x}")
@@ -263,6 +290,12 @@ fn create_memory_nodes(fdt: &mut FdtWriter, guest_mem: &GuestMemoryMmap) -> Resu
         let mem = fdt.begin_node(&name)?;
         fdt.property_string("device_type", "memory")?;
         fdt.property_array_u64("reg", &[start, end - start])?;
+        if numa.is_some() {
+            fdt.property_u32(
+                "numa-node-id",
+                u32::try_from(domain).expect("at most 64 domains"),
+            )?;
+        }
         fdt.end_node(mem)?;
         count += 1;
     }
@@ -272,6 +305,20 @@ fn create_memory_nodes(fdt: &mut FdtWriter, guest_mem: &GuestMemoryMmap) -> Resu
             super::layout::SYSTEM_MEM_SIZE,
         ));
     }
+    Ok(())
+}
+
+fn create_numa_distances(fdt: &mut FdtWriter, numa: &NumaConfig) -> Result<(), FdtError> {
+    let node = fdt.begin_node("distance-map")?;
+    fdt.property_string("compatible", "numa-distance-map-v1")?;
+    let mut cells = Vec::new();
+    for (source, row) in (0u32..).zip(&numa.distances) {
+        for (target, &distance) in (0u32..).zip(row) {
+            cells.extend([source, target, u32::from(distance)]);
+        }
+    }
+    fdt.property_array_u32("distance-matrix", &cells)?;
+    fdt.end_node(node)?;
     Ok(())
 }
 
@@ -688,16 +735,65 @@ mod tests {
     }
 
     #[test]
+    fn test_numa_fdt_cpu_memory_and_distance_domains() {
+        let numa = NumaConfig {
+            nodes: vec![
+                crate::numa::NumaNode {
+                    host_node: 8,
+                    vcpus: vec![1],
+                    host_cpus: vec![11],
+                    memory_mib: 16,
+                },
+                crate::numa::NumaNode {
+                    host_node: 32,
+                    vcpus: vec![0],
+                    host_cpus: vec![13],
+                    memory_mib: 16,
+                },
+            ],
+            distances: vec![vec![10, 31], vec![31, 10]],
+        };
+        numa.validate(2, 32).unwrap();
+        let mut writer = FdtWriter::new().unwrap();
+        let root = writer.begin_node("").unwrap();
+        create_cpu_nodes(&mut writer, &[0, 0x100], Some(&numa)).unwrap();
+        create_memory_nodes(&mut writer, &fragmented_memory(), Some(&numa)).unwrap();
+        create_numa_distances(&mut writer, &numa).unwrap();
+        writer.end_node(root).unwrap();
+        let tree = device_tree::DeviceTree::load(&writer.finish().unwrap()).unwrap();
+        let cpus = &tree.root.children[0].children;
+        assert_eq!(cells(&cpus[0], "numa-node-id"), [1]);
+        assert_eq!(cells(&cpus[1], "numa-node-id"), [0]);
+        assert_eq!(cells(&cpus[1], "reg"), [0, 0x100]);
+        let first = &tree.root.children[1];
+        let second = &tree.root.children[2];
+        assert_eq!(cells(first, "numa-node-id"), [0]);
+        assert_eq!(cells(first, "reg"), [0, 0x8020_0000, 0, 14 << 20]);
+        assert_eq!(cells(second, "numa-node-id"), [1]);
+        assert_eq!(cells(second, "reg"), [0, 0x8200_0000, 0, 16 << 20]);
+        assert_eq!(
+            cells(&tree.root.children[3], "distance-matrix"),
+            [0, 0, 10, 0, 1, 31, 1, 0, 31, 1, 1, 10]
+        );
+    }
+
+    #[test]
     fn test_memory_fdt_preserves_all_ram_fragments_without_numa() {
         let mut writer = FdtWriter::new().unwrap();
         let root = writer.begin_node("").unwrap();
-        create_memory_nodes(&mut writer, &fragmented_memory()).unwrap();
+        create_memory_nodes(&mut writer, &fragmented_memory(), None).unwrap();
         writer.end_node(root).unwrap();
         let tree = device_tree::DeviceTree::load(&writer.finish().unwrap()).unwrap();
         assert_eq!(tree.root.children.len(), 2);
         assert_eq!(
             cells(&tree.root.children[1], "reg"),
             [0, 0x8200_0000, 0, 16 << 20]
+        );
+        assert!(
+            tree.root
+                .children
+                .iter()
+                .all(|node| node.props.iter().all(|(name, _)| name != "numa-node-id"))
         );
     }
 
@@ -706,7 +802,7 @@ mod tests {
         let mem = arch_mem(u64_to_usize(crate::arch::aarch64::layout::SYSTEM_MEM_SIZE) - 0x1000);
         let mut fdt = FdtWriter::new().unwrap();
         assert!(matches!(
-            create_memory_nodes(&mut fdt, &mem),
+            create_memory_nodes(&mut fdt, &mem, None),
             Err(FdtError::GuestMemoryTooSmall(..))
         ));
     }
@@ -777,6 +873,7 @@ mod tests {
             &device_manager,
             &gic,
             &Some(initrd),
+            None,
         )
         .unwrap();
         let generated_fdt = device_tree::DeviceTree::load(&dtb_bytes).unwrap();

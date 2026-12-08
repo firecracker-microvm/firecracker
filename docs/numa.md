@@ -1,10 +1,10 @@
 # NUMA configuration
 
 The optional `numa` configuration-file section explicitly lists guest domains,
-their vCPUs, host CPUs, host NUMA nodes, RAM sizes and the SLIT distance matrix.
+their vCPUs, host CPUs, host NUMA nodes, RAM sizes and the NUMA distance matrix.
 Guest proximity domains are numbered by array index. Host node IDs need not be
-contiguous. This Firecracker implementation supports up to 64 vCPUs and requires
-x86_64 KVM and `--enable-pci`.
+contiguous. This Firecracker implementation supports up to 64 vCPUs on x86_64
+and aarch64 KVM. This mode requires `--enable-pci`.
 
 ```json
 {
@@ -48,9 +48,14 @@ x86_64 KVM and `--enable-pci`.
 CPU and RAM totals must match the machine configuration. CPU membership and
 effective affinity are validated before startup. RAM receives `MPOL_BIND` before
 first touch or VFIO pinning, and each vCPU pins to its supplied host CPU before
-entering KVM. ACPI SRAT and SLIT describe the supplied guest layout. The caller
-must select and reserve suitable host resources; CPU affinity alone does not
-reserve a CPU.
+entering KVM. ACPI SRAT/SLIT on x86_64 and device-tree NUMA properties on
+aarch64 describe the supplied guest layout. ARM distances must be symmetric. The
+caller must select and reserve suitable host resources; CPU affinity alone does
+not reserve a CPU.
+
+On aarch64, CPU and RAM nodes carry `numa-node-id` and `distance-map` describes
+the configured distances. Memory descriptions include every RAM fragment,
+excluding MMIO holes and the initial reserved system-memory area.
 
 RAM ranges follow `machine-config.pci_mmio64` when supplied, then split at NUMA
 boundaries. PCI MMIO holes do not count toward a domain's RAM total.

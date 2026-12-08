@@ -12,6 +12,8 @@ and this project adheres to
 
 - VFIO MSI interrupts for assigned devices without MSI-X, including bounded
   multiple messages and per-vector masking.
+- Explicit aarch64 NUMA through device-tree CPU and RAM locality and NUMA
+  distances.
 - Added `pci_mmio64.base_gib` and `pci_mmio64.size_gib` machine settings for the
   preboot PCI MMIO64 aperture on x86_64 and aarch64. See
   [PCI MMIO64 configuration](docs/pci-mmio64.md).

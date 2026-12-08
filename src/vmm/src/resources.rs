@@ -309,8 +309,8 @@ impl VmResources {
     /// Validate again at boot, including changes made through the preboot API.
     pub fn validate_numa(&self) -> Result<(), String> {
         if let Some(numa) = &self.numa {
-            if !cfg!(target_arch = "x86_64") || !self.pci_enabled {
-                return Err("NUMA requires x86_64 and --enable-pci".into());
+            if !self.pci_enabled {
+                return Err("NUMA requires --enable-pci".into());
             }
             numa.validate(
                 self.machine_config.vcpu_count,
