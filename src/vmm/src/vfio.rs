@@ -1310,7 +1310,10 @@ fn vfio_init_device(
     }
 
     let mut config_space = [0_u32; PCI_CONFIG_SPACE_REGS as usize];
-    device.region_read(VFIO_PCI_CONFIG_REGION_INDEX, config_space.as_mut_bytes(), 0);
+    let bytes = config_space.as_mut_bytes();
+    let config_size = device.get_region_size(VFIO_PCI_CONFIG_REGION_INDEX);
+    let len = u64_to_usize(config_size.min(usize_to_u64(bytes.len())));
+    device.region_read(VFIO_PCI_CONFIG_REGION_INDEX, &mut bytes[..len], 0);
     let (msix_cap_and_register, masks) = vfio_get_pci_capabilities(&config_space);
 
     // Only devices with MSI-X cap and irqs are supported
