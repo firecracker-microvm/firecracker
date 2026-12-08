@@ -7,7 +7,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::arch::MAX_GUEST_MEM_SIZE;
 use crate::cpu_config::templates::{CpuTemplateType, CustomCpuTemplate, StaticCpuTemplate};
-use crate::pci::bus::MAX_PCI_BUSES;
 use crate::utils::checked_mib_to_bytes;
 use crate::vmm_config::pci_mmio::{PciMmio64Config, PciMmio64Error};
 use crate::vmm_config::snapshot::{MemBackendConfig, MemBackendType};
@@ -16,7 +15,7 @@ use crate::vmm_config::snapshot::{MemBackendConfig, MemBackendType};
 pub const DEFAULT_MEM_SIZE_MIB: usize = 128;
 /// The maximum number of PCIe hot-plug ports. Each port starts a secondary bus,
 /// and the root bus takes one of the bus numbers.
-pub const MAX_PCIE_HOTPLUG_PORTS: u8 = MAX_PCI_BUSES - 1;
+pub const MAX_PCIE_HOTPLUG_PORTS: u8 = 31;
 
 /// Errors associated with configuring the microVM.
 #[rustfmt::skip]
