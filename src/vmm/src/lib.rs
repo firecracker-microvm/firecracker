@@ -92,6 +92,8 @@ pub mod logger;
 pub mod mem_backend;
 /// microVM Metadata Service MMDS
 pub mod mmds;
+/// Explicit cold-boot NUMA support.
+pub mod numa;
 /// PCI specific emulation code.
 pub mod pci;
 /// Save/restore utilities.

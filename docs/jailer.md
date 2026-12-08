@@ -24,6 +24,7 @@ jailer --id <id> \
        [--chroot-base-dir <chroot_base>] \
        [--netns <netns>] \
        [--resource-limit <resource=value>] \
+       [--numa-node <host_node>] \
        [--daemonize] \
        [--new-pid-ns] \
        [--...extra arguments for Firecracker]
@@ -96,13 +97,19 @@ Here is an example on how to set multiple resource limits using this argument:
 --resource-limit fsize=250000000 --resource-limit no-file=1024
 ```
 
+- `--numa-node` copies CPU-membership metadata for a selected host NUMA node
+  into the jail. Repeat it for every node used by the VM's explicit NUMA
+  configuration. It does not select devices or change PCI placement.
+
 - When present, `--daemonize` causes the jailer to call `setsid()` and redirect
   all three standard I/O file descriptors to `/dev/null`.
+
 - When present, `--new-pid-ns` causes the jailer to spawn the provided binary
   into a new PID namespace. It makes use of the libc `clone()` function with the
   `CLONE_NEWPID` flag. As a result, the jailer and the process running the exec
   file have different PIDs. The PID of the child process is stored in the jail
   root directory inside `<exec_file_name>.pid`.
+
 - The jailer adheres to the "end of command options" convention, meaning all
   parameters specified after `--` are forwarded to Firecracker. For example,
   this can be paired with the `--config-file` Firecracker argument to specify a
