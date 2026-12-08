@@ -85,6 +85,8 @@ pub enum VfioError {
     MsixConfig(#[from] InterruptError),
     /// Device does not provide MSIx irq
     NoMsixIrq,
+    /// Device {0} has no mappable 64-bit prefetchable BAR for peer DMA
+    NoPeerDmaBar(String),
     /// KVM failed to create KVM_DEV_TYPE_VFIO device: {0}
     KvmCreateVfioDevice(kvm_ioctls::Error),
     /// BAR{0} MSI-X table at offset {1:#x} size {2:#x} does not fit in region of size {3:#x}
@@ -258,8 +260,11 @@ impl VfioDevice {
         self.device
             .region_read(VFIO_PCI_CONFIG_REGION_INDEX, command.as_mut_bytes(), offset);
         let command = command & !mask;
-        self.device
-            .region_write(VFIO_PCI_CONFIG_REGION_INDEX, &command.as_bytes()[..2], offset);
+        self.device.region_write(
+            VFIO_PCI_CONFIG_REGION_INDEX,
+            &command.as_bytes()[..2],
+            offset,
+        );
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -304,14 +309,20 @@ impl VfioDevice {
         for mapping in &self.bar_mappings {
             let bar_idx = mapping.bar_idx;
             let iova = mapping.gpa;
-            let pci_bar = self.bars.vmm_bars.bars[usize::from(bar_idx)];
             if bar.is_some_and(|index| index != bar_idx)
-                || dma.mappings.iter().any(|entry| entry.iova == iova)
-                || (self.config.peer_dma && !(pci_bar.is_64bit() && pci_bar.is_prefetchable()))
+                || (self.config.peer_dma && !vfio_peer_dma_bar(&self.bars.vmm_bars, bar_idx))
             {
                 continue;
             }
             let offset = mapping.bar_offset;
+            if self.config.peer_dma && self.bars.vmm_bars.get_bar_addr(bar_idx) + offset != iova {
+                // A failed relocation and rollback can leave a KVM slot at the rejected address.
+                error!("VFIO BAR {bar_idx} mapping at {iova:#x} does not match its guest address");
+                return false;
+            }
+            if dma.mappings.iter().any(|entry| entry.iova == iova) {
+                continue;
+            }
             // Export the individual sparse mmap range. The DMA-BUF's offset zero
             // then corresponds to the beginning of this range, including when
             // the range starts at a nonzero offset within the BAR.
@@ -376,7 +387,7 @@ impl VfioDevice {
         if !self.map_bar_dma(bar) && self.config.peer_dma {
             // A later attempt to enable memory decoding can retry the imports.
             self.unmap_bar_dma(None);
-            self.clear_command_bits(COMMAND_MEMORY_SPACE_ENABLE | COMMAND_BUS_MASTER_ENABLE);
+            self.clear_command_bits(COMMAND_MEMORY_SPACE_ENABLE);
         }
     }
 
@@ -412,12 +423,14 @@ impl VfioDevice {
     }
 
     fn restore_rejected_peer_bar(&mut self, bar_idx: u8) -> bool {
-        let bar = self.bars.vmm_bars.bars[usize::from(bar_idx)];
         if self.config.peer_dma
-            && self.bars.guest_bars.get_bar_addr(bar_idx) != self.bars.vmm_bars.get_bar_addr(bar_idx)
-            && bar.is_64bit()
-            && bar.is_prefetchable()
-            && self.bar_mappings.iter().any(|mapping| mapping.bar_idx == bar_idx)
+            && self.bars.guest_bars.get_bar_addr(bar_idx)
+                != self.bars.vmm_bars.get_bar_addr(bar_idx)
+            && vfio_peer_dma_bar(&self.bars.vmm_bars, bar_idx)
+            && self
+                .bar_mappings
+                .iter()
+                .any(|mapping| mapping.bar_idx == bar_idx)
         {
             self.restore_guest_bar(bar_idx);
             return true;
@@ -624,11 +637,12 @@ fn vfio_device_memory_space_enabled(device: &InternalVfioDevice) -> bool {
     result & COMMAND_MEMORY_SPACE_ENABLE != 0
 }
 
-fn vfio_command_disables_memory(offset: u8, data: &[u8]) -> bool {
-    offset == 0
-        && data
-            .first()
-            .is_some_and(|byte| u32::from(*byte) & COMMAND_MEMORY_SPACE_ENABLE == 0)
+fn vfio_command_memory_enable(offset: u8, data: &[u8]) -> Option<bool> {
+    if offset != 0 {
+        return None;
+    }
+    data.first()
+        .map(|byte| u32::from(*byte) & COMMAND_MEMORY_SPACE_ENABLE != 0)
 }
 
 fn vfio_device_reset_command_reg(device: &InternalVfioDevice) {
@@ -713,12 +727,20 @@ impl PciDevice for VfioDevice {
             handled = true;
 
             let mem_enabled_before = vfio_device_memory_space_enabled(&self.device);
+            let requested_memory = vfio_command_memory_enable(offset, data);
 
-            let disabling_memory = self.bar_dma.is_some()
-                && mem_enabled_before
-                && vfio_command_disables_memory(offset, data);
+            let disabling_memory =
+                self.bar_dma.is_some() && mem_enabled_before && requested_memory == Some(false);
             if disabling_memory && !self.unmap_bar_dma(None) {
                 self.map_bar_dma_or_disable(None);
+                return None;
+            }
+
+            // Remove any mappings left by a failed import before re-enabling
+            // memory decoding or relocating a BAR.
+            let enabling_peer_memory =
+                self.config.peer_dma && !mem_enabled_before && requested_memory == Some(true);
+            if enabling_peer_memory && !self.unmap_bar_dma(None) {
                 return None;
             }
 
@@ -1728,6 +1750,13 @@ fn vfio_init_device(
     let bars = VfioBars::new(vm.clone(), &bar_infos)?;
 
     let (areas, emulated_areas) = vfio_calculate_bar_areas(&bars.vmm_bars, &bar_infos, &msix_cap)?;
+    if config.peer_dma
+        && !areas
+            .iter()
+            .any(|area| vfio_peer_dma_bar(&bars.vmm_bars, area.bar_idx))
+    {
+        return Err(VfioError::NoPeerDmaBar(config.id));
+    }
     if !emulated_areas
         .iter()
         .any(|area| area.bar_idx == msix_cap.table_bir())
@@ -1769,6 +1798,11 @@ fn vfio_init_device(
     };
 
     Ok(vfio_device)
+}
+
+fn vfio_peer_dma_bar(bars: &Bars, bar_idx: u8) -> bool {
+    let bar = bars.bars[usize::from(bar_idx)];
+    bar.is_64bit() && bar.is_prefetchable()
 }
 
 /// Performs device teardown.
@@ -1848,13 +1882,26 @@ mod tests {
     use crate::vstate::vm::tests::setup_vm;
 
     #[test]
-    fn test_vfio_command_disables_memory() {
-        assert!(vfio_command_disables_memory(0, &[0]));
-        assert!(vfio_command_disables_memory(0, &[4, 0, 0, 0]));
-        assert!(!vfio_command_disables_memory(0, &[2, 0]));
-        assert!(!vfio_command_disables_memory(1, &[0]));
-        assert!(!vfio_command_disables_memory(2, &[0, 0]));
-        assert!(!vfio_command_disables_memory(0, &[]));
+    fn test_vfio_command_memory_enable() {
+        assert_eq!(vfio_command_memory_enable(0, &[0]), Some(false));
+        assert_eq!(vfio_command_memory_enable(0, &[4, 0, 0, 0]), Some(false));
+        assert_eq!(vfio_command_memory_enable(0, &[2, 0]), Some(true));
+        assert_eq!(vfio_command_memory_enable(1, &[0]), None);
+        assert_eq!(vfio_command_memory_enable(2, &[0, 0]), None);
+        assert_eq!(vfio_command_memory_enable(0, &[]), None);
+    }
+
+    #[test]
+    fn test_vfio_peer_dma_bar() {
+        let mut bars = Bars::default();
+        bars.set_bar_64(0, 0x1_0000_0000, 0x1000, BarPrefetchable::Yes);
+        bars.set_bar_64(2, 0x2_0000_0000, 0x1000, BarPrefetchable::No);
+        bars.set_bar_32(4, 0x1000, 0x1000, BarPrefetchable::Yes);
+        bars.set_bar_32(5, 0x2000, 0x1000, BarPrefetchable::No);
+        assert!(vfio_peer_dma_bar(&bars, 0));
+        assert!(!vfio_peer_dma_bar(&bars, 2));
+        assert!(!vfio_peer_dma_bar(&bars, 4));
+        assert!(!vfio_peer_dma_bar(&bars, 5));
     }
 
     fn dummy_raw_bar_info(bar_value: u32, size: u64) -> VfioBarInfo {
