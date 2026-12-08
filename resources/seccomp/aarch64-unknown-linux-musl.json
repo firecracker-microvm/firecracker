@@ -1613,26 +1613,6 @@
             },
             {
                 "syscall": "mmap",
-                "comment": "Used by io_uring for mapping the queues during drive patch",
-                "args": [
-                    {
-                        "index": 3,
-                        "type": "dword",
-                        "op": "eq",
-                        "val": 32769,
-                        "comment": "libc::MAP_SHARED | libc::MAP_POPULATE"
-                    },
-                    {
-                        "index": 2,
-                        "type": "dword",
-                        "op": {"masked_eq": 4},
-                        "val": 0,
-                        "comment": "Ensure PROT_EXEC is not set"
-                    }
-                ]
-            },
-            {
-                "syscall": "mmap",
                 "comment": "Used for reading the timezone in LocalTime::now()",
                 "args": [
                     {
@@ -1734,7 +1714,7 @@
             },
             {
                 "syscall": "openat",
-                "comment": "Used to open the replacement backing file during drive patch and rescan"
+                "comment": "Used for reading the local timezone from /etc/localtime"
             },
             {
                 "syscall": "close"
@@ -1742,14 +1722,6 @@
             {
                 "syscall": "io_uring_enter",
                 "comment": "Used for submitting io_uring requests"
-            },
-            {
-                "syscall": "io_uring_setup",
-                "comment": "Rebuilding the io_uring ring on the worker thread during drive patch (update_file)"
-            },
-            {
-                "syscall": "io_uring_register",
-                "comment": "Registering fixed fds/opcode restrictions when rebuilding the ring on drive patch"
             },
             {
                 "syscall": "gettid",
@@ -1772,28 +1744,8 @@
                 ]
             },
             {
-                "syscall": "fcntl",
-                "comment": "Used by snapshotting, drive patching and rescanning",
-                "args": [
-                    {
-                        "index": 1,
-                        "type": "dword",
-                        "op": "eq",
-                        "val": 2,
-                        "comment": "FCNTL_F_SETFD"
-                    },
-                    {
-                        "index": 2,
-                        "type": "dword",
-                        "op": "eq",
-                        "val": 1,
-                        "comment": "FCNTL_FD_CLOEXEC"
-                    }
-                ]
-            },
-            {
                 "syscall": "fstat",
-                "comment": "Used by disk update"
+                "comment": "Used by discard, to tell a block device from a regular file, and for reading the local timezone from /etc/localtime"
             }
         ]
     }

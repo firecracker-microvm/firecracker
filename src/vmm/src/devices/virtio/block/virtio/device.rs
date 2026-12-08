@@ -486,6 +486,28 @@ fn flush_disk<'a>(queues: impl IntoIterator<Item = &'a mut BlockResources>) {
     }
 }
 
+/// Switches every queue of a drive to a new backing file, all or none: every queue opens its own
+/// descriptor of the new file before any is switched, so that a failure leaves them all on the old
+/// one. The queues must have no I/O in flight. Returns the new sector count.
+fn replace_disks_all_or_none<'a>(
+    queues: impl ExactSizeIterator<Item = &'a mut BlockResources>,
+    disk_image_path: &str,
+    read_only: bool,
+    file_engine_type: FileEngineType,
+) -> Result<u64, VirtioBlockError> {
+    let disks = (0..queues.len())
+        .map(|_| DiskProperties::new(disk_image_path, read_only, file_engine_type))
+        .collect::<Result<Vec<_>, _>>()?;
+    let nsectors = disks
+        .last()
+        .expect("a block device has at least one queue")
+        .nsectors;
+    for (queue, disk) in queues.zip(disks) {
+        queue.disk = disk;
+    }
+    Ok(nsectors)
+}
+
 impl VirtioBlock {
     /// Create a new virtio block device that operates on the given file.
     ///
@@ -616,6 +638,11 @@ impl VirtioBlock {
         &self.resources()[0].disk
     }
 
+    /// Without `num_queues` the drive runs inline, on the VMM thread.
+    fn is_inline(&self) -> bool {
+        self.config.num_queues.is_none()
+    }
+
     pub(crate) fn is_threaded_active(&self) -> bool {
         matches!(self.state, BlockRuntimeState::Threaded(_))
     }
@@ -659,9 +686,12 @@ impl VirtioBlock {
                     handle.kick();
                 }
             }
-            // Workers are paused only while the VM is paused, when rate limiter events are not
-            // polled; resuming kicks them.
-            BlockRuntimeState::Threaded(_) => {}
+            // Whoever paused the workers restarts and kicks them: the resume after a snapshot, or
+            // the disk update that holds the device meanwhile.
+            BlockRuntimeState::Threaded(ThreadedActive {
+                workers: ThreadedWorkers::Paused(_),
+                ..
+            }) => {}
             BlockRuntimeState::Configuring(_, _) => {}
             BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
         }
@@ -675,51 +705,68 @@ impl VirtioBlock {
 
     /// Update the backing file and the config space of the block device.
     pub fn update_disk_image(&mut self, disk_image_path: String) -> Result<(), VirtioBlockError> {
-        let config_path = disk_image_path.clone();
+        // Worker threads run the disk. Take the workers back as for a snapshot, switch the disk of
+        // the queues the device then holds, and start them again: on the old disk if the switch
+        // failed.
+        let running = matches!(
+            self.state,
+            BlockRuntimeState::Threaded(ThreadedActive {
+                workers: ThreadedWorkers::Running(_),
+                ..
+            })
+        );
+        if running {
+            self.prepare_save();
+        }
+        let result = self.switch_disk(disk_image_path);
+        if running {
+            self.kick();
+        }
+        result
+    }
+
+    /// Switches the backing file of a device whose queues it holds.
+    fn switch_disk(&mut self, disk_image_path: String) -> Result<(), VirtioBlockError> {
         let read_only = self.config.is_read_only;
+        let file_engine_type = self.config.file_engine_type;
+        let inline = self.is_inline();
         let nsectors = match &mut self.state {
-            BlockRuntimeState::Configuring(resources, _) => {
-                let (last, rest) = resources
-                    .split_last_mut()
-                    .expect("block device must have at least one queue");
-                for resource in rest {
-                    resource.disk.update(disk_image_path.clone(), read_only)?;
-                }
-                last.disk.update(disk_image_path, read_only)?;
-                last.disk.nsectors
+            // An inline drive keeps its engine, as below: the VMM event loop watches its eventfds
+            // from the first activation on, across resets.
+            BlockRuntimeState::Configuring(resources, _) if inline => {
+                resources[0]
+                    .disk
+                    .update(disk_image_path.clone(), read_only)?;
+                resources[0].disk.nsectors
             }
+            BlockRuntimeState::Configuring(resources, _) => replace_disks_all_or_none(
+                resources.iter_mut(),
+                &disk_image_path,
+                read_only,
+                file_engine_type,
+            )?,
+            // In place: the VMM event loop polls this engine's completion eventfd, which a new
+            // engine would replace.
             BlockRuntimeState::Inline(worker) => {
-                worker.update_disk_image(disk_image_path, read_only)?
+                worker.update_disk_image(disk_image_path.clone(), read_only)?
             }
-            // The paused workers are updated here, the running ones on their threads.
             BlockRuntimeState::Threaded(ThreadedActive {
                 workers: ThreadedWorkers::Paused(paused),
                 ..
-            }) => {
-                let ((_, last), rest) = paused
-                    .split_last_mut()
-                    .expect("threaded block device must have at least one worker");
-                for (_, worker) in rest {
-                    worker.update_disk_image(disk_image_path.clone(), read_only)?;
-                }
-                last.update_disk_image(disk_image_path, read_only)?
-            }
+            }) => replace_disks_all_or_none(
+                paused.iter_mut().map(|(_, worker)| &mut worker.resources),
+                &disk_image_path,
+                read_only,
+                file_engine_type,
+            )?,
             BlockRuntimeState::Threaded(ThreadedActive {
-                workers: ThreadedWorkers::Running(handles),
+                workers: ThreadedWorkers::Running(_),
                 ..
-            }) => {
-                let (last, rest) = handles
-                    .split_last()
-                    .expect("threaded block device must have at least one worker");
-                for handle in rest {
-                    handle.update_disk_image(disk_image_path.clone(), read_only)?;
-                }
-                last.update_disk_image(disk_image_path, read_only)?
-            }
+            }) => unreachable!("running workers are taken back before the switch"),
             BlockRuntimeState::Placeholder => unreachable!("not a runtime state"),
         };
         self.config_space.capacity = nsectors.to_le();
-        self.config.path_on_host = config_path;
+        self.config.path_on_host = disk_image_path;
 
         // Kick the driver to pick up the changes. (But only if the device is already activated).
         if self.is_activated() {
@@ -948,7 +995,7 @@ impl VirtioDevice for VirtioBlock {
             unreachable!("state checked before activation");
         };
 
-        if worker_handles.is_empty() {
+        if self.is_inline() {
             assert_eq!(resources.len(), 1, "inline block must have one queue");
             self.state = BlockRuntimeState::Inline(BlockWorker {
                 resources: resources.pop().unwrap(),
@@ -2265,6 +2312,23 @@ mod tests {
             assert!(!block.resources()[0].is_io_engine_throttled);
             check_flush_requests_batch(IO_URING_NUM_ENTRIES * 2, &vq);
         }
+
+        // Draining the engine for a snapshot makes room too.
+        {
+            let mut block = default_block(FileEngineType::Async);
+
+            let mem = default_mem();
+            let interrupt = default_interrupt();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, IO_URING_NUM_ENTRIES * 4);
+            block.resources_mut()[0].queue = vq.create_queue();
+            block.activate(mem.clone(), interrupt).unwrap();
+
+            add_flush_requests_batch(&mut block, &vq, IO_URING_NUM_ENTRIES + 10);
+            simulate_queue_event(&mut block, Some(false));
+            assert!(block.resources()[0].is_io_engine_throttled);
+            block.prepare_save();
+            assert!(!block.resources()[0].is_io_engine_throttled);
+        }
     }
 
     #[test]
@@ -2491,12 +2555,125 @@ mod tests {
         assert!(block.queue_event(0).is_some());
     }
 
+    /// How many workers of the threaded `block` are paused, taken back from their threads.
+    fn paused_workers(block: &VirtioBlock) -> usize {
+        let BlockRuntimeState::Threaded(active) = &block.state else {
+            panic!("the block device must be active on worker threads");
+        };
+        match &active.workers {
+            ThreadedWorkers::Running(_) => 0,
+            ThreadedWorkers::Paused(paused) => paused.len(),
+        }
+    }
+
+    /// Puts a `VIRTIO_BLK_T_GET_ID` request on `vq` without notifying the device, and returns
+    /// where the device writes the ID. The caller makes sure no worker is processing the queue:
+    /// it is parked, or its last kick was answered (e.g. by `commit_dirty`).
+    fn queue_get_id(vq: &VirtQueue, mem: &GuestMemoryMmap) -> GuestAddress {
+        let (header, id, status) = (0x1000, 0x2000, 0x3000);
+        vq.dtable[0].set(header, 0x1000, VIRTQ_DESC_F_NEXT, 1);
+        vq.dtable[1].set(
+            id,
+            VIRTIO_BLK_ID_BYTES,
+            VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
+            2,
+        );
+        vq.dtable[2].set(status, 0x1000, VIRTQ_DESC_F_WRITE, 0);
+        mem.write_obj::<u32>(VIRTIO_BLK_T_GET_ID, GuestAddress(header))
+            .unwrap();
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+        GuestAddress(id)
+    }
+
+    /// Kicks the threaded `block` and waits until its workers have served what they found: the
+    /// hand-back is answered after the kick.
+    fn serve(block: &mut VirtioBlock) {
+        block.kick();
+        block.prepare_save();
+    }
+
+    /// The ID the device served at `addr`, which is that of the disk it read it from.
+    fn served_id(mem: &GuestMemoryMmap, addr: GuestAddress) -> [u8; VIRTIO_BLK_ID_BYTES as usize] {
+        let mut id = [0; VIRTIO_BLK_ID_BYTES as usize];
+        mem.read_slice(&mut id, addr).unwrap();
+        id
+    }
+
+    #[test]
+    fn test_threaded_update_disk_while_running() {
+        // After an update the running worker serves from the new disk. That the update takes it
+        // back and completes in-flight I/O first is shown by
+        // test_mq_update_disk_while_running_completes_writes.
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            let mut block = default_threaded_block(engine);
+            let mem = default_mem();
+            let interrupt = default_interrupt();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+            set_queue(&mut block, 0, vq.create_queue());
+            block.activate(mem.clone(), interrupt.clone()).unwrap();
+
+            let disk = TempFile::new().unwrap();
+            disk.as_file().set_len(0x2000).unwrap();
+            block
+                .update_disk_image(disk.as_path().to_str().unwrap().to_string())
+                .unwrap();
+            assert_eq!(paused_workers(&block), 0);
+            assert_eq!(u64::from_le(block.config_space.capacity), 16);
+            // Taking the worker back completes its pending I/O, which may signal the used ring.
+            interrupt.ack_interrupt(VirtioInterruptType::Queue(0));
+            assert!(interrupt.has_pending_interrupt(VirtioInterruptType::Config));
+            // Wait for the restarted worker to handle its kick before touching the ring.
+            block.commit_dirty();
+
+            let id_addr = queue_get_id(&vq, &mem);
+            serve(&mut block);
+            assert_eq!(vq.used.idx.get(), 1);
+            assert_eq!(
+                served_id(&mem, id_addr),
+                DiskProperties::build_disk_image_id(disk.as_file())
+            );
+        }
+    }
+
+    #[test]
+    fn test_threaded_update_disk_while_paused() {
+        // Workers taken back for a snapshot are switched where the device holds them, and only
+        // the resume starts them again.
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            let mut block = default_threaded_block(engine);
+            let mem = default_mem();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+            set_queue(&mut block, 0, vq.create_queue());
+            block.activate(mem.clone(), default_interrupt()).unwrap();
+            block.prepare_save();
+            let id_addr = queue_get_id(&vq, &mem);
+
+            let disk = TempFile::new().unwrap();
+            disk.as_file().set_len(0x2000).unwrap();
+            block
+                .update_disk_image(disk.as_path().to_str().unwrap().to_string())
+                .unwrap();
+            assert_eq!(paused_workers(&block), 1);
+            assert_eq!(u64::from_le(block.config_space.capacity), 16);
+            assert_eq!(vq.used.idx.get(), 0);
+
+            serve(&mut block);
+            assert_eq!(vq.used.idx.get(), 1);
+            assert_eq!(
+                served_id(&mem, id_addr),
+                DiskProperties::build_disk_image_id(disk.as_file())
+            );
+        }
+    }
+
     #[test]
     fn test_threaded_update_disk_error() {
         for engine in [FileEngineType::Sync, FileEngineType::Async] {
             let mut block = default_threaded_block(engine);
             let original_config = block.config();
             let original_capacity = block.config_space.capacity;
+            let original_id = block.disk().image_id;
 
             let mem = default_mem();
             let interrupt = default_interrupt();
@@ -2511,7 +2688,18 @@ mod tests {
             assert!(block.update_disk_image(missing_path).is_err());
             assert_eq!(block.config(), original_config);
             assert_eq!(block.config_space.capacity, original_capacity);
+            // Taking the workers back may signal the used ring; only a config interrupt matters.
+            interrupt.ack_interrupt(VirtioInterruptType::Queue(0));
             assert!(!interrupt.has_pending_interrupt(VirtioInterruptType::Config));
+
+            // The worker is running again, and still serves from the old disk. Wait for it to
+            // handle its kick before touching the ring.
+            assert_eq!(paused_workers(&block), 0);
+            block.commit_dirty();
+            let id_addr = queue_get_id(&vq, &mem);
+            serve(&mut block);
+            assert_eq!(vq.used.idx.get(), 1);
+            assert_eq!(served_id(&mem, id_addr), original_id);
         }
     }
 
@@ -2692,6 +2880,7 @@ mod tests {
             vq.dtable[0].set(header_addr, 0x1000, VIRTQ_DESC_F_NEXT, 1);
             vq.dtable[1].set(header_addr + 0x1000, 0x200, VIRTQ_DESC_F_NEXT, 2);
             vq.dtable[2].set(status_addr(idx).0, 0x1000, VIRTQ_DESC_F_WRITE, 3);
+            mem.write_obj(0xffu8, status_addr(idx)).unwrap();
             mem.write_obj(
                 RequestHeader::new(VIRTIO_BLK_T_OUT, u64::from(idx)),
                 GuestAddress(header_addr),
@@ -2873,6 +3062,9 @@ mod tests {
             block.update_disk_image(disk_path.clone()).unwrap();
             assert_eq!(block.config().path_on_host, disk_path);
             assert_eq!(u64::from_le(block.config_space.capacity), 24);
+            // Taking the workers back completes their pending I/O, which may signal the used
+            // rings.
+            interrupt.ack_interrupt(VirtioInterruptType::Queue(0));
             assert!(
                 interrupt.has_pending_interrupt(VirtioInterruptType::Config),
                 "updating an active disk must notify the guest"
@@ -2890,6 +3082,192 @@ mod tests {
             assert!(block.reset());
             for resources in block.resources() {
                 assert_eq!(resources.disk.nsectors, 32);
+            }
+        }
+    }
+
+    #[test]
+    fn test_mq_update_disk_while_running_completes_writes() {
+        use std::os::unix::fs::FileExt;
+
+        use crate::devices::virtio::block::virtio::test_utils::default_config;
+
+        let old = TempFile::new().unwrap();
+        old.as_file().set_len(0x1000).unwrap();
+        let mut config = default_config(
+            old.as_path().to_str().unwrap().to_string(),
+            FileEngineType::Async,
+        );
+        config.num_queues = NonZeroU16::new(2);
+        let mut block = VirtioBlock::new(config).unwrap();
+        block.spawn_worker(Arc::new(vec![])).unwrap();
+
+        let mem = default_mem();
+        let vqs = [
+            VirtQueue::new(GuestAddress(0), &mem, 16),
+            VirtQueue::new(GuestAddress(0x4000), &mem, 16),
+        ];
+        for (idx, vq) in vqs.iter().enumerate() {
+            set_queue(&mut block, idx, vq.create_queue());
+        }
+        block.activate(mem.clone(), default_interrupt()).unwrap();
+
+        // One write per queue, each to its own sector from its own buffers.
+        let status_addr = |idx: u8| GuestAddress(0xa000 + 0x4000 * u64::from(idx));
+        for (idx, vq) in (0u8..).zip(&vqs) {
+            let header_addr = 0x8000 + 0x4000 * u64::from(idx);
+            read_blk_req_descriptors(vq);
+            vq.dtable[0].set(header_addr, 0x1000, VIRTQ_DESC_F_NEXT, 1);
+            vq.dtable[1].set(header_addr + 0x1000, 0x200, VIRTQ_DESC_F_NEXT, 2);
+            vq.dtable[2].set(status_addr(idx).0, 0x1000, VIRTQ_DESC_F_WRITE, 3);
+            mem.write_obj(0xffu8, status_addr(idx)).unwrap();
+            mem.write_obj(
+                RequestHeader::new(VIRTIO_BLK_T_OUT, u64::from(idx)),
+                GuestAddress(header_addr),
+            )
+            .unwrap();
+            mem.write_slice(&[0xa0 + idx; 0x200], GuestAddress(header_addr + 0x1000))
+                .unwrap();
+        }
+
+        // Both workers submit their write; the update takes them back, completing the writes,
+        // before it switches the file under them.
+        block.kick();
+        let new = TempFile::new().unwrap();
+        new.as_file().set_len(0x1000).unwrap();
+        block
+            .update_disk_image(new.as_path().to_str().unwrap().to_string())
+            .unwrap();
+        // Wait for the restarted workers to handle their kick before reading the rings.
+        block.commit_dirty();
+        for (idx, vq) in (0u8..).zip(&vqs) {
+            assert_eq!(vq.used.idx.get(), 1);
+            assert_eq!(
+                u32::from(mem.read_obj::<u8>(status_addr(idx)).unwrap()),
+                VIRTIO_BLK_S_OK
+            );
+        }
+
+        // The writes are in the old file, and the new one is untouched.
+        let mut sector = [0u8; 0x200];
+        for idx in 0u8..2 {
+            old.as_file()
+                .read_exact_at(&mut sector, u64::from(idx) * 0x200)
+                .unwrap();
+            assert_eq!(sector, [0xa0 + idx; 0x200]);
+            new.as_file()
+                .read_exact_at(&mut sector, u64::from(idx) * 0x200)
+                .unwrap();
+            assert_eq!(sector, [0; 0x200]);
+        }
+
+        // Every queue now runs on the new file.
+        block.prepare_save();
+        let BlockRuntimeState::Threaded(ThreadedActive {
+            workers: ThreadedWorkers::Paused(paused),
+            ..
+        }) = &block.state
+        else {
+            panic!("prepare_save must take every worker back");
+        };
+        let new_id = DiskProperties::build_disk_image_id(new.as_file());
+        assert_eq!(paused.len(), 2);
+        for (_, worker) in paused {
+            assert_eq!(worker.resources.disk.image_id, new_id);
+        }
+    }
+
+    #[test]
+    fn test_mq_update_disk_before_spawning_workers() {
+        // A drive with `num_queues` set has no worker threads until they are spawned, and is
+        // still not inline.
+        let disk = TempFile::new().unwrap();
+        disk.as_file().set_len(0x1000).unwrap();
+        let mut config = crate::devices::virtio::block::virtio::test_utils::default_config(
+            disk.as_path().to_str().unwrap().to_string(),
+            FileEngineType::Sync,
+        );
+        config.num_queues = NonZeroU16::new(2);
+        let mut block = VirtioBlock::new(config).unwrap();
+
+        let disk = TempFile::new().unwrap();
+        disk.as_file().set_len(0x2000).unwrap();
+        block
+            .update_disk_image(disk.as_path().to_str().unwrap().to_string())
+            .unwrap();
+        for resources in block.resources() {
+            assert_eq!(resources.disk.nsectors, 16);
+        }
+    }
+
+    #[test]
+    fn test_inline_update_after_reset_keeps_the_completion_evt() {
+        // The VMM event loop still watches the completion eventfd of the first activation.
+        let mut block = default_block(FileEngineType::Async);
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        set_queue(&mut block, 0, vq.create_queue());
+        block.activate(mem, default_interrupt()).unwrap();
+
+        let completion_fd = |block: &VirtioBlock| match &block.resources()[0].disk.file_engine {
+            FileEngine::Async(engine) => engine.completion_evt().as_raw_fd(),
+            FileEngine::Sync(_) => unreachable!("the drive uses the async engine"),
+        };
+        let before = completion_fd(&block);
+        assert!(block.reset());
+        let disk = TempFile::new().unwrap();
+        disk.as_file().set_len(0x2000).unwrap();
+        block
+            .update_disk_image(disk.as_path().to_str().unwrap().to_string())
+            .unwrap();
+        assert_eq!(completion_fd(&block), before);
+        assert_eq!(block.resources()[0].disk.nsectors, 16);
+    }
+
+    #[test]
+    fn test_mq_update_disk_error_keeps_every_queue() {
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            let mut block = default_mq_block(engine, 2);
+            let original_id = block.disk().image_id;
+            let original_capacity = block.config_space.capacity;
+            let mut missing_disk = TempFile::new().unwrap();
+            let missing_path = missing_disk.as_path().to_str().unwrap().to_string();
+            missing_disk.remove().unwrap();
+
+            // Before activation the device holds every queue itself.
+            assert!(block.update_disk_image(missing_path.clone()).is_err());
+            assert_eq!(block.config_space.capacity, original_capacity);
+            for resources in block.resources() {
+                assert_eq!(resources.disk.image_id, original_id);
+            }
+
+            let mem = default_mem();
+            let vqs = [
+                VirtQueue::new(GuestAddress(0), &mem, 16),
+                VirtQueue::new(GuestAddress(0x4000), &mem, 16),
+            ];
+            for (idx, vq) in vqs.iter().enumerate() {
+                set_queue(&mut block, idx, vq.create_queue());
+            }
+            block.activate(mem, default_interrupt()).unwrap();
+
+            assert!(block.update_disk_image(missing_path).is_err());
+            assert_eq!(block.config_space.capacity, original_capacity);
+
+            // No queue switched: both still run on the old file. The update opens the new file
+            // for every queue before it switches any; a missing file fails the first open.
+            assert_eq!(paused_workers(&block), 0);
+            block.prepare_save();
+            let BlockRuntimeState::Threaded(ThreadedActive {
+                workers: ThreadedWorkers::Paused(paused),
+                ..
+            }) = &block.state
+            else {
+                panic!("prepare_save must take every worker back");
+            };
+            assert_eq!(paused.len(), 2);
+            for (_, worker) in paused {
+                assert_eq!(worker.resources.disk.image_id, original_id);
             }
         }
     }
