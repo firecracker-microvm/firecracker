@@ -1703,7 +1703,7 @@ definitions:
   PciTopology:
     type: object
     additionalProperties: false
-    description: Caller-owned segment-zero cold-boot graph. Optional for explicitly placed cold-boot passthrough devices. No layout is inferred from host devices or NUMA nodes.
+    description: Caller-owned cold-boot graph. Optional for explicitly placed cold-boot passthrough devices. No layout is inferred from host devices or NUMA nodes.
     required: [roots, bridges]
     properties:
       roots:
@@ -1714,6 +1714,12 @@ definitions:
           additionalProperties: false
           required: [bus, last_bus]
           properties:
+            segment:
+              type: integer
+              default: 0
+              minimum: 0
+              maximum: 65535
+              description: Guest PCI domain. Distinct per root on aarch64; zero for every root on x86_64. Root bus zero must use segment zero.
             bus:
               type: integer
               minimum: 0
@@ -1726,7 +1732,7 @@ definitions:
               type: integer
               minimum: 0
               maximum: 63
-              description: Guest proximity domain index in numa.nodes, emitted as _PXM. Optional without affinity.
+              description: Guest proximity domain index in numa.nodes, emitted as ACPI _PXM or device-tree numa-node-id. Optional without affinity.
       bridges:
         type: array
         items:

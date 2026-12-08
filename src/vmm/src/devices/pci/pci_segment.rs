@@ -542,6 +542,7 @@ mod tests {
             &mut bytes,
             PCI_MMCONFIG_START,
             &crate::vmm_config::pci_topology::PciRootConfig {
+                segment: 0,
                 bus: 0,
                 last_bus: 16,
                 numa_node: Some(0),
@@ -555,6 +556,7 @@ mod tests {
             &mut bytes,
             PCI_MMCONFIG_START,
             &crate::vmm_config::pci_topology::PciRootConfig {
+                segment: 0,
                 bus: 17,
                 last_bus: 39,
                 numa_node: Some(1),

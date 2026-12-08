@@ -32,7 +32,6 @@ def _host_nodes():
     return nodes
 
 
-@pytest.mark.skipif(platform.machine() != "x86_64", reason="requires x86 ACPI")
 @pin_pci(True)
 @pytest.mark.parametrize("aperture", [None, {"base_gib": 16, "size_gib": 8}])
 def test_explicit_pci_roots_and_numa(uvm, aperture):
@@ -93,6 +92,10 @@ def test_explicit_pci_roots_and_numa(uvm, aperture):
     }
     if aperture is not None:
         config["machine-config"]["pci_mmio64"] = aperture
+    domain = 0
+    if platform.machine() == "aarch64":
+        domain = 7
+        config["pci-topology"]["roots"][1]["segment"] = domain
     path = Path(vm.chroot()) / "topology.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     vm.jailer.extra_args["config-file"] = path.name
@@ -104,7 +107,7 @@ def test_explicit_pci_roots_and_numa(uvm, aperture):
         ).stdout.strip() == str(guest_node)
     assert (
         vm.ssh.check_output(
-            "cat /sys/bus/pci/devices/0000:14:0d.0/numa_node"
+            f"cat /sys/bus/pci/devices/{domain:04x}:14:0d.0/numa_node"
         ).stdout.strip()
         == "0"
     )
@@ -114,7 +117,7 @@ def test_explicit_pci_roots_and_numa(uvm, aperture):
     assert full_config["machine-config"].get("pci_mmio64") == aperture
     base = (aperture or {"base_gib": 256})["base_gib"] << 30
     size = (aperture or {"size_gib": 256})["size_gib"] << 30
-    # Only root zero has BARs in this hardware-free configuration. Its ACPI
+    # Only root zero has BARs in this hardware-free configuration. Its firmware
     # window must advertise the caller's aperture rather than the defaults.
     resources = vm.ssh.check_output("cat /proc/iomem").stdout
     assert any(

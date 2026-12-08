@@ -16,13 +16,14 @@ use super::cache_info::{CacheEntry, read_cache_config};
 use super::gic::GICDevice;
 use crate::device_manager::DeviceManager;
 use crate::device_manager::mmio::MMIODeviceInfo;
+use crate::device_manager::pci_mngr::PciDevices;
 use crate::devices::acpi::vmclock::{VMCLOCK_SIZE, VmClock};
 use crate::devices::acpi::vmgenid::{VMGENID_MEM_SIZE, VmGenId};
-use crate::devices::pci::PciSegment;
 use crate::initrd::InitrdConfig;
 use crate::numa::NumaConfig;
 use crate::pci::PciSBDF;
 use crate::pci::bus::PCI_MMIO_CONFIG_SIZE_PER_SEGMENT;
+use crate::vmm_config::pci_topology::PciRootConfig;
 use crate::vstate::memory::{Address, GuestMemoryMmap, GuestRegionType};
 
 // This is a value for uniquely identifying the FDT node declaring the interrupt controller.
@@ -104,7 +105,14 @@ pub fn create_fdt(
     if let Some(numa) = numa {
         create_numa_distances(&mut fdt_writer, numa)?;
     }
-    create_chosen_node(&mut fdt_writer, cmdline, initrd)?;
+    create_chosen_node(
+        &mut fdt_writer,
+        cmdline,
+        initrd,
+        device_manager
+            .pci_devices()
+            .is_some_and(|devices| devices.topology.is_some()),
+    )?;
     create_gic_node(&mut fdt_writer, gic_device)?;
     create_timer_node(&mut fdt_writer)?;
     create_clock_node(&mut fdt_writer)?;
@@ -113,7 +121,7 @@ pub fn create_fdt(
     create_vmgenid_node(&mut fdt_writer, device_manager.acpi_devices.vmgenid())?;
     create_vmclock_node(&mut fdt_writer, device_manager.acpi_devices.vmclock())?;
     if let Some(pci_devices) = device_manager.pci_devices() {
-        create_pci_nodes(&mut fdt_writer, pci_devices.pci_segment())?;
+        create_pci_nodes(&mut fdt_writer, pci_devices)?;
     }
 
     // End Header node.
@@ -327,6 +335,7 @@ fn create_chosen_node(
     fdt: &mut FdtWriter,
     cmdline: CString,
     initrd: &Option<InitrdConfig>,
+    static_pci: bool,
 ) -> Result<(), FdtError> {
     let chosen = fdt.begin_node("chosen")?;
     // Workaround to be able to reuse an existing property_*() method; in property_string() method,
@@ -335,6 +344,11 @@ fn create_chosen_node(
         .into_string()
         .map_err(|_| vm_fdt::Error::InvalidString)?;
     fdt.property_string("bootargs", cmdline_string.as_str())?;
+    if static_pci {
+        // The generic ARM PCI host driver otherwise reassigns every bridge's
+        // bus numbers. Static graphs already provide their fixed configuration.
+        fdt.property_u32("linux,pci-probe-only", 1)?;
+    }
 
     if let Some(initrd_config) = initrd {
         fdt.property_u64("linux,initrd-start", initrd_config.address.raw_value())?;
@@ -606,88 +620,107 @@ fn create_devices_node(
     Ok(())
 }
 
-fn pci_mmio_ranges(mem32: (u64, u64), mem64: (u64, u64)) -> [u32; 14] {
-    // Each range here is a thruple of `(PCI address, CPU address, PCI size)`.
-    //
-    // The first cell encodes the address space: bits 25-24 hold the space code
-    // (0b10 for 32-bit memory, 0b11 for 64-bit memory) and bit 30 marks the
-    // range prefetchable.
-    //
-    // More info about the format can be found here:
-    // https://elinux.org/Device_Tree_Usage#PCI_Address_Translation
-    let (mem32_base, mem32_end) = mem32;
-    let (mem64_base, mem64_end) = mem64;
-    let mem32_size = mem32_end - mem32_base + 1;
-    let mem64_size = mem64_end - mem64_base + 1;
-    [
-        // 32 bit memory space, non-prefetchable
-        0b0000_0010_0000_0000_0000_0000_0000_0000u32,
-        (mem32_base >> 32) as u32, // PCI address
-        (mem32_base & 0xffff_ffff) as u32,
-        (mem32_base >> 32) as u32, // CPU address
-        (mem32_base & 0xffff_ffff) as u32,
-        (mem32_size >> 32) as u32, // Range size
-        (mem32_size & 0xffff_ffff) as u32,
-        // 64 bit memory space, prefetchable
-        0b0100_0011_0000_0000_0000_0000_0000_0000u32,
-        // PCI address
-        (mem64_base >> 32) as u32, // PCI address
-        (mem64_base & 0xffff_ffff) as u32,
-        // CPU address
-        (mem64_base >> 32) as u32, // CPU address
-        (mem64_base & 0xffff_ffff) as u32,
-        // Range size
-        (mem64_size >> 32) as u32, // Range size
-        (mem64_size & 0xffff_ffff) as u32,
-    ]
+fn pci_mmio_ranges(mem32: &[(u64, u64)], mem64: &[(u64, u64)]) -> Vec<u32> {
+    let mut ranges = Vec::new();
+    for (windows, flags) in [(mem32, 0x0200_0000), (mem64, 0x4300_0000)] {
+        for &(base, end) in windows {
+            let size = end - base + 1;
+            ranges.extend([
+                flags,
+                (base >> 32) as u32,
+                (base & 0xffff_ffff) as u32,
+                (base >> 32) as u32,
+                (base & 0xffff_ffff) as u32,
+                (size >> 32) as u32,
+                (size & 0xffff_ffff) as u32,
+            ]);
+        }
+    }
+    ranges
 }
 
-fn create_pci_nodes(fdt: &mut FdtWriter, segment: &PciSegment) -> Result<(), FdtError> {
-    let pci_node_name = format!("pci@{:x}", segment.mmio_config_address);
-    let ranges = pci_mmio_ranges(
-        (segment.start_of_mem32_area, segment.end_of_mem32_area),
-        (segment.start_of_mem64_area, segment.end_of_mem64_area),
-    );
+fn create_pci_nodes(fdt: &mut FdtWriter, devices: &PciDevices) -> Result<(), FdtError> {
+    let segment = devices.pci_segment();
+    if let Some(topology) = &devices.topology {
+        for root in &topology.config.roots {
+            create_pci_root_node(
+                fdt,
+                segment.mmio_config_address,
+                root,
+                &devices.root_windows(root.bus, false),
+                &devices.root_windows(root.bus, true),
+                true,
+            )?;
+        }
+    } else {
+        create_pci_root_node(
+            fdt,
+            segment.mmio_config_address,
+            &PciRootConfig {
+                segment: segment.id,
+                bus: 0,
+                last_bus: segment.last_bus_number(),
+                numa_node: None,
+            },
+            &devices.root_windows(0, false),
+            &devices.root_windows(0, true),
+            false,
+        )?;
+    }
+    Ok(())
+}
 
-    // See kernel document Documentation/devicetree/bindings/pci/pci-msi.txt
+fn create_pci_root_node(
+    fdt: &mut FdtWriter,
+    mmio_config_address: u64,
+    root: &PciRootConfig,
+    mem32: &[(u64, u64)],
+    mem64: &[(u64, u64)],
+    configured: bool,
+) -> Result<(), FdtError> {
+    // Generic ECAM subtracts bus-range.start before indexing reg. Give each
+    // configured host bridge its matching disjoint slice of the shared ECAM.
+    let address = mmio_config_address + (u64::from(root.bus) << 20);
+    let pci_node_name = format!("pci@{address:x}");
+    let ranges = pci_mmio_ranges(mem32, mem64);
+    let first_rid = u32::from(root.bus) << 8;
+    let bus_count = u32::from(root.last_bus) - u32::from(root.bus) + 1;
+    // Match KVM's 16-bit ITS device ID independently of the Linux PCI domain.
+    // Cover every requester on all configured secondary buses, not just bus 0.
     let msi_map = [
-        // rid-base: A single cell describing the first RID matched by the entry.
-        0x0,
-        // msi-controller: A single phandle to an MSI controller.
+        first_rid,
         MSI_PHANDLE,
-        // msi-base: An msi-specifier describing the msi-specifier produced for the
-        // first RID matched by the entry.
-        PciSBDF::new(segment.id, 0, 0, 0).msi_device_id(),
-        // length: A single cell describing how many consecutive RIDs are matched
-        // following the rid-base.
-        (u32::from(segment.last_bus_number()) + 1) << 8,
+        PciSBDF::new(root.segment, root.bus, 0, 0).msi_device_id(),
+        bus_count << 8,
     ];
-
     let pci_node = fdt.begin_node(&pci_node_name)?;
-    let last_bus = u32::from(segment.last_bus_number());
-
     fdt.property_string("compatible", "pci-host-ecam-generic")?;
     fdt.property_string("device_type", "pci")?;
     fdt.property_array_u32("ranges", &ranges)?;
-    fdt.property_array_u32("bus-range", &[0, last_bus])?;
-    fdt.property_u32("linux,pci-domain", segment.id.into())?;
+    fdt.property_array_u32(
+        "bus-range",
+        &[u32::from(root.bus), u32::from(root.last_bus)],
+    )?;
+    fdt.property_u32("linux,pci-domain", u32::from(root.segment))?;
     fdt.property_u32("#address-cells", 3)?;
     fdt.property_u32("#size-cells", 2)?;
-    fdt.property_array_u64(
-        "reg",
-        &[
-            segment.mmio_config_address,
-            PCI_MMIO_CONFIG_SIZE_PER_SEGMENT,
-        ],
-    )?;
+    let config_size = if configured {
+        u64::from(bus_count) << 20
+    } else {
+        PCI_MMIO_CONFIG_SIZE_PER_SEGMENT
+    };
+    fdt.property_array_u64("reg", &[address, config_size])?;
+    if let Some(domain) = root.numa_node {
+        fdt.property_u32("numa-node-id", domain)?;
+    }
     fdt.property_u32("#interrupt-cells", 1)?;
     fdt.property_null("interrupt-map")?;
     fdt.property_null("interrupt-map-mask")?;
     fdt.property_null("dma-coherent")?;
     fdt.property_array_u32("msi-map", &msi_map)?;
     fdt.property_u32("msi-parent", MSI_PHANDLE)?;
-
-    Ok(fdt.end_node(pci_node)?)
+    fdt.end_node(pci_node)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -799,6 +832,68 @@ mod tests {
     }
 
     #[test]
+    fn test_static_pci_fdt_keeps_domain_ecam_and_msi_requesters() {
+        let mut writer = FdtWriter::new().unwrap();
+        let node = writer.begin_node("").unwrap();
+        let root = PciRootConfig {
+            segment: 7,
+            bus: 20,
+            last_bus: 29,
+            numa_node: Some(0),
+        };
+        create_pci_root_node(
+            &mut writer,
+            0x7000_0000,
+            &root,
+            &[],
+            &[(2 << 40, (4 << 40) - 1)],
+            true,
+        )
+        .unwrap();
+        writer.end_node(node).unwrap();
+        let tree = device_tree::DeviceTree::load(&writer.finish().unwrap()).unwrap();
+        let root = &tree.root.children[0];
+        assert_eq!(root.name, "pci@71400000");
+        assert_eq!(cells(root, "linux,pci-domain"), [7]);
+        assert_eq!(cells(root, "bus-range"), [20, 29]);
+        assert_eq!(cells(root, "numa-node-id"), [0]);
+        assert_eq!(cells(root, "reg"), [0, 0x7140_0000, 0, 10 << 20]);
+        assert_eq!(cells(root, "msi-map"), [0x1400, MSI_PHANDLE, 0x1400, 0xa00]);
+        assert_eq!(
+            cells(root, "ranges"),
+            [0x4300_0000, 0x200, 0, 0x200, 0, 0x200, 0]
+        );
+    }
+
+    #[test]
+    fn test_static_pci_fdt_preserves_configured_buses() {
+        for static_pci in [false, true] {
+            let mut writer = FdtWriter::new().unwrap();
+            let root = writer.begin_node("").unwrap();
+            create_chosen_node(
+                &mut writer,
+                CString::new("console=ttyS0").unwrap(),
+                &None,
+                static_pci,
+            )
+            .unwrap();
+            writer.end_node(root).unwrap();
+            let tree = device_tree::DeviceTree::load(&writer.finish().unwrap()).unwrap();
+            let chosen = &tree.root.children[0];
+            if static_pci {
+                assert_eq!(cells(chosen, "linux,pci-probe-only"), [1]);
+            } else {
+                assert!(
+                    chosen
+                        .props
+                        .iter()
+                        .all(|(name, _)| name != "linux,pci-probe-only")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_memory_node_rejects_guest_smaller_than_system_mem() {
         let mem = arch_mem(u64_to_usize(crate::arch::aarch64::layout::SYSTEM_MEM_SIZE) - 0x1000);
         let mut fdt = FdtWriter::new().unwrap();
@@ -812,7 +907,7 @@ mod tests {
     fn test_pci_mmio64_fdt_ranges() {
         // Both address and size need high cells for a 2 TiB aperture.
         assert_eq!(
-            pci_mmio_ranges((0x4000_4000, 0x6fff_ffff), (2 << 40, (4 << 40) - 1)),
+            pci_mmio_ranges(&[(0x4000_4000, 0x6fff_ffff)], &[(2 << 40, (4 << 40) - 1)]),
             [
                 0x0200_0000,
                 0,
@@ -831,7 +926,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            pci_mmio_ranges((0x4000_4000, 0x6fff_ffff), (5 << 30, (8 << 30) - 1))[7..],
+            pci_mmio_ranges(&[(0x4000_4000, 0x6fff_ffff)], &[(5 << 30, (8 << 30) - 1)])[7..],
             [0x4300_0000, 1, 0x4000_0000, 1, 0x4000_0000, 0, 0xc000_0000]
         );
     }

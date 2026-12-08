@@ -218,7 +218,14 @@ impl StaticTopology {
         } else {
             self.buses[&path[..path.len() - 1]]
         };
-        PciSBDF::new(0, bus, *path.last().unwrap(), 0)
+        let segment = self
+            .config
+            .roots
+            .iter()
+            .find(|root| root.bus == path[0])
+            .expect("validated path starts at a configured root")
+            .segment;
+        PciSBDF::new(segment, bus, *path.last().unwrap(), 0)
     }
 
     /// Create exactly the configured buses and bridges with allocated BAR windows.
@@ -335,6 +342,27 @@ mod tests {
         let second = StaticTopology::new(&config, &devices, 1).unwrap();
         assert_eq!(first.buses, second.buses);
         assert_eq!(first.paths, second.paths);
+    }
+
+    #[test]
+    fn static_topology_preserves_configured_endpoint_segment() {
+        let (mut config, mut devices) = fixture();
+        for root in &mut config.roots {
+            if root.bus == 20 {
+                root.segment = 7;
+            }
+        }
+        let address = devices[0].pci_address.as_mut().unwrap();
+        address.bus = 25;
+        address.device = 0;
+        let plan = StaticTopology::new(&config, &devices, 2).unwrap();
+        let device = devices
+            .iter()
+            .find(|dev| dev.pci_address.unwrap().bus == 25)
+            .unwrap();
+        let address = plan.address(&plan.paths[&device.id]);
+        assert_eq!(address.segment(), 7);
+        assert_eq!(address.bus(), 25);
     }
 
     #[test]

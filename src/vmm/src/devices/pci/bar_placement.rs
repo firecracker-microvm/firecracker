@@ -1,7 +1,6 @@
 // Copyright 2026 CoreWeave, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(any(target_arch = "x86_64", test))]
 use super::static_topology::StaticTopology;
 use crate::vfio::{BarRequirement, BarSlot, BarWindow};
 use crate::vstate::resources::ResourceAllocator;
@@ -159,7 +158,6 @@ pub(crate) fn place_grouped_vfio_bars(
 
 /// Firmware root windows are disjoint and cover each bridge's 1-MiB decoding
 /// granularity. Root zero owns the remaining aperture, including virtio BARs.
-#[cfg(any(target_arch = "x86_64", test))]
 pub(crate) fn pci_root_windows(
     plan: &StaticTopology,
     ranges: &[(Vec<u8>, u64, u64, bool)],
@@ -274,16 +272,19 @@ mod static_placement_tests {
         let config = PciTopologyConfig {
             roots: vec![
                 PciRootConfig {
+                    segment: 0,
                     bus: 0,
                     last_bus: 9,
                     numa_node: Some(2),
                 },
                 PciRootConfig {
+                    segment: 0,
                     bus: 20,
                     last_bus: 29,
                     numa_node: Some(0),
                 },
                 PciRootConfig {
+                    segment: 0,
                     bus: 10,
                     last_bus: 19,
                     numa_node: Some(0),
@@ -413,6 +414,7 @@ mod static_placement_tests {
         let config = PciTopologyConfig {
             roots: [0, 20, 40]
                 .map(|bus| PciRootConfig {
+                    segment: 0,
                     bus,
                     last_bus: bus,
                     numa_node: None,

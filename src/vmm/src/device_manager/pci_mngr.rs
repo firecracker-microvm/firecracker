@@ -12,9 +12,7 @@ use super::persist::{DeviceStates, MmdsState, VirtioDeviceState};
 use crate::EventManager;
 use crate::device_manager::DevicePersistError;
 use crate::devices::pci::PciSegment;
-#[cfg(target_arch = "x86_64")]
-use crate::devices::pci::bar_placement::pci_root_windows;
-use crate::devices::pci::bar_placement::place_grouped_vfio_bars;
+use crate::devices::pci::bar_placement::{pci_root_windows, place_grouped_vfio_bars};
 use crate::devices::pci::root_port::{PciRootPortRestoreError, PciRootPortState};
 use crate::devices::pci::static_topology::StaticTopology;
 use crate::devices::virtio::balloon::Balloon;
@@ -386,6 +384,9 @@ impl PciDevices {
         topology: &crate::vmm_config::pci_topology::PciTopologyConfig,
         configs: &[DevicePassthroughConfig],
     ) -> Result<(), PciManagerError> {
+        topology
+            .validate_platform()
+            .map_err(PciManagerError::Topology)?;
         if !self.pci_segment.root_ports.is_empty() {
             return Err(PciManagerError::Topology(
                 "static graph cannot use hotplug ports".into(),
@@ -415,7 +416,6 @@ impl PciDevices {
     }
 
     /// BAR windows belonging to a configured root, including root-zero virtio BARs.
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn root_windows(&self, root_bus: u8, prefetch: bool) -> Vec<(u64, u64)> {
         let segment = &self.pci_segment;
         let aperture = if prefetch {
@@ -1203,11 +1203,13 @@ mod tests {
             let topology = PciTopologyConfig {
                 roots: vec![
                     PciRootConfig {
+                        segment: 0,
                         bus: 0,
                         last_bus: 2,
                         numa_node: None,
                     },
                     PciRootConfig {
+                        segment: if cfg!(target_arch = "aarch64") { 1 } else { 0 },
                         bus: 25,
                         last_bus: 25,
                         numa_node: None,

@@ -46,8 +46,9 @@ slot 0 for a bridge or endpoint directly behind a root port or switch downstream
 port so the guest can enumerate it.
 
 `roots[].numa_node` is the guest domain index in `numa.nodes`, not `host_node`.
-The VMM emits it directly as the ACPI PCI root's `_PXM`. When omitted, that root
-has no `_PXM`. Root identity and `_BBN` come from its configured bus number.
+The VMM emits it as the ACPI PCI root's `_PXM` on x86_64 or its device-tree
+`numa-node-id` on aarch64. When omitted, the root has no advertised affinity. On
+x86_64, root identity and `_BBN` come from its configured bus number.
 [NUMA configuration](numa.md) and ACPI SRAT/SLIT describe the independently
 configured CPU/memory domains. Linux derives subordinate endpoint locality
 through its PCI root bridge; a root-port `_PXM` alone does not establish
@@ -101,6 +102,28 @@ The [JSON fixture](fixtures/pci-topology.json) illustrates two guest NUMA nodes,
 a PCIe switch hierarchy and three endpoints using synthetic host addresses.
 Replace host device and CPU identifiers with resources allocated to the VM.
 
-Static PCI topology requires x86_64 KVM and cannot be combined with
-`pcie_hotplug_ports`. NUMA and static PCI topology do not support snapshots.
+Static PCI topology cannot be combined with `pcie_hotplug_ports`. NUMA and
+static PCI topology require x86_64 or aarch64 KVM and do not support snapshots;
 NUMA also excludes ballooning, memory hotplug and memfd-backed memory.
+
+## ARM device-tree topology
+
+On aarch64, provide a distinct explicit `roots[].segment` for each PCI root.
+Root bus zero must use segment zero. For example, keep the first root above at
+segment zero and add `"segment": 7` to the root beginning at bus 20. A
+configured endpoint on bus 25 then appears as `0007:19:00.0`. Bus numbers remain
+globally disjoint in this implementation. x86_64 roots retain segment zero and
+reject nonzero segments.
+
+Firecracker emits one generic ECAM host-bridge node for each configured root,
+with its exact bus range, PCI domain, NUMA affinity, disjoint MMIO windows and
+ECAM slice. CPU and RAM nodes carry the configured NUMA domain, and a
+`numa-distance-map-v1` node describes symmetric distances. MSI mappings cover
+all requesters in each root's bus range and use the same 16-bit requester IDs as
+KVM's virtual ITS. Bus ranges are globally disjoint, so requester IDs remain
+unique across roots even with different PCI domain IDs. Domain IDs and locality
+come from the configuration; the VMM does not select them from host devices.
+
+Static graphs also advertise `linux,pci-probe-only` under `/chosen` so Linux
+preserves the configured bus numbers and BAR windows. This flag is omitted for
+ordinary flat PCI configurations.

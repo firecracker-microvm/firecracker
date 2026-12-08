@@ -347,9 +347,10 @@ impl VmResources {
             if self.machine_config.pcie_hotplug_ports != 0 {
                 return Err("static PCI topology cannot use hotplug ports".into());
             }
-            if !cfg!(target_arch = "x86_64") || !self.pci_enabled {
-                return Err("explicit PCI topology requires x86_64 and --enable-pci".into());
+            if !self.pci_enabled {
+                return Err("explicit PCI topology requires --enable-pci".into());
             }
+            topology.validate_platform()?;
             crate::devices::pci::static_topology::StaticTopology::new(
                 topology,
                 &self.device_passthrough.configs,

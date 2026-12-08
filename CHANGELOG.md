@@ -12,8 +12,8 @@ and this project adheres to
 
 - VFIO MSI interrupts for assigned devices without MSI-X, including bounded
   multiple messages and per-vector masking.
-- Explicit aarch64 NUMA through device-tree CPU and RAM locality and NUMA
-  distances.
+- Explicit aarch64 NUMA and static PCI topology through device-tree CPU, RAM and
+  PCI-root locality, configured PCI domains and NUMA distances.
 - Caller-configured PCI roots, bridges, bus numbers and endpoint addresses with
   NUMA root affinity. See [NUMA and PCI topology](docs/pci-numa.md).
 - Added `pci_mmio64.base_gib` and `pci_mmio64.size_gib` machine settings for the

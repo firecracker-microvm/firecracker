@@ -55,7 +55,9 @@ not reserve a CPU.
 
 On aarch64, CPU and RAM nodes carry `numa-node-id` and `distance-map` describes
 the configured distances. Memory descriptions include every RAM fragment,
-excluding MMIO holes and the initial reserved system-memory area.
+excluding MMIO holes and the initial reserved system-memory area. Separate PCI
+roots require distinct caller-configured `segment` IDs, and their NUMA affinity
+is published as `numa-node-id`; see [PCI topology](pci-numa.md).
 
 RAM ranges follow `machine-config.pci_mmio64` when supplied, then split at NUMA
 boundaries. PCI MMIO holes do not count toward a domain's RAM total.
