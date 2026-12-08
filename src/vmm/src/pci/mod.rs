@@ -61,6 +61,20 @@ pub trait PciDevice: Send {
 pub struct PciSBDF(u32);
 
 impl PciSBDF {
+    /// Device ID shared by the guest MSI map and KVM interrupt routing.
+    /// ARM's virtual ITS uses 16-bit requester IDs. Configured bus ranges
+    /// are globally disjoint, so segment bits are unnecessary for uniqueness.
+    pub fn msi_device_id(&self) -> u32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.0 & 0xffff
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.0
+        }
+    }
+
     /// Get segment part
     pub fn segment(&self) -> u16 {
         ((self.0 >> 16) & 0xffff) as u16

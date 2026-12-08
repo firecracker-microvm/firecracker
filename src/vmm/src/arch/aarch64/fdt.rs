@@ -21,6 +21,7 @@ use crate::devices::acpi::vmgenid::{VMGENID_MEM_SIZE, VmGenId};
 use crate::devices::pci::PciSegment;
 use crate::initrd::InitrdConfig;
 use crate::numa::NumaConfig;
+use crate::pci::PciSBDF;
 use crate::pci::bus::PCI_MMIO_CONFIG_SIZE_PER_SEGMENT;
 use crate::vstate::memory::{Address, GuestMemoryMmap, GuestRegionType};
 
@@ -656,10 +657,10 @@ fn create_pci_nodes(fdt: &mut FdtWriter, segment: &PciSegment) -> Result<(), Fdt
         MSI_PHANDLE,
         // msi-base: An msi-specifier describing the msi-specifier produced for the
         // first RID matched by the entry.
-        segment.id as u32,
+        PciSBDF::new(segment.id, 0, 0, 0).msi_device_id(),
         // length: A single cell describing how many consecutive RIDs are matched
         // following the rid-base.
-        0x100,
+        (u32::from(segment.last_bus_number()) + 1) << 8,
     ];
 
     let pci_node = fdt.begin_node(&pci_node_name)?;

@@ -823,7 +823,7 @@ impl KvmVm {
 
         if self.common.fd.check_extension(kvm_ioctls::Cap::MsiDevid) {
             entry.flags = KVM_MSI_VALID_DEVID;
-            entry.u.msi.__bindgen_anon_1.devid = pci_sbdf.into();
+            entry.u.msi.__bindgen_anon_1.devid = pci_sbdf.msi_device_id();
         }
 
         self.common
@@ -1454,6 +1454,30 @@ pub(crate) mod tests {
                 i == 0,
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn test_arm_msi_route_preserves_requester_across_pci_domains() {
+        let vm = setup_vm_with_memory(mib_to_bytes(128));
+        enable_irqchip(&vm);
+        let vm = Arc::new(vm);
+        assert!(vm.common.fd.check_extension(kvm_ioctls::Cap::MsiDevid));
+        let group = KvmVm::create_msix_group(vm.clone(), 1).unwrap();
+        let config = MsixTableEntry {
+            msg_addr_lo: 0,
+            msg_addr_hi: 0,
+            msg_data: 0,
+            vector_ctl: 0,
+        };
+        group
+            .register(0, &config, PciSBDF::new(7, 25, 3, 0))
+            .unwrap();
+        let routes = vm.common.interrupts.lock().unwrap();
+        let entry = &routes[&group.vectors[0].gsi].entry;
+        assert_eq!(entry.flags, KVM_MSI_VALID_DEVID);
+        // SAFETY: register populated a KVM_IRQ_ROUTING_MSI entry.
+        assert_eq!(unsafe { entry.u.msi.__bindgen_anon_1.devid }, 0x1918);
     }
 
     #[test]
