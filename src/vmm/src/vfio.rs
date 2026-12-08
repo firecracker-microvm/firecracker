@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod msi;
+pub(crate) mod peer_dma;
 
 use std::ops::DerefMut;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 
@@ -53,12 +54,22 @@ const PCI_CONFIG_IO_BAR: u32 = 1 << 0;
 const PCI_CONFIG_MEMORY_BAR_64BIT: u32 = 1 << 2;
 // Prefetchable BAR bit
 const PCI_CONFIG_BAR_PREFETCHABLE: u32 = 1 << 3;
+// The shared PCI masks describe a dword whose low half is the command register.
+#[expect(clippy::cast_possible_truncation)]
+const PCI_COMMAND_MEMORY: u16 = COMMAND_MEMORY_SPACE_ENABLE as u16;
+#[expect(clippy::cast_possible_truncation)]
+const PCI_COMMAND_MASTER: u16 = COMMAND_BUS_MASTER_ENABLE as u16;
+const _: () = assert!((COMMAND_MEMORY_SPACE_ENABLE | COMMAND_BUS_MASTER_ENABLE) <= u16::MAX as u32);
 
 /// VfioError
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum VfioError {
     /// Failed to allocate guest address for BAR
     BarAllocation,
+    /// IOMMUFD error: {0}
+    Iommufd(#[from] iommufd_ioctls::IommufdError),
+    /// Peer BAR mapping error: {0}
+    PeerDma(#[from] std::io::Error),
     /// Mmap failed: {0:?}
     Mmap(std::io::Error),
     /// Failed to allocate KVM slot
@@ -119,20 +130,34 @@ pub(crate) struct PreparedVfioDevice {
     device: InternalVfioDevice,
     bar_infos: [VfioBarInfo; NUM_BAR_REGS as usize],
     config_space: [u32; PCI_CONFIG_SPACE_REGS as usize],
+    peer: Option<VfioPeerDevice>,
 }
 impl PreparedVfioDevice {
     pub(crate) fn new(
         container: &Arc<VfioContainer>,
         config: DevicePassthroughConfig,
     ) -> Result<Self, VfioError> {
+        Self::with_ops(container.clone(), config, None)
+    }
+    pub(crate) fn with_peer(
+        context: Arc<peer_dma::PeerContext>,
+        config: DevicePassthroughConfig,
+    ) -> Result<Self, VfioError> {
+        Self::with_ops(context.ops.clone(), config, Some(context))
+    }
+    fn with_ops(
+        ops: Arc<dyn vfio_ioctls::VfioOps>,
+        config: DevicePassthroughConfig,
+        peer_context: Option<Arc<peer_dma::PeerContext>>,
+    ) -> Result<Self, VfioError> {
         let sysfs_path = format!("/sys/bus/pci/devices/{}", config.sbdf);
         debug!("Opening device at path: {}", sysfs_path);
-        let device = InternalVfioDevice::new(
-            Path::new(&sysfs_path),
-            container.clone() as Arc<dyn vfio_ioctls::VfioOps>,
-        )?;
+        let device = InternalVfioDevice::new(Path::new(&sysfs_path), ops)?;
         vfio_device_reset_command_reg(&device);
         device.reset();
+        let peer = peer_context
+            .map(|context| VfioPeerDevice::new(context, &device))
+            .transpose()?;
         let mut config_space = [0_u32; PCI_CONFIG_SPACE_REGS as usize];
         let bytes = config_space.as_mut_bytes();
         let config_size = device.get_region_size(VFIO_PCI_CONFIG_REGION_INDEX);
@@ -150,6 +175,7 @@ impl PreparedVfioDevice {
             device,
             bar_infos,
             config_space,
+            peer,
         })
     }
     pub(crate) fn requirements(&self) -> Vec<BarRequirement> {
@@ -344,6 +370,56 @@ pub struct VfioDevice {
     msi_state: Option<msi::MsiState>,
     masks: Vec<VfioRegisterMask>,
     vm: Arc<KvmVm>,
+    peer: Option<VfioPeerDevice>,
+}
+
+struct VfioPeerDevice {
+    mappings: Vec<peer_dma::PeerDmaMapping>,
+    command: Arc<VfioPciCommand>,
+    context: Arc<peer_dma::PeerContext>,
+    deferred_bus_master: bool,
+}
+
+impl VfioPeerDevice {
+    fn new(
+        context: Arc<peer_dma::PeerContext>,
+        device: &InternalVfioDevice,
+    ) -> Result<Self, VfioError> {
+        let command = Arc::new(VfioPciCommand::new(device)?);
+        let disabled = command.read_command()? & !(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+        write_checked_command(command.as_ref(), disabled)?;
+        context
+            .commands
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&command));
+        Ok(Self {
+            context,
+            command,
+            mappings: Vec::new(),
+            deferred_bus_master: false,
+        })
+    }
+
+    fn create_mappings(
+        &self,
+        bars: &Bars,
+        device: &InternalVfioDevice,
+    ) -> Result<Vec<peer_dma::PeerDmaMapping>, VfioError> {
+        vfio_peer_bar_indices(bars)?
+            .into_iter()
+            .map(|index| {
+                Ok(peer_dma::PeerDmaMapping::new(
+                    &self.context,
+                    device.as_raw_fd(),
+                    u32::from(index),
+                    0,
+                    bars.get_bar_size(index),
+                    bars.get_bar_addr(index),
+                )?)
+            })
+            .collect()
+    }
 }
 
 impl std::fmt::Debug for VfioDevice {
@@ -379,10 +455,159 @@ impl VfioDevice {
     fn maybe_relocate_all_bars(&mut self) {
         vfio_maybe_relocate_all_bars(self);
     }
+
+    fn validate_peer_mappings(&self) -> Result<(), VfioError> {
+        if !self.config.peer_dma {
+            return Ok(());
+        }
+        let peer = self
+            .peer
+            .as_ref()
+            .expect("peer DMA requires an IOMMUFD context");
+        // VFIO exports are revoked until memory decoding is enabled. Probe with
+        // bus mastering off, unmap, then restore the initial guest command bits.
+        vfio_probe_peer_bars(peer.command.as_ref(), || {
+            let mut mappings = peer.create_mappings(&self.bars.vmm_bars, &self.device)?;
+            unmap_peer_bars(&mut mappings)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn quiesce_peer_dma(&self) {
+        let peer = self
+            .peer
+            .as_ref()
+            .expect("device belongs to the peer DMA context");
+        if let Err(error) = vfio_stop_dma(peer.command.as_ref()) {
+            error!(
+                "[{}] Could not stop DMA during peer BAR teardown: {error}",
+                self.config.id
+            );
+            // A reset can revoke BAR exports before other devices stop. Leave teardown
+            // to kernel VFIO/IOMMU fd cleanup when the VMM cannot safely unmap them.
+            std::process::exit(crate::FcExitCode::GenericError as i32);
+        }
+    }
+
+    pub(crate) fn clear_peer_mappings(&mut self) {
+        if let Err(error) = unmap_peer_bars(&mut self.peer.as_mut().unwrap().mappings) {
+            error!(
+                "[{}] Could not remove peer BAR mappings: {error}",
+                self.config.id
+            );
+            // Keep DMA stopped and let the kernel release the remaining mappings.
+            std::process::exit(crate::FcExitCode::GenericError as i32);
+        }
+    }
+
+    fn write_peer_command(&mut self, offset: u8, data: &[u8]) {
+        let context = self.peer.as_ref().unwrap().context.clone();
+        let commands = context.commands.lock().unwrap();
+        if !self.vm.device_failed()
+            && let Err(error) = self.apply_peer_command(&commands, offset, data)
+        {
+            error!("[{}] Could not configure peer DMA: {error}", self.config.id);
+            if let Err(error) = self.vm.request_device_failure() {
+                error!("Could not signal VM shutdown: {error}");
+            }
+            if let Err(error) = vfio_stop_dma(self.peer.as_ref().unwrap().command.as_ref()) {
+                error!("[{}] Could not stop DMA: {error}", self.config.id);
+            }
+        }
+    }
+
+    fn apply_peer_command(
+        &mut self,
+        commands: &[std::sync::Weak<VfioPciCommand>],
+        offset: u8,
+        data: &[u8],
+    ) -> Result<(), VfioError> {
+        let start = usize::from(offset);
+        let command_len = data.len().min(size_of::<u16>().saturating_sub(start));
+        if command_len != 0 {
+            let peer = self.peer.as_mut().unwrap();
+            let previous = peer.command.read_command()?;
+            let guest_command = previous
+                | if peer.deferred_bus_master {
+                    PCI_COMMAND_MASTER
+                } else {
+                    0
+                };
+            let mut command = guest_command.to_le_bytes();
+            command[start..start + command_len].copy_from_slice(&data[..command_len]);
+            let requested = u16::from_le_bytes(command);
+            let was_enabled = previous & PCI_COMMAND_MEMORY != 0;
+            let will_enable = requested & PCI_COMMAND_MEMORY != 0;
+            // Keep the guest's command bit visible, but stage bus mastering until the
+            // exporting device's BARs have been imported.
+            let physical = peer_physical_command(requested, self.config.peer_dma);
+
+            if !was_enabled && will_enable {
+                // Static BAR addresses are fixed. Finish any outstanding BAR sizing probe.
+                self.bars.guest_bars = self.bars.vmm_bars;
+            }
+            if self.config.peer_dma && was_enabled != will_enable {
+                let devices: Vec<_> = commands
+                    .iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                    .collect();
+                let target = peer.command.clone();
+                with_peer_dma_quiesced(devices.iter().map(Arc::as_ref), target.as_ref(), || {
+                    if will_enable {
+                        // Keep initiators stopped while a partially installed set can roll back.
+                        let mut mappings = Vec::new();
+                        let result =
+                            vfio_enable_peer_memory(peer.command.as_ref(), physical, || {
+                                mappings =
+                                    peer.create_mappings(&self.bars.vmm_bars, &self.device)?;
+                                Ok(())
+                            });
+                        // Keep any imports alive if the final bus-master write failed.
+                        peer.mappings = mappings;
+                        result
+                    } else {
+                        // The kernel can revoke exports as soon as decoding is disabled.
+                        write_checked_command(peer.command.as_ref(), physical)?;
+                        unmap_peer_bars(&mut peer.mappings)?;
+                        Ok(())
+                    }
+                })?;
+            } else {
+                write_checked_command(peer.command.as_ref(), physical)?;
+            }
+            peer.deferred_bus_master = physical != requested;
+        }
+
+        // Status has write-one-to-clear bits. Forward these bytes once.
+        if command_len < data.len() {
+            self.device.region_write(
+                VFIO_PCI_CONFIG_REGION_INDEX,
+                &data[command_len..],
+                u64::from(COMMAND_REG) * 4 + usize_to_u64(start + command_len),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn unmap_peer_bars(mappings: &mut Vec<peer_dma::PeerDmaMapping>) -> std::io::Result<()> {
+    for mapping in mappings.iter_mut() {
+        mapping.unmap()?;
+    }
+    mappings.clear();
+    Ok(())
 }
 
 impl Drop for VfioDevice {
     fn drop(&mut self) {
+        if self
+            .peer
+            .as_ref()
+            .is_some_and(|peer| !peer.mappings.is_empty())
+        {
+            self.quiesce_peer_dma();
+            self.clear_peer_mappings();
+        }
         vfio_deinit_device(self);
     }
 }
@@ -559,14 +784,250 @@ impl BusDevice for VfioDevice {
 }
 
 fn vfio_device_memory_space_enabled(device: &InternalVfioDevice) -> bool {
-    let command_reg_offset = COMMAND_REG as u64 * 4;
-    let mut result: u32 = 0;
+    let mut command = [0u8; 2];
     device.region_read(
         VFIO_PCI_CONFIG_REGION_INDEX,
-        result.as_mut_bytes(),
-        command_reg_offset,
+        &mut command,
+        u64::from(COMMAND_REG) * 4,
     );
-    result & COMMAND_MEMORY_SPACE_ENABLE != 0
+    u32::from(u16::from_le_bytes(command)) & COMMAND_MEMORY_SPACE_ENABLE != 0
+}
+
+trait PciCommandAccess {
+    fn read_command(&self) -> std::io::Result<u16>;
+    fn write_command(&self, command: u16) -> std::io::Result<()>;
+}
+
+struct VfioPciCommand {
+    fd: OwnedFd,
+    offset: libc::off_t,
+}
+
+impl VfioPciCommand {
+    fn new(device: &InternalVfioDevice) -> std::io::Result<Self> {
+        let region = VFIO_PCI_CONFIG_REGION_INDEX;
+        let command = u64::from(COMMAND_REG) * 4;
+        let flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
+        if device.get_region_flags(region) & flags != flags
+            || device.get_region_size(region) < command + 2
+        {
+            return Err(std::io::Error::other(
+                "cannot access the VFIO PCI command register",
+            ));
+        }
+        let offset = device
+            .get_region_offset(region)
+            .checked_add(command)
+            .and_then(|offset| libc::off_t::try_from(offset).ok())
+            .ok_or_else(|| std::io::Error::other("VFIO PCI command offset overflow"))?;
+        // SAFETY: device keeps its fd open until the duplicate has been created.
+        let fd = unsafe { BorrowedFd::borrow_raw(device.as_raw_fd()) }.try_clone_to_owned()?;
+        Ok(Self { fd, offset })
+    }
+}
+
+impl PciCommandAccess for VfioPciCommand {
+    fn read_command(&self) -> std::io::Result<u16> {
+        let mut command = [0u8; 2];
+        // SAFETY: the VFIO fd is live and command is writable for the supplied length.
+        let result = unsafe {
+            libc::pread(
+                self.fd.as_raw_fd(),
+                command.as_mut_ptr().cast(),
+                command.len(),
+                self.offset,
+            )
+        };
+        match result {
+            2 => Ok(u16::from_le_bytes(command)),
+            ..0 => Err(std::io::Error::last_os_error()),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short VFIO PCI command read",
+            )),
+        }
+    }
+
+    fn write_command(&self, command: u16) -> std::io::Result<()> {
+        let command = command.to_le_bytes();
+        // SAFETY: the VFIO fd is live and command is readable for the supplied length.
+        let result = unsafe {
+            libc::pwrite(
+                self.fd.as_raw_fd(),
+                command.as_ptr().cast(),
+                command.len(),
+                self.offset,
+            )
+        };
+        match result {
+            2 => Ok(()),
+            ..0 => Err(std::io::Error::last_os_error()),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "short VFIO PCI command write",
+            )),
+        }
+    }
+}
+
+fn vfio_stop_dma(device: &impl PciCommandAccess) -> std::io::Result<()> {
+    let command = device.read_command()?;
+    if command & PCI_COMMAND_MASTER != 0 {
+        device.write_command(command & !PCI_COMMAND_MASTER)?;
+        if device.read_command()? & PCI_COMMAND_MASTER != 0 {
+            return Err(std::io::Error::other("PCI bus mastering remains enabled"));
+        }
+    }
+    Ok(())
+}
+
+fn with_peer_dma_quiesced<'a, D: PciCommandAccess + 'a>(
+    devices: impl IntoIterator<Item = &'a D>,
+    target: &D,
+    operation: impl FnOnce() -> Result<(), VfioError>,
+) -> Result<(), VfioError> {
+    let mut resume = Vec::new();
+    for device in devices {
+        let command = device.read_command()?;
+        if command & PCI_COMMAND_MASTER != 0 {
+            vfio_stop_dma(device)?;
+            if !std::ptr::eq(device, target) {
+                resume.push((device, command));
+            }
+        }
+    }
+    operation()?;
+    for (device, command) in resume {
+        write_checked_command(device, command)?;
+    }
+    Ok(())
+}
+
+fn peer_physical_command(requested: u16, exports_bars: bool) -> u16 {
+    if exports_bars && requested & PCI_COMMAND_MEMORY == 0 {
+        requested & !PCI_COMMAND_MASTER
+    } else {
+        requested
+    }
+}
+
+fn write_checked_command(device: &impl PciCommandAccess, command: u16) -> std::io::Result<()> {
+    device.write_command(command)?;
+    if !vfio_command_matches(device, command)? {
+        return Err(std::io::Error::other("VFIO did not accept the PCI command"));
+    }
+    Ok(())
+}
+
+fn vfio_peer_bar_indices(
+    bars: &Bars,
+) -> Result<ArrayVec<u8, { NUM_BAR_REGS as usize }>, VfioError> {
+    let indices: ArrayVec<_, { NUM_BAR_REGS as usize }> = (0..NUM_BAR_REGS)
+        .filter(|&index| {
+            if !bars.bar_idx_valid(index) {
+                return false;
+            }
+            let bar = bars.bars[usize::from(index)];
+            bar.is_64bit() && bar.is_prefetchable() && bars.get_bar_size(index) >= 1 << 30
+        })
+        .collect();
+    if indices.is_empty() {
+        return Err(std::io::Error::other(
+            "peer DMA requires a prefetchable 64-bit BAR of at least 1 GiB",
+        )
+        .into());
+    }
+    Ok(indices)
+}
+
+/// Enable memory decoding, then establish BAR imports before enabling bus mastering.
+fn vfio_enable_peer_memory(
+    device: &impl PciCommandAccess,
+    requested: u16,
+    map: impl FnOnce() -> Result<(), VfioError>,
+) -> Result<(), VfioError> {
+    let staged = requested & !u16::try_from(COMMAND_BUS_MASTER_ENABLE).unwrap();
+    device.write_command(staged)?;
+    if !vfio_command_matches(device, staged)? {
+        return Err(std::io::Error::other("could not enable peer BAR memory decoding").into());
+    }
+    map()?;
+    if staged != requested {
+        device.write_command(requested)?;
+        if !vfio_command_matches(device, requested)? {
+            return Err(std::io::Error::other("could not enable peer device bus mastering").into());
+        }
+    }
+    Ok(())
+}
+
+/// Temporarily enable BAR exports without permitting the device to initiate DMA.
+struct MemoryDecodeGuard<'a, D: PciCommandAccess> {
+    device: &'a D,
+    original: u16,
+    restored: bool,
+}
+
+impl<'a, D: PciCommandAccess> MemoryDecodeGuard<'a, D> {
+    fn new(device: &'a D) -> std::io::Result<Self> {
+        let original = device.read_command()?;
+        if u32::from(original) & COMMAND_BUS_MASTER_ENABLE != 0 {
+            return Err(std::io::Error::other(
+                "peer BAR validation requires bus mastering disabled",
+            ));
+        }
+        let guard = Self {
+            device,
+            original,
+            restored: false,
+        };
+        device.write_command(original | u16::try_from(COMMAND_MEMORY_SPACE_ENABLE).unwrap())?;
+        if !vfio_command_matches(
+            device,
+            original | u16::try_from(COMMAND_MEMORY_SPACE_ENABLE).unwrap(),
+        )? {
+            return Err(std::io::Error::other(
+                "could not enable PCI memory decoding for peer BAR validation",
+            ));
+        }
+        Ok(guard)
+    }
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        self.device.write_command(self.original)?;
+        if !vfio_command_matches(self.device, self.original)? {
+            return Err(std::io::Error::other(
+                "could not restore PCI command after peer BAR validation",
+            ));
+        }
+        self.restored = true;
+        Ok(())
+    }
+}
+
+fn vfio_command_matches(device: &impl PciCommandAccess, expected: u16) -> std::io::Result<bool> {
+    let mask = u16::try_from(COMMAND_MEMORY_SPACE_ENABLE | COMMAND_BUS_MASTER_ENABLE).unwrap();
+    Ok(device.read_command()? & mask == expected & mask)
+}
+
+impl<D: PciCommandAccess> Drop for MemoryDecodeGuard<'_, D> {
+    fn drop(&mut self) {
+        if !self.restored
+            && let Err(error) = self.device.write_command(self.original)
+        {
+            error!("Could not restore PCI command after peer BAR validation: {error}");
+        }
+    }
+}
+
+fn vfio_probe_peer_bars(
+    device: &impl PciCommandAccess,
+    probe: impl FnOnce() -> Result<(), VfioError>,
+) -> Result<(), VfioError> {
+    let mut decoding = MemoryDecodeGuard::new(device)?;
+    let result = probe();
+    let restore = decoding.restore().map_err(VfioError::from);
+    result.and(restore)
 }
 
 fn vfio_device_reset_command_reg(device: &InternalVfioDevice) {
@@ -666,14 +1127,16 @@ impl PciDevice for VfioDevice {
             // This is special write that can force us to relocate BARs
             handled = true;
 
-            let mem_enabled_before = vfio_device_memory_space_enabled(&self.device);
-
-            let config_offset = reg_idx as u64 * 4 + offset as u64;
-            self.device
-                .region_write(VFIO_PCI_CONFIG_REGION_INDEX, data, config_offset);
-
-            if !mem_enabled_before && vfio_device_memory_space_enabled(&self.device) {
-                self.maybe_relocate_all_bars();
+            if self.peer.is_some() {
+                self.write_peer_command(offset, data);
+            } else {
+                let mem_enabled_before = vfio_device_memory_space_enabled(&self.device);
+                let config_offset = u64::from(reg_idx) * 4 + u64::from(offset);
+                self.device
+                    .region_write(VFIO_PCI_CONFIG_REGION_INDEX, data, config_offset);
+                if !mem_enabled_before && vfio_device_memory_space_enabled(&self.device) {
+                    self.maybe_relocate_all_bars();
+                }
             }
         } else {
             // If we mask some registers, there is no reason to allow writing to them
@@ -705,12 +1168,18 @@ impl PciDevice for VfioDevice {
                 self.config.id
             );
         } else {
+            let peer = self.peer.as_ref().filter(|_| reg_idx == COMMAND_REG);
+            // Hide the temporary quiesce state from concurrent command-register reads.
+            let _commands = peer.map(|peer| peer.context.commands.lock().unwrap());
             let config_offset = reg_idx as u64 * 4;
             self.device.region_read(
                 VFIO_PCI_CONFIG_REGION_INDEX,
                 result.as_mut_bytes(),
                 config_offset,
             );
+            if peer.is_some_and(|peer| peer.deferred_bus_master) {
+                result |= COMMAND_BUS_MASTER_ENABLE;
+            }
             if self
                 .msix_state
                 .as_ref()
@@ -1532,6 +2001,7 @@ fn vfio_finish_device(
         device,
         bar_infos,
         config_space,
+        peer,
     } = prepared;
     let (msix_cap_and_register, masks) = vfio_get_pci_capabilities(&config_space);
     let (msix_state, msi_state) = match (
@@ -1602,7 +2072,10 @@ fn vfio_finish_device(
         msi_state,
         masks,
         vm: vm.clone(),
+        peer,
     };
+    // Fail boot if requested BAR export/import is unavailable.
+    vfio_device.validate_peer_mappings()?;
     Ok(vfio_device)
 }
 
@@ -1620,6 +2093,13 @@ fn vfio_deinit_device(device: &VfioDevice) {
 /// mappings when the last group is detached, including on errors.
 pub fn vfio_dma_map_guest_memory(
     container: &VfioContainer,
+    guest_memory: &GuestMemoryMmap,
+) -> Result<(), VfioError> {
+    vfio_dma_map_guest_memory_with_ops(container, guest_memory)
+}
+
+fn vfio_dma_map_guest_memory_with_ops(
+    container: &dyn vfio_ioctls::VfioOps,
     guest_memory: &GuestMemoryMmap,
 ) -> Result<(), VfioError> {
     for region in guest_memory.iter() {
@@ -1645,19 +2125,21 @@ pub fn vfio_dma_map_guest_memory(
 pub fn vfio_create_kvm_vfio_device_and_vfio_container(
     vm: &KvmVm,
 ) -> Result<Arc<VfioContainer>, VfioError> {
+    let container = VfioContainer::new(Some(Arc::new(vfio_create_kvm_device(vm)?)))?;
+    Ok(Arc::new(container))
+}
+
+fn vfio_create_kvm_device(vm: &KvmVm) -> Result<VfioDeviceFd, VfioError> {
     let mut vfio_dev = kvm_create_device {
         type_: kvm_device_type_KVM_DEV_TYPE_VFIO,
         fd: 0,
         flags: 0,
     };
-    let kvm_device_fd = vm
+    let fd = vm
         .fd()
         .create_device(&mut vfio_dev)
         .map_err(VfioError::KvmCreateVfioDevice)?;
-
-    let device_fd = VfioDeviceFd::new_from_kvm(kvm_device_fd);
-    let container = VfioContainer::new(Some(Arc::new(device_fd)))?;
-    Ok(Arc::new(container))
+    Ok(VfioDeviceFd::new_from_kvm(fd))
 }
 
 #[cfg(test)]
@@ -1668,6 +2150,205 @@ mod tests {
     use super::*;
     use crate::pci::configuration::BarPrefetchable;
     use crate::vstate::vm::tests::setup_vm;
+
+    struct TestCommand {
+        value: std::cell::Cell<u16>,
+        reject_enable: bool,
+        fail_read: bool,
+        fail_write: bool,
+        reject_restore: std::cell::Cell<bool>,
+    }
+
+    impl TestCommand {
+        fn new(value: u16) -> Self {
+            Self {
+                value: std::cell::Cell::new(value),
+                reject_enable: false,
+                fail_read: false,
+                fail_write: false,
+                reject_restore: std::cell::Cell::new(false),
+            }
+        }
+    }
+
+    impl PciCommandAccess for TestCommand {
+        fn read_command(&self) -> std::io::Result<u16> {
+            if self.fail_read {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            Ok(self.value.get())
+        }
+
+        fn write_command(&self, command: u16) -> std::io::Result<()> {
+            if self.fail_write {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            let enabling = u32::from(command) & COMMAND_MEMORY_SPACE_ENABLE != 0;
+            if !(enabling && self.reject_enable || !enabling && self.reject_restore.get()) {
+                self.value.set(command);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_peer_dma_requires_verified_bus_master_disable() {
+        let decode = u16::try_from(COMMAND_MEMORY_SPACE_ENABLE).unwrap();
+        let master = u16::try_from(COMMAND_BUS_MASTER_ENABLE).unwrap();
+        let mut device = TestCommand::new(decode | master);
+
+        device.fail_read = true;
+        assert_eq!(
+            vfio_stop_dma(&device).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+        device.fail_read = false;
+        device.fail_write = true;
+        assert_eq!(
+            vfio_stop_dma(&device).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+        device.fail_write = false;
+
+        device.reject_enable = true;
+        assert_eq!(
+            vfio_stop_dma(&device).unwrap_err().to_string(),
+            "PCI bus mastering remains enabled"
+        );
+        device.reject_enable = false;
+        vfio_stop_dma(&device).unwrap();
+        assert_eq!(device.read_command().unwrap(), decode);
+    }
+
+    #[test]
+    fn test_peer_bar_selection_requires_an_eligible_bar() {
+        let mut bars = Bars::default();
+        bars.set_bar_32(0, 0x10000000, 1 << 20, true.into());
+        bars.set_bar_64(2, 1 << 40, 1 << 29, true.into());
+        vfio_peer_bar_indices(&bars).unwrap_err();
+        bars.set_bar_64(4, 2 << 40, 1 << 30, true.into());
+        assert_eq!(vfio_peer_bar_indices(&bars).unwrap().as_slice(), &[4]);
+    }
+
+    #[test]
+    fn test_peer_memory_enable_maps_before_bus_mastering() {
+        let decode = u16::try_from(COMMAND_MEMORY_SPACE_ENABLE).unwrap();
+        let master = u16::try_from(COMMAND_BUS_MASTER_ENABLE).unwrap();
+        let device = TestCommand::new(0);
+        vfio_enable_peer_memory(&device, decode | master, || {
+            assert_eq!(device.read_command().unwrap(), decode);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(device.read_command().unwrap(), decode | master);
+        let failing = TestCommand::new(0);
+        let initiator = TestCommand::new(master);
+        with_peer_dma_quiesced([&failing, &initiator], &failing, || {
+            vfio_enable_peer_memory(&failing, decode | master, || {
+                assert_eq!(failing.read_command().unwrap(), decode);
+                assert_eq!(initiator.read_command().unwrap(), 0);
+                Err(std::io::Error::other("simulated mapping failure").into())
+            })
+        })
+        .unwrap_err();
+        assert_eq!(failing.read_command().unwrap(), decode);
+        assert_eq!(initiator.read_command().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_peer_exporter_defers_bus_master_until_memory_decoding() {
+        assert_eq!(peer_physical_command(PCI_COMMAND_MASTER, true), 0);
+        assert_eq!(
+            peer_physical_command(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, true),
+            PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER
+        );
+        assert_eq!(
+            peer_physical_command(PCI_COMMAND_MASTER, false),
+            PCI_COMMAND_MASTER
+        );
+    }
+
+    #[test]
+    fn test_peer_bar_removal_stops_all_initiators_before_disabling_decode() {
+        let enabled = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+        for fail in [false, true] {
+            let target = TestCommand::new(enabled);
+            let initiator = TestCommand::new(PCI_COMMAND_MASTER);
+            let result = with_peer_dma_quiesced([&initiator, &target], &target, || {
+                assert_eq!(target.read_command().unwrap(), PCI_COMMAND_MEMORY);
+                assert_eq!(initiator.read_command().unwrap(), 0);
+                if fail {
+                    return Err(std::io::Error::other("simulated decode failure").into());
+                }
+                write_checked_command(&target, 0)?;
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(
+                target.read_command().unwrap(),
+                if fail { PCI_COMMAND_MEMORY } else { 0 }
+            );
+            assert_eq!(
+                initiator.read_command().unwrap(),
+                if fail { 0 } else { PCI_COMMAND_MASTER }
+            );
+        }
+
+        let mut initiator = TestCommand::new(enabled);
+        initiator.fail_write = true;
+        let target = TestCommand::new(enabled);
+        with_peer_dma_quiesced([&target, &initiator], &target, || {
+            panic!("must keep BARs mapped if any initiator could not be stopped");
+        })
+        .unwrap_err();
+    }
+
+    #[test]
+    fn test_peer_bar_probe_decoding_and_command_restoration() {
+        let original = u16::try_from(COMMAND_INTX_DISABLE).unwrap();
+        let device = TestCommand::new(original);
+        vfio_probe_peer_bars(&device, || {
+            assert_ne!(
+                u32::from(device.read_command().unwrap()) & COMMAND_MEMORY_SPACE_ENABLE,
+                0
+            );
+            assert_eq!(
+                u32::from(device.read_command().unwrap()) & COMMAND_BUS_MASTER_ENABLE,
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(device.read_command().unwrap(), original);
+        // An export/import error still restores the initial memory-enable state.
+        vfio_probe_peer_bars(&device, || {
+            assert_ne!(
+                u32::from(device.read_command().unwrap()) & COMMAND_MEMORY_SPACE_ENABLE,
+                0
+            );
+            Err(std::io::Error::other("simulated rejected BAR import").into())
+        })
+        .unwrap_err();
+        assert_eq!(device.read_command().unwrap(), original);
+
+        let mut rejected = TestCommand::new(original);
+        rejected.reject_enable = true;
+        vfio_probe_peer_bars(&rejected, || {
+            panic!("must not probe with decoding disabled")
+        })
+        .unwrap_err();
+        assert_eq!(rejected.read_command().unwrap(), original);
+
+        let bus_master = TestCommand::new(u16::try_from(COMMAND_BUS_MASTER_ENABLE).unwrap());
+        assert!(MemoryDecodeGuard::new(&bus_master).is_err());
+
+        let mut guard = MemoryDecodeGuard::new(&device).unwrap();
+        device.reject_restore.set(true);
+        guard.restore().unwrap_err();
+        device.reject_restore.set(false);
+        drop(guard);
+        assert_eq!(device.read_command().unwrap(), original);
+    }
 
     #[test]
     fn test_msi_only_access_handles_stale_base_and_invalid_ranges() {

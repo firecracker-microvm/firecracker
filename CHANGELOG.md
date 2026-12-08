@@ -12,6 +12,9 @@ and this project adheres to
 
 - VFIO MSI interrupts for assigned devices without MSI-X, including bounded
   multiple messages and per-vector masking.
+- Opt-in peer BAR DMA through VFIO cdev/IOMMUFD for explicitly configured PCI
+  graphs, with startup export/import validation and fixed endpoint addresses.
+  See [NUMA and PCI topology](docs/pci-numa.md#peer-dma-and-interrupts).
 - Explicit aarch64 NUMA and static PCI topology through device-tree CPU, RAM and
   PCI-root locality, configured PCI domains and NUMA distances.
 - Caller-configured PCI roots, bridges, bus numbers and endpoint addresses with

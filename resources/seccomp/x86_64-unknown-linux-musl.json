@@ -1208,6 +1208,66 @@
                         "comment": "VFIO_IOMMU_MAP_DMA"
                     }
                 ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15221,
+                        "comment": "VFIO_DEVICE_FEATURE DMA-BUF export"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15247,
+                        "comment": "IOMMU_IOAS_MAP_FILE peer BAR import"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15238,
+                        "comment": "IOMMU_IOAS_UNMAP"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15232,
+                        "comment": "IOMMU_DESTROY"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15224,
+                        "comment": "VFIO_DEVICE_DETACH_IOMMUFD_PT"
+                    }
+                ]
             }
         ]
     },
@@ -2041,6 +2101,66 @@
                         "op": "eq",
                         "val": 0,
                         "comment": "Only zero-timeout readiness queries"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15221,
+                        "comment": "VFIO_DEVICE_FEATURE DMA-BUF export"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15247,
+                        "comment": "IOMMU_IOAS_MAP_FILE peer BAR import"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15238,
+                        "comment": "IOMMU_IOAS_UNMAP"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15232,
+                        "comment": "IOMMU_DESTROY"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15224,
+                        "comment": "VFIO_DEVICE_DETACH_IOMMUFD_PT"
                     }
                 ]
             }

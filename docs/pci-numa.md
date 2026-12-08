@@ -30,8 +30,8 @@ PCI ancestry or locality to choose any of these settings.
     ]
   },
   "device-passthrough": [
-    {"id": "gpu0", "sbdf": "0000:a0:00.0", "pci_address": {"bus": 7, "device": 0, "function": 0}},
-    {"id": "gpu1", "sbdf": "0000:b0:00.0", "pci_address": {"bus": 25, "device": 0, "function": 0}}
+    {"id": "gpu0", "sbdf": "0000:a0:00.0", "peer_dma": true, "pci_address": {"bus": 7, "device": 0, "function": 0}},
+    {"id": "gpu1", "sbdf": "0000:b0:00.0", "peer_dma": true, "pci_address": {"bus": 25, "device": 0, "function": 0}}
   ]
 }
 ```
@@ -85,11 +85,36 @@ thread pins to its corresponding host CPU before entering KVM. CPU locality,
 effective affinity, RAM totals, and the explicit PCI graph are validated. Host
 CPU pinning does not reserve those CPUs exclusively.
 
-## Interrupts
+## Peer DMA and interrupts
+
+Set `device-passthrough[].peer_dma: true` on endpoints whose large prefetchable
+BARs must be visible to other assigned devices. This requires a static graph.
+All devices in that graph then share rust-vmm's VFIO cdev/IOMMUFD backend; only
+flagged endpoints export prefetchable 64-bit BARs of at least 1 GiB. Without the
+flag, upstream's legacy VFIO container path is retained. The VMM does not infer
+peer-DMA policy from host PCI ancestry or NUMA placement.
+
+The runtime must expose `/dev/iommu`, the assigned `/dev/vfio/devices/vfioN`
+character devices, and their selected sysfs `vfio-dev` entries in the jail.
+These replace the group-device paths for this mode. Device ownership remains the
+runtime's responsibility. Peer DMA requires compatible host DMA-BUF and IOMMUFD
+support. Startup fails if a flagged device has no eligible BAR or its requested
+export/import fails. Startup validates exports with memory decoding temporarily
+enabled and bus mastering disabled, then removes those imports and restores the
+initial command register before any vCPU starts. The VMM defers bus mastering on
+an exporter until the guest enables memory decoding and the BAR imports are
+installed. When an exporter changes memory decoding, Firecracker pauses bus
+mastering on all assigned devices, updates the imports, and restores the other
+devices' command state after the update succeeds. A failed transition stops the
+VM with an error. During shutdown, Firecracker verifies that bus mastering is
+disabled on all assigned devices before unmapping the BARs. If verification
+fails, Firecracker exits with an error and leaves VFIO and IOMMUFD teardown to
+the kernel.
 
 Devices exposing MSI-X keep upstream's interrupt model. Devices that expose only
 MSI, including some PCIe switch control functions, use emulated MSI with bounded
-multiple messages and per-vector masks. Legacy INTx is not supported.
+multiple messages and per-vector masks. Legacy INTx is not supported. A boot
+check alone does not validate GPU peer transfers.
 
 ## Runtime integration
 
