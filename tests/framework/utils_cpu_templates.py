@@ -115,6 +115,36 @@ ALL_CPU_TEMPLATES = [
 ]
 
 
+# CPUID bit that offers nested virtualization, as (leaf, ECX bit).
+NESTED_VIRT_CPUID_BIT = {
+    CpuVendor.INTEL: (0x1, 5),  # VMX
+    CpuVendor.AMD: (0x80000001, 2),  # SVM
+}
+
+
+def nested_virt_cpu_template_params():
+    """Return a custom CPU template that sets VMX or SVM as pytest parameters.
+
+    Firecracker clears both bits by default. Empty on aarch64.
+    """
+    if get_cpu_vendor() not in NESTED_VIRT_CPUID_BIT:
+        return
+    leaf, bit = NESTED_VIRT_CPUID_BIT[get_cpu_vendor()]
+    modifier = {
+        "leaf": hex(leaf),
+        "subleaf": "0x0",
+        "flags": 0,
+        "modifiers": [{"register": "ecx", "bitmap": f"0b1{'x' * bit}"}],
+    }
+    yield pytest.param(
+        {"name": "NESTED_VIRT", "template": {"cpuid_modifiers": [modifier]}},
+        id="custom_NESTED_VIRT",
+    )
+
+
+NESTED_VIRT_CPU_TEMPLATE = list(nested_virt_cpu_template_params())
+
+
 def pin_cpu_template(templates):
     """Convenience marker for pinning the `cpu_template` dim.
 
