@@ -116,6 +116,37 @@ mod tests {
 
     use super::*;
 
+    // Debug and non-musl builds embed empty default policies.
+    #[cfg(all(target_env = "musl", not(debug_assertions)))]
+    #[test]
+    fn test_vcpu_filter_allows_msi_eventfd_operations() {
+        use std::os::fd::AsRawFd;
+
+        use vmm_sys_util::eventfd::EventFd;
+
+        let filter = get_default_filters().unwrap().remove("vcpu").unwrap();
+        assert!(!filter.is_empty());
+        let event = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        event.write(1).unwrap();
+        let (ready, revents, count, empty) = std::thread::spawn(move || {
+            vmm::seccomp::apply_filter(&filter).unwrap();
+            let mut pending = libc::pollfd {
+                fd: event.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: pending refers to one live pollfd and the zero timeout never blocks.
+            let ready = unsafe { libc::poll(&mut pending, 1, 0) };
+            (ready, pending.revents, event.read(), event.read())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ready, 1);
+        assert_eq!(revents & libc::POLLIN, libc::POLLIN);
+        assert_eq!(count.unwrap(), 1);
+        assert_eq!(empty.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
     #[test]
     fn test_get_filters() {
         let mut filters = get_empty_filters();

@@ -2000,6 +2000,49 @@
             {
                 "syscall": "pwrite64",
                 "comment": "Used by VFIO passthrough to write device PCI config and BAR regions on vCPU MMIO/PIO exits"
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 15214,
+                        "comment": "VFIO_DEVICE_SET_IRQS for guest MSI enable and disable"
+                    }
+                ]
+            },
+            {
+                "syscall": "read",
+                "comment": "Drain MSI eventfds when disabling or replacing the vector allocation",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "qword",
+                        "op": "eq",
+                        "val": 8
+                    }
+                ]
+            },
+            {
+                "syscall": "poll",
+                "comment": "Check one pending MSI eventfd without consuming events",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "qword",
+                        "op": "eq",
+                        "val": 1
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 0,
+                        "comment": "Only zero-timeout readiness queries"
+                    }
+                ]
             }
         ]
     },

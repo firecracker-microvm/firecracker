@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(target_arch = "x86_64")]
@@ -97,6 +97,7 @@ pub struct VmCommon {
     pub vcpus_handles: Mutex<Vec<VcpuHandle>>,
     /// Event fd written to by vCPUs on exit.
     pub vcpus_exit_evt: EventFd,
+    device_failure: AtomicBool,
     /// Test-only countdown that forces the Nth-next `set_user_memory_region` call to fail, used
     /// to exercise partial-failure handling. 0 means never fail.
     #[cfg(test)]
@@ -222,6 +223,7 @@ impl KvmVm {
             uffd: None,
             vcpus_handles: Mutex::new(Vec::new()),
             vcpus_exit_evt,
+            device_failure: AtomicBool::new(false),
             #[cfg(test)]
             fail_set_user_memory_region_in: AtomicU32::new(0),
         })
@@ -263,6 +265,16 @@ impl KvmVm {
     /// Returns a reference to the vCPU exit [`EventFd`].
     pub fn vcpus_exit_evt(&self) -> &EventFd {
         &self.common.vcpus_exit_evt
+    }
+
+    /// Signal a device error that requires stopping the VM.
+    pub(crate) fn request_device_failure(&self) -> std::io::Result<()> {
+        self.common.device_failure.store(true, Ordering::Release);
+        self.vcpus_exit_evt().write(1)
+    }
+
+    pub(crate) fn device_failed(&self) -> bool {
+        self.common.device_failure.load(Ordering::Acquire)
     }
 
     /// Returns a locked reference to the vCPU handles.

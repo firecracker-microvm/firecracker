@@ -972,8 +972,11 @@ impl MutEventSubscriber for Vmm {
                             }
                         }
 
-                        // No CPUs exited with error status code, report "Ok"
-                        FcExitCode::Ok
+                        if kvm_vm.device_failed() {
+                            FcExitCode::GenericError
+                        } else {
+                            FcExitCode::Ok
+                        }
                     };
                     self.stop(exit_code);
                 } else {
@@ -1025,6 +1028,36 @@ impl MutEventSubscriber for Vmm {
             && let Err(err) = ops.add(Events::new(evt, EventSet::IN))
         {
             error!("Failed to register hot-unplug completion event: {}", err);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use event_manager::SubscriberOps;
+
+    use super::*;
+
+    #[test]
+    fn test_device_failure_exits_with_error() {
+        for failed in [false, true] {
+            let vmm = crate::builder::tests::default_vmm();
+            let Vm::Kvm(vm) = &vmm.vm else { unreachable!() };
+            if failed {
+                vm.request_device_failure().unwrap();
+            } else {
+                vm.vcpus_exit_evt().write(1).unwrap();
+            }
+            let vmm = Arc::new(Mutex::new(vmm));
+            let mut event_manager = EventManager::new().unwrap();
+            event_manager.add_subscriber(vmm.clone());
+            assert_eq!(event_manager.run_with_timeout(1000).unwrap(), 1);
+            let expected = if failed {
+                FcExitCode::GenericError
+            } else {
+                FcExitCode::Ok
+            };
+            assert_eq!(vmm.lock().unwrap().shutdown_exit_code(), Some(expected));
         }
     }
 }
