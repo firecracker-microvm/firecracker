@@ -491,7 +491,7 @@ impl<'a> PrebootApiController<'a> {
                 self.vm_resources
                     .locked_mmds_or_default()
                     .map_err(VmmActionError::MmdsConfig)?
-                    .data_store_value(),
+                    .data_store_value()?,
             )),
             GetVmMachineConfig => Ok(VmmData::MachineConfiguration(
                 self.vm_resources.machine_config.clone(),
@@ -828,7 +828,7 @@ impl RuntimeApiController {
                     .ok_or(VmmActionError::Mmds(MmdsDatastoreError::NotInitialized))?
                     .lock()
                     .expect("Poisoned lock")
-                    .data_store_value(),
+                    .data_store_value()?,
             )),
             GetVmMachineConfig => Ok(VmmData::MachineConfiguration(
                 self.vmm
@@ -1460,6 +1460,7 @@ mod tests {
                 version: MmdsVersion::default(),
                 network_interfaces: Vec::new(),
                 imds_compat: false,
+                disable_host_get: false,
             },
         )));
         check_unsupported(runtime_request(VmmAction::UpdateMachineConfiguration(

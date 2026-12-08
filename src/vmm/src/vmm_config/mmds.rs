@@ -21,6 +21,9 @@ pub struct MmdsConfig {
     /// Compatibility with EC2 IMDS.
     #[serde(default)]
     pub imds_compat: bool,
+    /// Disables GET /mmds.
+    #[serde(default)]
+    pub disable_host_get: bool,
 }
 
 impl MmdsConfig {

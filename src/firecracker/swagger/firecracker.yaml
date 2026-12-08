@@ -748,6 +748,8 @@ paths:
     get:
       summary: Get the MMDS data store.
       operationId: getMmds
+      description:
+        Disabled if `disable_host_get` is set in the MMDS configuration.
       responses:
         200:
           description: The MMDS data store JSON.
@@ -756,6 +758,10 @@ paths:
             additionalProperties: true
         404:
           description: The MMDS data store content can not be found.
+          schema:
+            $ref: "#/definitions/Error"
+        405:
+          description: The endpoint is disabled.
           schema:
             $ref: "#/definitions/Error"
         default:
@@ -1961,6 +1967,12 @@ definitions:
         description:
           MMDS operates compatibly with EC2 IMDS (i.e. responds "text/plain"
           content regardless of Accept header in requests).
+        default: false
+      disable_host_get:
+        type: boolean
+        description:
+          Disables GET /mmds, so that the MMDS data store cannot be read from
+          the host.
         default: false
 
   MmdsContentsObject:

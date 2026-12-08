@@ -191,7 +191,9 @@ To retrieve existing MMDS metadata from host operating system, an HTTP `GET`
 request to the `/mmds` resource must be issued. The HTTP response returns the
 existing metadata, as a JSON formatted text. A complete description of
 retrieving metadata Firecracker API can be found in the
-[firecracker swagger file](../../src/firecracker/swagger/firecracker.yaml).
+[firecracker swagger file](../../src/firecracker/swagger/firecracker.yaml). This
+request can be disabled by setting `disable_host_get` to `true` in the MMDS
+configuration.
 
 Below you can see how to retrieve metadata from the host:
 

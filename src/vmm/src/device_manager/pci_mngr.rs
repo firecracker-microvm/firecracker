@@ -685,6 +685,7 @@ impl<'a> Persist<'a> for PciDevices {
                         state.mmds = Some(MmdsState {
                             version: mmds_guard.version(),
                             imds_compat: mmds_guard.imds_compat(),
+                            disable_host_get: !mmds_guard.is_host_get_enabled(),
                         });
                     }
                     let device_state = net_dev.save();
@@ -839,6 +840,7 @@ impl<'a> Persist<'a> for PciDevices {
             constructor_args.vm_resources.set_mmds_basic_config(
                 mmds.version,
                 mmds.imds_compat,
+                mmds.disable_host_get,
                 constructor_args.instance_id,
             )?;
         } else if state
@@ -1200,7 +1202,8 @@ mod tests {
       "netif"
     ],
     "ipv4_address": "169.254.169.254",
-    "imds_compat": false
+    "imds_compat": false,
+    "disable_host_get": false
   }},
   "network-interfaces": [
     {{

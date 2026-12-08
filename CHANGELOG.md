@@ -77,6 +77,9 @@ and this project adheres to
   [#6537](https://github.com/firecracker-microvm/firecracker/pull/6537): Added
   support for PCI device passthrough with VFIO. See
   [Device Passthrough](docs/device-passthrough.md) for details.
+- [#6568](https://github.com/firecracker-microvm/firecracker/pull/6568): Added
+  an optional `disable_host_get` field to `/mmds/config` which disables
+  `GET /mmds`.
 
 ### Changed
 
