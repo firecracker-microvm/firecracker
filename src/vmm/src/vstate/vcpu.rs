@@ -8,7 +8,7 @@
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use std::{fmt, io, thread};
 
@@ -34,6 +34,45 @@ pub const VCPU_RTSIG_OFFSET: i32 = 0;
 
 /// Maximum time to wait for a vCPU thread to exit when dropping its handle.
 const VCPU_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// One-shot startup rendezvous which can release already spawned vCPUs on failure.
+#[derive(Debug)]
+pub struct VcpuStartupBarrier {
+    count: usize,
+    state: Mutex<(usize, bool)>,
+    ready: Condvar,
+}
+
+impl VcpuStartupBarrier {
+    /// Create a rendezvous for the vCPUs and their starting thread.
+    pub fn new(count: usize) -> Self {
+        assert!(count > 0);
+        Self {
+            count,
+            state: Mutex::new((0, false)),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Wait for all participants, returning false if startup was cancelled.
+    pub fn wait(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        if state.0 == self.count {
+            self.ready.notify_all();
+        }
+        while state.0 < self.count && !state.1 {
+            state = self.ready.wait(state).unwrap();
+        }
+        !state.1
+    }
+
+    /// Cancel startup and release any threads already waiting at the rendezvous.
+    pub fn abort(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.ready.notify_all();
+    }
+}
 
 /// Errors associated with the wrappers over KVM ioctls.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -185,7 +224,7 @@ impl Vcpu {
         mut self,
         vm: &KvmVm,
         seccomp_filter: Arc<BpfProgram>,
-        barrier: Arc<Barrier>,
+        barrier: Arc<VcpuStartupBarrier>,
     ) -> Result<VcpuHandle, StartThreadedError> {
         let event_sender = self.event_sender.take().expect("vCPU already started");
         let response_receiver = self.response_receiver.take().unwrap();
@@ -198,7 +237,9 @@ impl Vcpu {
                 let filter = &*seccomp_filter;
                 self.register_kick_signal_handler();
                 // Synchronization to make sure thread local data is initialized.
-                barrier.wait();
+                if !barrier.wait() {
+                    return;
+                }
                 self.run(filter);
             })
             .map_err(StartThreadedError::Spawn)?;
@@ -714,6 +755,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_cancelled_startup_releases_initialized_vcpu() {
+        let (vm, vcpu) = setup_vcpu(0x1000);
+        let barrier = Arc::new(VcpuStartupBarrier::new(3));
+        let handle = vcpu
+            .start_threaded(
+                &vm,
+                get_empty_filters().remove("vcpu").unwrap(),
+                barrier.clone(),
+            )
+            .unwrap();
+        // A later startup failure must not strand this thread.
+        let deadline = std::time::Instant::now() + VCPU_JOIN_TIMEOUT;
+        while barrier.state.lock().unwrap().0 == 0 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let arrived = barrier.state.lock().unwrap().0;
+        barrier.abort();
+        assert!(!barrier.wait());
+        drop(handle); // Joins cleanly without sending Finish to an unstarted vCPU.
+        assert_eq!(arrived, 1);
+    }
+
+    #[test]
     fn test_handle_kvm_exit() {
         let (_, mut vcpu) = setup_vcpu(0x1000);
         let res = handle_kvm_exit(&mut vcpu.kvm_vcpu.peripherals, Ok(VcpuExit::Hlt));
@@ -942,7 +1006,7 @@ pub(crate) mod tests {
             .expect("failed to configure vcpu");
 
         let mut seccomp_filters = get_empty_filters();
-        let barrier = Arc::new(Barrier::new(2));
+        let barrier = Arc::new(VcpuStartupBarrier::new(2));
         let vcpu_handle = vcpu
             .start_threaded(
                 &vm,

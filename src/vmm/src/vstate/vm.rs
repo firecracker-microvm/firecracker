@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Barrier, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(target_arch = "x86_64")]
 use kvm_bindings::KVM_IRQCHIP_IOAPIC;
@@ -42,7 +42,7 @@ use crate::vstate::memory::{
     GuestRegionMmapExt, MemoryError,
 };
 use crate::vstate::resources::ResourceAllocator;
-use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle};
+use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle, VcpuStartupBarrier};
 use crate::{DirtyBitmap, Vcpu, mem_size_mib};
 
 /// Maximum number of vCPUs supported by a KVM microVM.
@@ -286,7 +286,7 @@ impl KvmVm {
         vcpu_seccomp_filter: Arc<crate::seccomp::BpfProgram>,
     ) -> Result<(), StartVcpusError> {
         let vcpu_count = vcpus.len();
-        let barrier = Arc::new(Barrier::new(vcpu_count + 1));
+        let barrier = Arc::new(VcpuStartupBarrier::new(vcpu_count + 1));
 
         let stdin = std::io::stdin().lock();
         stdin.set_raw_mode().inspect_err(|&err| {
@@ -303,11 +303,16 @@ impl KvmVm {
             #[cfg(target_arch = "x86_64")]
             vcpu.kvm_vcpu.set_pio_bus(self.pio_bus.clone());
 
-            handles.push(vcpu.start_threaded(
-                self,
-                vcpu_seccomp_filter.clone(),
-                barrier.clone(),
-            )?);
+            let handle =
+                match vcpu.start_threaded(self, vcpu_seccomp_filter.clone(), barrier.clone()) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        barrier.abort();
+                        handles.clear();
+                        return Err(error.into());
+                    }
+                };
+            handles.push(handle);
         }
         drop(handles);
         barrier.wait();
