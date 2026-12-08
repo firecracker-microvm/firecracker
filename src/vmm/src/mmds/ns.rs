@@ -193,6 +193,11 @@ impl MmdsNetworkStack {
                             RecvEvent::EndpointDone => {
                                 METRICS.mmds.connections_destroyed.inc();
                             }
+                            RecvEvent::FailedNewConnection
+                            | RecvEvent::NewConnectionDropped
+                            | RecvEvent::NewConnectionRefused => {
+                                METRICS.mmds.connections_refused.inc();
+                            }
                             _ => (),
                         }
                     }

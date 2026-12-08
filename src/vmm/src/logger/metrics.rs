@@ -642,6 +642,9 @@ pub struct MmdsMetrics {
     pub connections_created: SharedIncMetric,
     /// The number of connections cleaned up by the MMDS TCP handler.
     pub connections_destroyed: SharedIncMetric,
+    /// The number of connections the MMDS TCP handler refused to open, because their SYN carried
+    /// flags or options it does not accept, or because it had no room for them.
+    pub connections_refused: SharedIncMetric,
 }
 impl MmdsMetrics {
     /// Const default construction.
@@ -660,6 +663,7 @@ impl MmdsMetrics {
             tx_frames: SharedIncMetric::new(),
             connections_created: SharedIncMetric::new(),
             connections_destroyed: SharedIncMetric::new(),
+            connections_refused: SharedIncMetric::new(),
         }
     }
 }

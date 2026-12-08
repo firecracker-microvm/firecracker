@@ -77,6 +77,11 @@ and this project adheres to
   [#6537](https://github.com/firecracker-microvm/firecracker/pull/6537): Added
   support for PCI device passthrough with VFIO. See
   [Device Passthrough](docs/device-passthrough.md) for details.
+- [#6363](https://github.com/firecracker-microvm/firecracker/pull/6363): Added
+  the `mmds.connections_refused` metric, which counts the connections the MMDS
+  TCP stack refuses to open, because their SYN carries flags or options it does
+  not accept, or because its connection table is full. Guests having their MMDS
+  connections refused can now be observed from the host.
 
 ### Changed
 
@@ -310,6 +315,19 @@ and this project adheres to
   missing MSRs in snapshots of restored x86_64 microVMs. Firecracker previously
   saved only MSRs from its filtered KVM list, which could drop MSRs set by a CPU
   template or required by the guest CPUID.
+
+- [#6363](https://github.com/firecracker-microvm/firecracker/pull/6363): Fixed
+  the MMDS TCP stack refusing a SYN that requests ECN (carrying ECE and CWR). It
+  now answers with a plain SYN-ACK, so the client continues without ECN. Clients
+  that wait for their SYN retransmission timeout instead of resending a plain
+  SYN at once no longer take about 3 seconds to open every MMDS connection.
+
+- [#6363](https://github.com/firecracker-microvm/firecracker/pull/6363): Fixed
+  the MMDS TCP stack sending a RST whose acknowledgement number did not count
+  the SYN or FIN flag of the refused segment. Clients discarded such a RST, so a
+  refused SYN was retransmitted instead of failing at once. As a result, a SYN
+  that reuses the port of a connection the stack still holds now makes the
+  client's connect fail.
 
 ## [1.18.0]
 

@@ -79,6 +79,20 @@ bitflags! {
     }
 }
 
+impl Flags {
+    /// Returns these flags without the ECN flags `ECE` and `CWR`.
+    ///
+    /// An ECN-setup SYN carries both `ECE` and `CWR` (RFC 3168, section 6.1.1), and a SYN with
+    /// only one of them is a non-ECN-setup SYN. Neither asks for anything a receiver which does
+    /// not implement ECN must refuse: a SYN-ACK without `ECE` tells the peer to continue without
+    /// it. So stripping them from a SYN's flags leaves the flags of a plain SYN.
+    #[inline]
+    #[must_use]
+    pub fn strip_ecn(self) -> Self {
+        self.difference(Flags::ECE | Flags::CWR)
+    }
+}
+
 /// Describes the errors which may occur while handling TCP segments.
 #[derive(Debug, PartialEq, Eq, thiserror::Error, displaydoc::Display)]
 pub enum TcpError {
@@ -642,6 +656,29 @@ mod tests {
         assert_eq!(p.urgent_pointer(), 0);
         p.set_urgent_pointer(5554);
         assert_eq!(p.urgent_pointer(), 5554);
+    }
+
+    #[test]
+    fn test_strip_ecn() {
+        let ecn = [
+            Flags::empty(),
+            Flags::ECE,
+            Flags::CWR,
+            Flags::ECE | Flags::CWR,
+        ];
+
+        for ecn_flags in ecn {
+            assert_eq!((Flags::SYN | ecn_flags).strip_ecn(), Flags::SYN);
+
+            for other in [Flags::ACK, Flags::FIN, Flags::RST, Flags::PSH, Flags::URG] {
+                assert_eq!(
+                    (Flags::SYN | other | ecn_flags).strip_ecn(),
+                    Flags::SYN | other
+                );
+            }
+
+            assert_eq!(ecn_flags.strip_ecn(), Flags::empty());
+        }
     }
 
     #[test]

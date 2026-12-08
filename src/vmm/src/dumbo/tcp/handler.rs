@@ -31,13 +31,16 @@ pub enum RecvEvent {
     /// Failed to add a local `Endpoint` because the handler is already at the maximum number of
     /// concurrent connections, and there are no evictable Endpoints.
     NewConnectionDropped,
+    /// The handler refused a `SYN` segment which does not belong to any existing connection,
+    /// because it carries flags the handler does not accept, and tried to answer it with a `RST`.
+    NewConnectionRefused,
     /// A new local `Endpoint` has been successfully created, but the handler had to make room by
     /// evicting an older `Endpoint`.
     NewConnectionReplacing,
     /// Nothing interesting happened regarding the state of the handler.
     Nothing,
-    /// The handler received a non-`SYN` segment which does not belong to any existing
-    /// connection.
+    /// The handler received a segment which does not belong to any existing connection, and does
+    /// not try to open one.
     UnexpectedSegment,
 }
 
@@ -225,7 +228,7 @@ impl TcpIPv4Handler {
             } else {
                 RecvSegmentOutcome::EndpointRunning(endpoint.next_segment_status())
             }
-        } else if segment.flags_after_ns() == TcpFlags::SYN {
+        } else if segment.flags_after_ns().strip_ecn() == TcpFlags::SYN {
             RecvSegmentOutcome::NewConnection
         } else {
             // We should send a RST for every non-RST unexpected segment we receive.
@@ -276,6 +279,10 @@ impl TcpIPv4Handler {
             RecvSegmentOutcome::UnexpectedSegment(enqueue_rst) => {
                 if enqueue_rst {
                     self.enqueue_rst(tuple, &segment);
+                    // A SYN reaching this point carries flags we do not accept.
+                    if segment.flags_after_ns().intersects(TcpFlags::SYN) {
+                        return Ok(RecvEvent::NewConnectionRefused);
+                    }
                 }
                 Ok(RecvEvent::UnexpectedSegment)
             }
@@ -638,9 +645,10 @@ mod tests {
         assert_eq!(h.next_segment_status(), NextSegmentStatus::Available);
         {
             let s = next_written_segment(&mut h, buf2.as_mut(), WriteEvent::Nothing);
-            assert!(s.flags_after_ns().intersects(TcpFlags::RST));
+            assert_eq!(s.flags_after_ns(), TcpFlags::RST | TcpFlags::ACK);
             assert_eq!(s.source_port(), local_port);
             assert_eq!(s.destination_port(), remote_port);
+            assert_eq!(s.ack_number(), seq_number);
         }
 
         assert_eq!(h.rst_queue.len(), 0);
@@ -782,11 +790,12 @@ mod tests {
             );
             assert_eq!(h.connections.len(), 2);
 
-            // We should get a RST.
+            // We should get a RST, acknowledging the SYN so the client accepts it.
             assert_eq!(h.rst_queue.len(), 1);
             let s = next_written_segment(&mut h, buf2.as_mut(), WriteEvent::Nothing);
-            assert!(s.flags_after_ns().intersects(TcpFlags::RST));
+            assert_eq!(s.flags_after_ns(), TcpFlags::RST | TcpFlags::ACK);
             assert_eq!(s.destination_port(), port);
+            assert_eq!(s.ack_number(), seq_number.wrapping_add(1));
         }
 
         // Let's make the second endpoint evictable.
@@ -862,5 +871,114 @@ mod tests {
         assert_eq!(h.connections.len(), 0);
         assert_eq!(h.next_segment_status(), NextSegmentStatus::Nothing);
         assert_eq!(drain_packets(&mut h, local_addr, remote_addr), Ok(0));
+    }
+
+    const ECN_TEST_LOCAL_ADDR: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
+    const ECN_TEST_REMOTE_ADDR: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+
+    // A handler on ECN_TEST_LOCAL_ADDR:80, and a segment with `flags` from ECN_TEST_REMOTE_ADDR to
+    // it, with sequence number 123.
+    fn ecn_test_setup(
+        buf: &mut [u8],
+        flags: TcpFlags,
+    ) -> (TcpIPv4Handler, IPv4Packet<'_, &mut [u8]>) {
+        let local_port = 80;
+        let h = TcpIPv4Handler::new(
+            ECN_TEST_LOCAL_ADDR,
+            local_port,
+            NonZeroUsize::new(1).unwrap(),
+            NonZeroUsize::new(1).unwrap(),
+        );
+
+        let mut p =
+            IPv4Packet::write_header(buf, PROTOCOL_TCP, ECN_TEST_REMOTE_ADDR, ECN_TEST_LOCAL_ADDR)
+                .unwrap();
+        let segment_len = TcpSegment::write_segment::<[u8]>(
+            p.inner_mut().payload_mut(),
+            1012,
+            local_port,
+            123,
+            0,
+            flags,
+            10000,
+            Some(1460),
+            1460,
+            None,
+            None,
+        )
+        .unwrap()
+        .len();
+
+        (h, p.with_payload_len_unchecked(segment_len, false))
+    }
+
+    #[test]
+    fn test_ecn_setup_syn_opens_a_connection() {
+        let mut buf = [0u8; 100];
+        let (mut h, p) =
+            ecn_test_setup(buf.as_mut(), TcpFlags::SYN | TcpFlags::ECE | TcpFlags::CWR);
+
+        assert_eq!(
+            h.receive_packet(&p, mock_callback),
+            Ok(RecvEvent::NewConnectionSuccessful)
+        );
+        assert_eq!(h.connections.len(), 1);
+        assert!(h.rst_queue.is_empty());
+
+        let mut buf2 = [0u8; 2000];
+        let s = next_written_segment(&mut h, buf2.as_mut(), WriteEvent::Nothing);
+        assert_eq!(s.flags_after_ns(), TcpFlags::SYN | TcpFlags::ACK);
+        assert_eq!(s.ack_number(), 124);
+    }
+
+    #[test]
+    fn test_ecn_flags_do_not_open_a_connection() {
+        let ecn = TcpFlags::ECE | TcpFlags::CWR;
+
+        for (flags, event) in [
+            (ecn, RecvEvent::UnexpectedSegment),
+            (
+                TcpFlags::SYN | TcpFlags::ACK | ecn,
+                RecvEvent::NewConnectionRefused,
+            ),
+            (
+                TcpFlags::SYN | TcpFlags::FIN | ecn,
+                RecvEvent::NewConnectionRefused,
+            ),
+        ] {
+            let mut buf = [0u8; 100];
+            let (mut h, p) = ecn_test_setup(buf.as_mut(), flags);
+
+            assert_eq!(h.receive_packet(&p, mock_callback), Ok(event), "{flags:?}");
+            assert!(h.connections.is_empty(), "{flags:?}");
+            assert_eq!(h.rst_queue.len(), 1, "{flags:?}");
+
+            let mut buf2 = [0u8; 2000];
+            let s = next_written_segment(&mut h, buf2.as_mut(), WriteEvent::Nothing);
+            assert!(s.flags_after_ns().intersects(TcpFlags::RST), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn test_refused_syn() {
+        // A SYN with a flag the handler does not accept is refused with a RST.
+        let mut buf = [0u8; 100];
+        let (mut h, p) = ecn_test_setup(buf.as_mut(), TcpFlags::SYN | TcpFlags::URG);
+        assert_eq!(
+            h.receive_packet(&p, mock_callback),
+            Ok(RecvEvent::NewConnectionRefused)
+        );
+        assert!(h.connections.is_empty());
+        assert_eq!(h.rst_queue.len(), 1);
+
+        // A SYN that also carries RST is not answered, so nothing is refused.
+        let mut buf = [0u8; 100];
+        let (mut h, p) = ecn_test_setup(buf.as_mut(), TcpFlags::SYN | TcpFlags::RST);
+        assert_eq!(
+            h.receive_packet(&p, mock_callback),
+            Ok(RecvEvent::UnexpectedSegment)
+        );
+        assert!(h.connections.is_empty());
+        assert!(h.rst_queue.is_empty());
     }
 }
