@@ -249,13 +249,17 @@ impl VfioDevice {
     }
 
     pub(crate) fn disable_bus_master(&self) {
+        self.clear_command_bits(COMMAND_BUS_MASTER_ENABLE);
+    }
+
+    fn clear_command_bits(&self, mask: u32) {
         let offset = u64::from(COMMAND_REG) * 4;
-        let mut command = 0u16;
+        let mut command = 0u32;
         self.device
             .region_read(VFIO_PCI_CONFIG_REGION_INDEX, command.as_mut_bytes(), offset);
-        let command = command & !(COMMAND_BUS_MASTER_ENABLE as u16);
+        let command = command & !mask;
         self.device
-            .region_write(VFIO_PCI_CONFIG_REGION_INDEX, command.as_bytes(), offset);
+            .region_write(VFIO_PCI_CONFIG_REGION_INDEX, &command.as_bytes()[..2], offset);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -292,10 +296,11 @@ impl VfioDevice {
         Ok((vfio, smmu))
     }
 
-    fn map_bar_dma(&mut self, bar: Option<u8>) {
+    fn map_bar_dma(&mut self, bar: Option<u8>) -> bool {
         let Some(dma) = &mut self.bar_dma else {
-            return;
+            return true;
         };
+        let mut success = true;
         for mapping in &self.bar_mappings {
             let bar_idx = mapping.bar_idx;
             let iova = mapping.gpa;
@@ -328,16 +333,20 @@ impl VfioDevice {
                     Ok(Some(buffer)) => buffer,
                     Ok(None) => {
                         if self.config.peer_dma {
-                            warn!("[{}] VFIO device does not support BAR DMA-BUF export", self.config.id);
+                            warn!(
+                                "[{}] VFIO device does not support BAR DMA-BUF export",
+                                self.config.id
+                            );
                         } else {
                             debug!("VFIO device does not support BAR DMA-BUF export");
                         }
-                        return;
+                        return false;
                     }
                     Err(error) => {
                         warn!(
                             "Could not export VFIO BAR {bar_idx} at {offset:#x} for DMA: {error}"
                         );
+                        success = false;
                         continue;
                     }
                 };
@@ -346,6 +355,7 @@ impl VfioDevice {
                     .map_file(buffer.as_raw_fd(), 0, mapping.size, iova, writable)
             {
                 warn!("Could not map VFIO BAR {bar_idx} at IOVA {iova:#x} for DMA: {error}");
+                success = false;
                 continue;
             }
             debug!(
@@ -359,9 +369,18 @@ impl VfioDevice {
                 _buffer: buffer,
             });
         }
+        success
     }
 
-    fn unmap_bar_dma(&mut self, bar: Option<u8>) -> bool {
+    fn map_bar_dma_or_disable(&mut self, bar: Option<u8>) {
+        if !self.map_bar_dma(bar) && self.config.peer_dma {
+            // A later attempt to enable memory decoding can retry the imports.
+            self.unmap_bar_dma(None);
+            self.clear_command_bits(COMMAND_MEMORY_SPACE_ENABLE | COMMAND_BUS_MASTER_ENABLE);
+        }
+    }
+
+    pub(crate) fn unmap_bar_dma(&mut self, bar: Option<u8>) -> bool {
         let Some(dma) = &mut self.bar_dma else {
             return true;
         };
@@ -383,18 +402,36 @@ impl VfioDevice {
         unmapped
     }
 
+    fn restore_guest_bar(&mut self, bar_idx: u8) {
+        let index = usize::from(bar_idx);
+        let bar = self.bars.vmm_bars.bars[index];
+        self.bars.guest_bars.bars[index] = bar;
+        if bar.is_64bit() {
+            self.bars.guest_bars.bars[index + 1] = self.bars.vmm_bars.bars[index + 1];
+        }
+    }
+
+    fn restore_rejected_peer_bar(&mut self, bar_idx: u8) -> bool {
+        let bar = self.bars.vmm_bars.bars[usize::from(bar_idx)];
+        if self.config.peer_dma
+            && self.bars.guest_bars.get_bar_addr(bar_idx) != self.bars.vmm_bars.get_bar_addr(bar_idx)
+            && bar.is_64bit()
+            && bar.is_prefetchable()
+            && self.bar_mappings.iter().any(|mapping| mapping.bar_idx == bar_idx)
+        {
+            self.restore_guest_bar(bar_idx);
+            return true;
+        }
+        false
+    }
+
     fn maybe_relocate_bar(&mut self, bar_idx: u8) -> bool {
         if self.bars.guest_bars.get_bar_addr(bar_idx) == self.bars.vmm_bars.get_bar_addr(bar_idx) {
             return true;
         }
         if !self.unmap_bar_dma(Some(bar_idx)) {
-            self.map_bar_dma(Some(bar_idx));
-            let index = usize::from(bar_idx);
-            let bar = self.bars.vmm_bars.bars[index];
-            self.bars.guest_bars.bars[index] = bar;
-            if bar.is_64bit() {
-                self.bars.guest_bars.bars[index + 1] = self.bars.vmm_bars.bars[index + 1];
-            }
+            self.restore_guest_bar(bar_idx);
+            self.map_bar_dma_or_disable(Some(bar_idx));
             return false;
         }
         vfio_maybe_relocate_bar(
@@ -404,8 +441,9 @@ impl VfioDevice {
             &mut self.bar_mappings,
             &self.vm,
         );
-        self.map_bar_dma(Some(bar_idx));
-        true
+        let rejected = self.restore_rejected_peer_bar(bar_idx);
+        self.map_bar_dma_or_disable(Some(bar_idx));
+        !rejected
     }
 
     fn maybe_relocate_all_bars(&mut self) {
@@ -680,7 +718,7 @@ impl PciDevice for VfioDevice {
                 && mem_enabled_before
                 && vfio_command_disables_memory(offset, data);
             if disabling_memory && !self.unmap_bar_dma(None) {
-                self.map_bar_dma(None);
+                self.map_bar_dma_or_disable(None);
                 return None;
             }
 
@@ -691,11 +729,11 @@ impl PciDevice for VfioDevice {
             if !mem_enabled_before && vfio_device_memory_space_enabled(&self.device) {
                 self.maybe_relocate_all_bars();
                 // VFIO DMA-BUFs become usable once the device decodes memory.
-                self.map_bar_dma(None);
+                self.map_bar_dma_or_disable(None);
             }
             if disabling_memory && vfio_device_memory_space_enabled(&self.device) {
                 // The physical function kept decoding memory after the write.
-                self.map_bar_dma(None);
+                self.map_bar_dma_or_disable(None);
             }
         } else {
             // If we mask some registers, there is no reason to allow writing to them
@@ -1463,6 +1501,7 @@ fn vfio_maybe_relocate_all_bars(device: &mut VfioDevice) {
                 &mut device.bar_mappings,
                 &device.vm,
             );
+            device.restore_rejected_peer_bar(bar_idx);
         }
         if bar.is_64bit() {
             bar_idx += 1;

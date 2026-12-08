@@ -88,6 +88,12 @@ impl Drop for PciDevices {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .disable_bus_master();
             }
+            for device in &self.vfio_devices {
+                device
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unmap_bar_dma(None);
+            }
         }
     }
 }

@@ -5,33 +5,7 @@
         "filter": [
             {
                 "syscall": "ioctl",
-                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
-                "args": [
-                    {
-                        "index": 1,
-                        "type": "dword",
-                        "op": "eq",
-                        "val": 15222,
-                        "comment": "VFIO_DEVICE_BIND_IOMMUFD"
-                    }
-                ]
-            },
-            {
-                "syscall": "ioctl",
-                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
-                "args": [
-                    {
-                        "index": 1,
-                        "type": "dword",
-                        "op": "eq",
-                        "val": 15223,
-                        "comment": "VFIO_DEVICE_ATTACH_IOMMUFD_PT"
-                    }
-                ]
-            },
-            {
-                "syscall": "ioctl",
-                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
+                "comment": "Tear down VFIO devices in a shared IOMMUFD address space",
                 "args": [
                     {
                         "index": 1,
@@ -44,7 +18,7 @@
             },
             {
                 "syscall": "ioctl",
-                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
+                "comment": "Tear down VFIO devices in a shared IOMMUFD address space",
                 "args": [
                     {
                         "index": 1,
@@ -57,33 +31,7 @@
             },
             {
                 "syscall": "ioctl",
-                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
-                "args": [
-                    {
-                        "index": 1,
-                        "type": "dword",
-                        "op": "eq",
-                        "val": 15233,
-                        "comment": "IOMMU_IOAS_ALLOC"
-                    }
-                ]
-            },
-            {
-                "syscall": "ioctl",
-                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
-                "args": [
-                    {
-                        "index": 1,
-                        "type": "dword",
-                        "op": "eq",
-                        "val": 15237,
-                        "comment": "IOMMU_IOAS_MAP"
-                    }
-                ]
-            },
-            {
-                "syscall": "ioctl",
-                "comment": "Set up and tear down VFIO devices in a shared IOMMUFD address space",
+                "comment": "Tear down VFIO devices in a shared IOMMUFD address space",
                 "args": [
                     {
                         "index": 1,
