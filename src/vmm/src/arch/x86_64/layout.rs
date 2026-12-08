@@ -117,6 +117,8 @@ pub const BOOT_DEVICE_MEM_START: u64 = MMIO32_MEM_START;
 pub const MEM_32BIT_DEVICES_START: u64 = BOOT_DEVICE_MEM_START + MMIO_LEN;
 /// Size of memory region for device MMIO 32-bit accesses
 pub const MEM_32BIT_DEVICES_SIZE: u64 = PCI_MMCONFIG_START - MEM_32BIT_DEVICES_START;
+/// First address past the memory region for device MMIO 32-bit accesses
+pub const MEM_32BIT_DEVICES_END: u64 = MEM_32BIT_DEVICES_START + MEM_32BIT_DEVICES_SIZE;
 
 // 64-bits region for MMIO accesses
 /// The start of the memory area reserved for MMIO 64-bit accesses.

@@ -125,6 +125,8 @@ pub const GPIO_PL061_MEM_START: u64 = SERIAL_MEM_START + MMIO_LEN;
 pub const MEM_32BIT_DEVICES_START: u64 = GPIO_PL061_MEM_START + MMIO_LEN;
 /// Size of memory region for device MMIO 32-bit accesses
 pub const MEM_32BIT_DEVICES_SIZE: u64 = PCI_MMCONFIG_START - MEM_32BIT_DEVICES_START;
+/// First address past the memory region for device MMIO 32-bit accesses
+pub const MEM_32BIT_DEVICES_END: u64 = MEM_32BIT_DEVICES_START + MEM_32BIT_DEVICES_SIZE;
 
 // 64-bits region for MMIO accesses
 /// The start of the memory area reserved for MMIO 64-bit accesses.

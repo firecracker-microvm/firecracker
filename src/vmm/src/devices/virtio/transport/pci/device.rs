@@ -801,7 +801,8 @@ impl VirtioPciDevice {
         } else {
             // SAFETY: old_base was allocated from the resource allocator, comes
             // from a previous relocation which validated it, or comes from a
-            // snapshot, which is trusted. So the range is always valid.
+            // snapshot, which snapshot_state_sanity_check() validated on
+            // restore. So the range is always valid.
             let old_end = old_base
                 .checked_add(CAPABILITY_BAR_SIZE - 1)
                 .expect("BAR end address overflows");
