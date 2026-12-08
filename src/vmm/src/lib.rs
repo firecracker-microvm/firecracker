@@ -432,6 +432,7 @@ impl Vmm {
                 ipv4_address: mmds_ipv4_address,
                 network_interfaces: net_with_mmds,
                 imds_compat: mmds.imds_compat(),
+                disable_host_get: !mmds.is_host_get_enabled(),
             }
         });
 

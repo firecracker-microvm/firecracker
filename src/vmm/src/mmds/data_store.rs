@@ -18,6 +18,7 @@ pub struct Mmds {
     is_initialized: bool,
     data_store_limit: usize,
     imds_compat: bool,
+    disable_host_get: bool,
 }
 
 /// MMDS version.
@@ -57,6 +58,8 @@ pub enum MmdsDatastoreError {
     NotFound,
     /// The MMDS data store is not initialized.
     NotInitialized,
+    /// GET /mmds is disabled.
+    GetDisabled,
     /// Token Authority error: {0}
     TokenAuthority(#[from] TokenError),
     /// Cannot retrieve value. The value has an unsupported type.
@@ -80,6 +83,7 @@ impl Mmds {
             is_initialized: false,
             data_store_limit,
             imds_compat: false,
+            disable_host_get: false,
         })
     }
 
@@ -112,6 +116,21 @@ impl Mmds {
     /// Get the compatibility with EC2 IMDS.
     pub fn imds_compat(&self) -> bool {
         self.imds_compat
+    }
+
+    /// Disable GET /mmds.
+    pub fn disable_host_get(&mut self) {
+        self.disable_host_get = true;
+    }
+
+    /// Enable GET /mmds.
+    pub fn enable_host_get(&mut self) {
+        self.disable_host_get = false;
+    }
+
+    /// Get whether GET /mmds is enabled.
+    pub fn is_host_get_enabled(&self) -> bool {
+        !self.disable_host_get
     }
 
     /// Sets the Additional Authenticated Data to be used for encryption and
