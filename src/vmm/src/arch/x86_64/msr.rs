@@ -303,10 +303,10 @@ const UNDUMPABLE_MSR_RANGES: [MsrRange; 17] = [
     // vCPU. IA32_MCG_CAP can be set up via KVM_X86_SETUP_MCE API, but Firecracker doesn't use it.
     // https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/arch/x86/kvm/x86.c?h=v4.14.311#n2553
     MSR_RANGE!(MSR_IA32_MCG_CTL),
-    // Firecracker is not tested with nested virtualization. Some CPU templates intentionally
-    // disable nested virtualization. If nested virtualization is disabled, VMX-related MSRs cannot
-    // be dumped. It can be seen in the following link that VMX-related MSRs depend on whether
-    // nested virtualization is allowed.
+    // Firecracker is not tested with nested virtualization, and clears VMX in the guest CPUID
+    // unless a custom CPU template sets it. If nested virtualization is disabled, VMX-related MSRs
+    // cannot be dumped. It can be seen in the following link that VMX-related MSRs depend on
+    // whether nested virtualization is allowed.
     // https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/arch/x86/kvm/vmx/vmx.c?h=v5.10.176#n1950
     // - MSR_IA32_VMX_BASIC (0x480)
     // - MSR_IA32_VMX_PINBASED_CTLS (0x481)

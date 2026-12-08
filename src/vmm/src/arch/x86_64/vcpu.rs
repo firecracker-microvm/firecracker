@@ -980,8 +980,9 @@ pub(crate) mod tests {
         CpuTemplateType, CustomCpuTemplate, GetCpuTemplate, StaticCpuTemplate,
     };
     use crate::cpu_config::x86_64::{
-        apply_template_to_cpuid, apply_template_to_msrs,
+        apply_template_to_msrs,
         cpuid::{Cpuid, CpuidEntry, CpuidKey},
+        templated_cpuid,
     };
     use crate::vstate::vm::tests::{setup_vm, setup_vm_with_memory};
 
@@ -1055,7 +1056,7 @@ pub(crate) mod tests {
         entry_point: EntryPoint,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let cpuid = Cpuid::try_from(vm.kvm().supported_cpuid.clone())?;
-        let cpuid = apply_template_to_cpuid(cpuid, template)?;
+        let cpuid = templated_cpuid(cpuid, template)?;
         let configured_cpuid = vcpu.configure_cpuid(&cpuid, 1, false)?;
 
         let msrs = vcpu.get_msrs(template.msr_index_iter())?;
