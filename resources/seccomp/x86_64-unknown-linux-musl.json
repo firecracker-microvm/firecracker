@@ -1693,7 +1693,7 @@
             },
             {
                 "syscall": "futex",
-                "comment": "Locking the Arc<Mutex<ThreadedWorker>> data path"
+                "comment": "Waking the VMM thread waiting for a reply, and locking the shared rate limiter"
             },
             {
                 "syscall": "brk",
