@@ -50,6 +50,29 @@ pub enum WorkerError {
     Spawn(std::io::Error),
 }
 
+/// Tokens from this one up, below [`CONTROL_TOKEN`], are for a device's own events on the VMM
+/// event loop. An inline worker's events are registered next to them with their own tokens (see
+/// [`register_inline_events`]), so a worker's tokens stay below.
+pub(crate) const DEVICE_TOKENS: u32 = u32::MAX - 15;
+
+/// Registers an inline worker's epoll sources on the VMM event loop, so that inline and threaded
+/// mode watch the same list. The device forwards their events to the worker's
+/// [`QueueGroupWorker::process`] as they are.
+pub(crate) fn register_inline_events(ops: &mut EventOps, events: Vec<WorkerEvent>) {
+    for event in events {
+        assert!(
+            event.token < DEVICE_TOKENS,
+            "an inline worker event token must be below DEVICE_TOKENS"
+        );
+        if let Err(err) = ops.add(Events::with_data_raw(event.fd, event.token, event.events)) {
+            error!(
+                "Failed to register inline worker event {}: {err}",
+                event.token
+            );
+        }
+    }
+}
+
 /// One epoll source of a worker: the fd to watch, how, and the token [`QueueGroupWorker::process`]
 /// receives for it.
 #[derive(Debug)]
@@ -751,6 +774,57 @@ pub(crate) mod tests {
             ops.add(Events::with_data_raw(self.0, 0, EventSet::IN))
                 .unwrap();
         }
+    }
+
+    /// A device that registers a given event list as its inline worker's, and records the worker
+    /// tokens it is handed back.
+    struct InlineDevice {
+        evts: Vec<(EventFd, u32)>,
+        seen: Vec<u32>,
+    }
+
+    impl MutEventSubscriber for InlineDevice {
+        fn process(&mut self, event: Events, _: &mut EventOps) {
+            let token = event.data();
+            let (evt, _) = self.evts.iter().find(|(_, t)| *t == token).unwrap();
+            evt.read().unwrap();
+            self.seen.push(token);
+        }
+
+        fn init(&mut self, ops: &mut EventOps) {
+            let events = self
+                .evts
+                .iter()
+                .map(|(evt, token)| WorkerEvent {
+                    fd: evt.as_raw_fd(),
+                    token: *token,
+                    events: EventSet::IN,
+                })
+                .collect();
+            register_inline_events(ops, events);
+        }
+    }
+
+    #[test]
+    fn test_register_inline_events() {
+        // Every event in the list is watched, with its own token, so
+        // an inline device sees exactly what its worker declares.
+        let device = Arc::new(Mutex::new(InlineDevice {
+            evts: vec![
+                (EventFd::new(libc::EFD_NONBLOCK).unwrap(), 0),
+                (EventFd::new(libc::EFD_NONBLOCK).unwrap(), 7),
+            ],
+            seen: Vec::new(),
+        }));
+        let mut event_manager = EventManager::new().unwrap();
+        event_manager.add_subscriber(device.clone());
+
+        device.lock().unwrap().evts[1].0.write(1).unwrap();
+        assert_eq!(event_manager.run_with_timeout(50).unwrap(), 1);
+        assert_eq!(device.lock().unwrap().seen, vec![7]);
+        device.lock().unwrap().evts[0].0.write(1).unwrap();
+        assert_eq!(event_manager.run_with_timeout(50).unwrap(), 1);
+        assert_eq!(device.lock().unwrap().seen, vec![7, 0]);
     }
 
     #[test]
