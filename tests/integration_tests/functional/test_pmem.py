@@ -84,6 +84,23 @@ def test_pmem_zero_size_backing_file(uvm, huge_pages):
         vm.start()
 
 
+def test_pmem_and_memory_hotplug_large_guest(uvm, huge_pages):
+    """
+    Test pmem and memory hotplug with more than 256 GiB of guest memory.
+    """
+    vm = uvm
+    vm.spawn()
+    vm.basic_config(mem_size_mib=300 * 1024, huge_pages=huge_pages)
+    vm.add_net_iface()
+
+    fs = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "scratch"), size=1)
+    vm.add_pmem("pmem", fs.path, False, False)
+    vm.api.memory_hotplug.put(total_size_mib=1024)
+    vm.start()
+
+    vm.ssh.check_output("ls /dev/pmem0")
+
+
 def test_pmem_add(uvm, huge_pages, microvm_factory):
     """
     Test addition of pmem devices to the VM and

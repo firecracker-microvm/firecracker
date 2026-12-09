@@ -70,14 +70,23 @@ pub fn arch_memory_regions(size: usize) -> Result<Vec<(GuestAddress, usize)>, Me
     let dram_size = size;
 
     let mut regions = vec![];
-    if let Some((offset, remaining)) = arch_memory_regions_with_gap(
+    if let Some((start_past_64bit_gap, remaining_past_64bit_gap)) = arch_memory_regions_with_gap(
         &mut regions,
         u64_to_usize(layout::DRAM_MEM_START),
         dram_size,
         u64_to_usize(layout::MMIO64_MEM_START),
         u64_to_usize(layout::MMIO64_MEM_SIZE),
+    ) && let Some((start_past_pmem_gap, remaining_past_pmem_gap)) = arch_memory_regions_with_gap(
+        &mut regions,
+        start_past_64bit_gap,
+        remaining_past_64bit_gap,
+        u64_to_usize(layout::FIRST_ADDR_PAST_64BITS_MMIO),
+        u64_to_usize(layout::PAST_64BITS_MMIO_SIZE),
     ) {
-        regions.push((GuestAddress(offset as u64), remaining));
+        regions.push((
+            GuestAddress(start_past_pmem_gap as u64),
+            remaining_past_pmem_gap,
+        ));
     }
 
     Ok(regions)
@@ -287,7 +296,7 @@ pub fn load_kernel(
 #[cfg(kani)]
 mod verification {
     use crate::arch::aarch64::layout::{
-        DRAM_MEM_START, FIRST_ADDR_PAST_64BITS_MMIO, MMIO64_MEM_START,
+        DRAM_MEM_START, FIRST_ADDR_PAST_64BITS_MMIO, MMIO64_MEM_START, PAST_64BITS_MMIO_SIZE,
     };
     use crate::arch::{MAX_GUEST_MEM_SIZE, arch_memory_regions};
 
@@ -319,12 +328,9 @@ mod verification {
         assert_eq!(actual_len, len);
 
         // No region overlaps the 64-bit MMIO gap
-        assert!(
-            regions
-                .iter()
-                .all(|&(start, len)| start.0 >= FIRST_ADDR_PAST_64BITS_MMIO
-                    || start.0 + len as u64 <= MMIO64_MEM_START)
-        );
+        assert!(regions.iter().all(|&(start, len)| start.0
+            >= FIRST_ADDR_PAST_64BITS_MMIO + PAST_64BITS_MMIO_SIZE
+            || start.0 + len as u64 <= MMIO64_MEM_START));
 
         // All regions start after our DRAM_MEM_START
         assert!(regions.iter().all(|&(start, _)| start.0 >= DRAM_MEM_START));
@@ -341,7 +347,10 @@ mod verification {
             // The first region ends at the beginning of the 64 bits gap.
             assert_eq!(regions[0].0.0 + regions[0].1 as u64, MMIO64_MEM_START);
             // The second region starts exactly after the 64 bits gap.
-            assert_eq!(regions[1].0.0, FIRST_ADDR_PAST_64BITS_MMIO);
+            assert_eq!(
+                regions[1].0.0,
+                FIRST_ADDR_PAST_64BITS_MMIO + PAST_64BITS_MMIO_SIZE
+            );
         }
     }
 }
@@ -351,7 +360,7 @@ mod tests {
     use super::*;
     use crate::arch::aarch64::layout::{
         DRAM_MEM_MAX_SIZE, DRAM_MEM_START, FDT_MAX_SIZE, FIRST_ADDR_PAST_64BITS_MMIO,
-        MMIO64_MEM_START,
+        MMIO64_MEM_START, PAST_64BITS_MMIO_SIZE,
     };
     use crate::test_utils::arch_mem;
 
@@ -369,7 +378,10 @@ mod tests {
         assert_eq!(2, regions.len());
         assert_eq!(GuestAddress(DRAM_MEM_START), regions[0].0);
         assert_eq!(MMIO64_MEM_START - DRAM_MEM_START, regions[0].1 as u64);
-        assert_eq!(GuestAddress(FIRST_ADDR_PAST_64BITS_MMIO), regions[1].0);
+        assert_eq!(
+            GuestAddress(FIRST_ADDR_PAST_64BITS_MMIO + PAST_64BITS_MMIO_SIZE),
+            regions[1].0
+        );
         assert_eq!(
             DRAM_MEM_MAX_SIZE as u64 - MMIO64_MEM_START + DRAM_MEM_START,
             regions[1].1 as u64
