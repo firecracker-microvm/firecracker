@@ -201,6 +201,12 @@ and this project adheres to
   spaces in `/proc/misc`, which the parser did not handle. On 5.10 hosts this
   affected `/dev/nitro_enclaves` every time.
 
+- [#6397](https://github.com/firecracker-microvm/firecracker/pull/6397): Fixed
+  snapshot restore of x86_64 guests that use nested virtualization. When the
+  guest CPUID offers VMX or SVM, snapshots now include the vCPU's nested state
+  and the VMX capability MSRs, so a restored guest no longer faults on its next
+  VMX/SVM instruction.
+
 - [#6302](https://github.com/firecracker-microvm/firecracker/issues/6302): Fixed
   AMX tile state being lost after a snapshot restore. The IA32_XFD and
   IA32_XFD_ERR MSRs are now saved in snapshots. Without them a restored guest
