@@ -189,6 +189,12 @@ and this project adheres to
 
 ### Fixed
 
+- [#6538](https://github.com/firecracker-microvm/firecracker/pull/6538): Fixed
+  diff snapshots taken without `track_dirty_pages` picking the wrong pages of a
+  microVM backed by huge pages on host kernels older than 6.7, where
+  `mincore(2)` misreports the parts of a hugetlbfs mapping that have no page
+  table yet.
+
 - [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
   `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
   `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of

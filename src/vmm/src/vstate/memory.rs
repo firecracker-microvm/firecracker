@@ -754,7 +754,7 @@ impl GuestRegionMmapExt {
         // Linux guests inflate the traditional balloon at most 1 MiB at a time, so with
         // hugetlbfs, inflation frees nothing and can increase host memory use. Free page hinting
         // reports whole huge pages, and so does free page reporting by default.
-        let backing_page_size = RawGuestRegionMmap::page_size(self.inner.flags()) as u64;
+        let backing_page_size = self.backing_page_size() as u64;
         let backing_aligned_start = align_up!(start, backing_page_size).min(end);
         let backing_aligned_end = align_down!(end, backing_page_size).max(backing_aligned_start);
         let backing_aligned_addr = MemoryRegionAddress(backing_aligned_start);
@@ -793,6 +793,12 @@ impl GuestRegionMmapExt {
             edge.bitmap().mark_dirty(0, edge.len());
         }
         Ok(())
+    }
+
+    /// The size of the pages backing this region: the host page size, or the huge page size with
+    /// hugetlbfs.
+    pub(crate) fn backing_page_size(&self) -> usize {
+        RawGuestRegionMmap::page_size(self.inner.flags())
     }
 
     fn remap_anonymous_range(
@@ -1475,7 +1481,7 @@ pub mod test_utils {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]
 
     use std::collections::HashMap;
@@ -3077,7 +3083,7 @@ mod tests {
     }
 
     /// Returns the number of free 2 MiB hugepages on the system.
-    fn free_hugepages_2m() -> usize {
+    pub(crate) fn free_hugepages_2m() -> usize {
         let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         meminfo
             .lines()

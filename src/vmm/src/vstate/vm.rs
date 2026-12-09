@@ -654,6 +654,7 @@ impl KvmVm {
                         bitmap[region.slot_words(i)].copy_from_slice(&mincore_bitmap(
                             mem_slot.slice.ptr_guard_mut().as_ptr(),
                             mem_slot.slice.len(),
+                            region.backing_page_size(),
                         )?);
                     }
                 }
@@ -865,9 +866,19 @@ impl MemoryFile for File {
     }
 }
 
+/// Number of pages one `mincore(2)` call asks about, which bounds the buffer for its answer.
+const MINCORE_MAX_PAGES: usize = 1 << 16;
+
 /// Use `mincore(2)` to overapproximate the dirty bitmap for the given memslot. To be used
 /// if a diff snapshot is requested, but dirty page tracking wasn't enabled.
-fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
+///
+/// `addr` and `len` must be multiples of `backing_page_size`, the size of the pages behind the
+/// mapping.
+fn mincore_bitmap(
+    addr: *mut u8,
+    len: usize,
+    backing_page_size: usize,
+) -> Result<Vec<u64>, VmError> {
     // TODO: Once Host 5.10 goes out of support, we can make this more robust and work on
     // swap-enabled systems, by doing mlock2(MLOCK_ONFAULT)/munlock() in this function (to
     // force swapped-out pages to get paged in, so that mincore will consider them incore).
@@ -876,25 +887,47 @@ fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
 
     // Mincore always works at PAGE_SIZE granularity, even if the VMA we are dealing with
     // is a hugetlbfs VMA (e.g. to report a single hugepage as "present", mincore will
-    // give us 512 4k markers with the lowest bit set).
+    // give us 512 4k markers with the lowest bit set). Before Linux 6.7 only the first of
+    // them can be trusted. Where the mapping has no page table yet, the marker at index i
+    // tells whether the hugepage i places further is present. So only the first 4k page of
+    // each hugepage is asked about, and its marker stands for the whole hugepage.
     let page_size = host_page_size();
-    let mut mincore_bitmap = vec![0u8; len / page_size];
-    let mut bitmap = vec![0u64; (len / page_size).div_ceil(64)];
+    let page_count = len / page_size;
+    let pages_per_marker = backing_page_size / page_size;
+    let markers_per_call = if pages_per_marker == 1 {
+        MINCORE_MAX_PAGES
+    } else {
+        1
+    };
+    let mut mincore_bitmap = vec![0u8; page_count.min(markers_per_call)];
+    let mut bitmap = vec![0u64; page_count.div_ceil(64)];
 
-    // SAFETY: The safety invariants of GuestRegionMmap ensure that region.as_ptr() is a valid
-    // userspace mapping of size region.len() bytes. The bitmap has exactly one byte for each
-    // page in this userspace mapping. Note that mincore does not operate on bitmaps like
-    // KVM_MEM_LOG_DIRTY_PAGES, but rather it uses 8 bits per page (e.g. 1 byte), setting the
-    // least significant bit to 1 if the page corresponding to a byte is in core (available in
-    // the page cache and resolvable via just a minor page fault).
-    let r = unsafe { libc::mincore(addr.cast(), len, mincore_bitmap.as_mut_ptr()) };
+    for first_page in (0..page_count).step_by(markers_per_call * pages_per_marker) {
+        let markers = &mut mincore_bitmap[..(page_count - first_page).min(markers_per_call)];
+        // SAFETY: The safety invariants of GuestRegionMmap ensure that region.as_ptr() is a valid
+        // userspace mapping of size region.len() bytes, which the pages queried here are inside.
+        // The buffer has exactly one byte for each of them. Note that mincore does not operate on
+        // bitmaps like KVM_MEM_LOG_DIRTY_PAGES, but rather it uses 8 bits per page (e.g. 1 byte),
+        // setting the least significant bit to 1 if the page corresponding to a byte is in core
+        // (available in the page cache and resolvable via just a minor page fault).
+        let r = unsafe {
+            libc::mincore(
+                addr.add(first_page * page_size).cast(),
+                markers.len() * page_size,
+                markers.as_mut_ptr(),
+            )
+        };
 
-    if r != 0 {
-        return Err(VmError::Mincore(vmm_sys_util::errno::Error::last()));
-    }
+        if r != 0 {
+            return Err(VmError::Mincore(vmm_sys_util::errno::Error::last()));
+        }
 
-    for (page_idx, b) in mincore_bitmap.iter().enumerate() {
-        bitmap[page_idx / 64] |= (*b as u64 & 0x1) << (page_idx as u64 % 64);
+        for (marker_idx, _) in markers.iter().enumerate().filter(|(_, b)| **b & 0x1 != 0) {
+            let first_page = first_page + marker_idx * pages_per_marker;
+            for page_idx in first_page..(first_page + pages_per_marker).min(page_count) {
+                bitmap[page_idx / 64] |= 1 << (page_idx % 64);
+            }
+        }
     }
 
     Ok(bitmap)
@@ -1038,6 +1071,52 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(!is_dirty(), "{snapshot_type:?} succeeded");
         }
+    }
+
+    #[test]
+    fn test_mincore_bitmap_on_hugetlbfs_without_page_table() {
+        use std::os::fd::AsRawFd;
+
+        use crate::vstate::memory::tests::free_hugepages_2m;
+
+        if free_hugepages_2m() < 1 {
+            println!("Skipping: no free 2 MiB hugepages available");
+            return;
+        }
+        const GIB: usize = 1 << 30;
+        let huge_page_size = HugePageConfig::Hugetlbfs2M.page_size();
+        let pages = huge_page_size / host_page_size();
+        let memfd = memfd::MemfdOptions::default()
+            .hugetlb(Some(memfd::HugetlbSize::Huge2MB))
+            .create("test_mincore_bitmap")
+            .unwrap();
+        memfd.as_file().set_len(3 * GIB as u64).unwrap();
+        // SAFETY: A new mapping, which does not replace any, of a file that is as large.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                3 * GIB,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_NORESERVE,
+                memfd.as_file().as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(addr, libc::MAP_FAILED);
+        // The first huge page after a whole GiB of the mapping that stays without a page table.
+        let written = (addr as usize).next_multiple_of(GIB) + GIB;
+        // SAFETY: The huge page is inside the mapping, which is writable.
+        unsafe { std::ptr::write_volatile(written as *mut u8, 1) };
+
+        for (huge_page, resident) in [(written - huge_page_size, 0), (written, u64::MAX)] {
+            assert_eq!(
+                mincore_bitmap(huge_page as *mut u8, huge_page_size, huge_page_size).unwrap(),
+                vec![resident; pages / 64]
+            );
+        }
+
+        // SAFETY: The mapping was made above and nothing else refers to it.
+        unsafe { libc::munmap(addr, 3 * GIB) };
     }
 
     #[test]
