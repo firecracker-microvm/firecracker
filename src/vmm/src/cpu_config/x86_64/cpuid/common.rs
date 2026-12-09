@@ -97,6 +97,12 @@ macro_rules! cpuid_is_feature_set {
 }
 pub(crate) use cpuid_is_feature_set;
 
+/// Returns whether the CPUID offers VMX or SVM, i.e. lets the guest run nested guests.
+pub(crate) fn cpuid_has_nested_virt(cpuid: &kvm_bindings::CpuId) -> bool {
+    cpuid_is_feature_set!(cpuid, 0x1, 0, ecx, VMX_BITINDEX)
+        || cpuid_is_feature_set!(cpuid, 0x8000_0001, 0, ecx, SVM_BITINDEX)
+}
+
 /// Returns MSRs to be saved based on CPUID features that are enabled.
 pub(crate) fn msrs_to_save_by_cpuid(cpuid: &kvm_bindings::CpuId) -> Vec<u32> {
     /// Memory Protection Extensions
