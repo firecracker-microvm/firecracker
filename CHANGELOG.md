@@ -80,6 +80,12 @@ and this project adheres to
 
 ### Changed
 
+- [#6567](https://github.com/firecracker-microvm/firecracker/pull/6567):
+  Firecracker now preallocates its file descriptor table for at most 2048
+  descriptors instead of the full `RLIMIT_NOFILE`. This matters when running
+  Firecracker without the jailer under a process manager that raised its own
+  limit, which every microVM then inherits (with a limit of 1048576, this saves
+  ~8.4 MiB of unreclaimable kernel memory per microVM).
 - [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228): Device
   hotplug now requires `pcie_hotplug_ports` to be set in the machine
   configuration, and only devices behind a PCIe root port can be hot-unplugged.
