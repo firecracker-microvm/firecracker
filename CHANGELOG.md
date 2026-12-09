@@ -194,7 +194,10 @@ and this project adheres to
   device (inflation, free page hinting or free page reporting) or by virtio-mem
   unplug, when merged onto the snapshot they are based on. Diff snapshots now
   write zeros for the pages freed since the previous snapshot and not written
-  again, with or without `track_dirty_pages`.
+  again, with or without `track_dirty_pages`. With `track_dirty_pages`, the
+  pages that were written and then freed are no longer read either, which could
+  allocate them again, unless the host has swap. Custom seccomp filters must
+  allow `sysinfo` and `lseek` on the `vmm` thread.
 
 - [#6538](https://github.com/firecracker-microvm/firecracker/pull/6538): Fixed
   diff snapshots taken without `track_dirty_pages` picking the wrong pages of a

@@ -43,6 +43,10 @@
                 "syscall": "mincore"
             },
             {
+                "syscall": "sysinfo",
+                "comment": "Used to check for swap before a diff snapshot goes by which pages are resident"
+            },
+            {
                 "syscall": "writev",
                 "comment": "Used by the VirtIO net device to write to tap"
             },
@@ -111,7 +115,7 @@
             },
             {
                 "syscall": "lseek",
-                "comment": "Used by the block device"
+                "comment": "Used by the block device, and to skip the holes of a memfd before a diff snapshot"
             },
             {
                 "syscall": "preadv",

@@ -567,6 +567,14 @@ impl GuestRegionMmapExt {
         self.inner.flags() & libc::MAP_SHARED != 0
     }
 
+    /// The shmem file behind the region, with the region's offset in it, if the region maps it
+    /// `MAP_SHARED`. A hugetlbfs file is left out, since it reports no holes.
+    pub(crate) fn shmem_file_offset(&self) -> Option<&FileOffset> {
+        (self.is_shared() && self.backing_page_size() == host_page_size())
+            .then(|| self.inner.file_offset())
+            .flatten()
+    }
+
     /// Adds a DRAM region which only contains a single plugged slot
     pub(crate) fn dram_from_mmap_region(region: GuestRegionMmap, slot: u32) -> Self {
         let slot_size = u64_to_usize(region.len());
