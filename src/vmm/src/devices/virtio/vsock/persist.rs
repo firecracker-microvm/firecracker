@@ -127,11 +127,24 @@ where
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    use vmm_sys_util::epoll::EventSet;
+    use vmm_sys_util::tempdir::TempDir;
+
     use super::device::AVAIL_FEATURES;
     use super::*;
     use crate::devices::virtio::device::VirtioDevice;
+    use crate::devices::virtio::queue::VIRTQ_DESC_F_WRITE;
+    use crate::devices::virtio::test_utils::{VirtQueue as GuestQ, default_interrupt};
+    use crate::devices::virtio::vsock::defs::uapi;
+    use crate::devices::virtio::vsock::device::{EVQ_INDEX, VIRTIO_VSOCK_EVENT_TRANSPORT_RESET};
+    use crate::devices::virtio::vsock::packet::{VSOCK_PKT_HDR_SIZE, VsockPacketHeader};
     use crate::devices::virtio::vsock::test_utils::{TestBackend, TestContext};
+    use crate::test_utils::single_region_mem;
     use crate::utils::byte_order;
+    use crate::vstate::memory::{Bytes, GuestAddress};
 
     impl Persist<'_> for TestBackend {
         type State = VsockBackendState;
@@ -171,6 +184,111 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(restored.pending_event_ack, armed);
         }
+    }
+
+    #[test]
+    fn test_snapshot_resets_guest_connection_with_queued_response() {
+        const CID: u64 = 3;
+        const HOST_PORT: u32 = 52;
+        const GUEST_PORT: u32 = 1234;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.as_path().join("vsock");
+        let listener =
+            UnixListener::bind(dir.as_path().join(format!("vsock_{HOST_PORT}"))).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let backend = VsockUnixBackend::new(CID, path.to_str().unwrap().to_owned()).unwrap();
+        let metrics = backend.metrics();
+        let mem = single_region_mem(1 << 20);
+        let [rx, tx, event] = [0x1_0000, 0x2_0000, 0x3_0000]
+            .map(|addr| GuestQ::new(GuestAddress(addr), &mem, FIRECRACKER_MAX_QUEUE_SIZE));
+        let queues = vec![rx.create_queue(), tx.create_queue(), event.create_queue()];
+        let mut device = Vsock::with_queues(CID, backend, queues, metrics).unwrap();
+        device.activate(mem.clone(), default_interrupt()).unwrap();
+
+        // Leave room for the response and the subsequent reset on the RX queue.
+        for i in 0..2u16 {
+            rx.dtable[usize::from(i)].set(
+                0x4_0000 + u64::from(i) * 0x1000,
+                VSOCK_PKT_HDR_SIZE,
+                VIRTQ_DESC_F_WRITE,
+                0,
+            );
+            rx.avail.ring[usize::from(i)].set(i);
+        }
+        rx.avail.idx.set(2);
+        let event_addr = GuestAddress(0x5_0000);
+        event.dtable[0].set(event_addr.0, 4, VIRTQ_DESC_F_WRITE, 0);
+        event.avail.ring[0].set(0);
+        event.avail.idx.set(1);
+        mem.write_obj(u32::MAX, event_addr).unwrap();
+
+        let mut request = VsockPacketHeader::default();
+        request
+            .set_type(uapi::VSOCK_TYPE_STREAM)
+            .set_op(uapi::VSOCK_OP_REQUEST)
+            .set_dst_cid(uapi::VSOCK_HOST_CID)
+            .set_src_cid(CID)
+            .set_dst_port(HOST_PORT)
+            .set_src_port(GUEST_PORT);
+        tx.dtable[0].set(0x6_0000, VSOCK_PKT_HDR_SIZE, 0, 0);
+        tx.avail.ring[0].set(0);
+        tx.avail.idx.set(1);
+        mem.write_obj(request, GuestAddress(0x6_0000)).unwrap();
+        device.process_tx().unwrap();
+        let (mut host, _) = listener.accept().unwrap();
+        host.set_nonblocking(true).unwrap();
+        device.process_rx().unwrap();
+        assert_eq!(rx.used.idx.get(), 1);
+
+        device.prepare_save();
+        let frontend = device.save();
+        let backend = device.backend().save();
+        // Snapshot preparation closes the source VM's host endpoint, even before restore.
+        assert_eq!(host.read(&mut [0]).unwrap(), 0);
+        drop(device);
+        std::fs::remove_file(path).unwrap();
+
+        let backend =
+            VsockUnixBackend::restore(VsockUdsConstructorArgs { cid: CID }, &backend).unwrap();
+        let mut restored = Vsock::restore(
+            VsockConstructorArgs {
+                mem: mem.clone(),
+                backend,
+            },
+            &frontend,
+        )
+        .unwrap();
+        restored.activate(mem.clone(), default_interrupt()).unwrap();
+        restored.kick();
+
+        // Check the guest-visible RX ring both before and after acknowledging the separate
+        // event queue. In either order the RST must follow the RESPONSE for the same socket.
+        let check_rx = || {
+            assert_eq!(rx.used.idx.get(), 2);
+            for (i, op) in [(0, uapi::VSOCK_OP_RESPONSE), (1, uapi::VSOCK_OP_RST)] {
+                rx.check_used_elem(i, i, VSOCK_PKT_HDR_SIZE);
+                let addr = GuestAddress(rx.dtable[usize::from(i)].addr.get());
+                let hdr: VsockPacketHeader = mem.read_obj(addr).unwrap();
+                assert_eq!(hdr.op(), op);
+                assert_eq!(
+                    (hdr.src_cid(), hdr.src_port()),
+                    (uapi::VSOCK_HOST_CID, HOST_PORT)
+                );
+                assert_eq!((hdr.dst_cid(), hdr.dst_port()), (CID, GUEST_PORT));
+            }
+        };
+        check_rx();
+        assert_eq!(event.used.idx.get(), 1);
+        assert_eq!(
+            mem.read_obj::<u32>(event_addr).unwrap(),
+            VIRTIO_VSOCK_EVENT_TRANSPORT_RESET
+        );
+        assert!(restored.pending_event_ack);
+        restored.queue_events[EVQ_INDEX].write(1).unwrap();
+        restored.handle_evq_event(EventSet::IN);
+        assert!(!restored.pending_event_ack);
+        check_rx();
     }
 
     #[test]

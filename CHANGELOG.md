@@ -187,6 +187,11 @@ and this project adheres to
 
 ### Fixed
 
+- [#6464](https://github.com/firecracker-microvm/firecracker/issues/6464): Fixed
+  a hang after snapshot restore when a guest had yet to consume a vsock
+  handshake response. Firecracker now queues a reset behind the response when a
+  guest RX buffer is available at snapshot time.
+
 - [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
   `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
   `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of

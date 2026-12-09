@@ -195,6 +195,9 @@ pub trait VsockBackend: VsockChannel + VsockEpollListener + Send {
     /// Activate the backend, adding its listeners to the poll set.
     fn activate(&mut self) -> Result<(), VsockError>;
 
+    /// Terminate all connections. Until new traffic arrives, `recv_pkt` may only yield RSTs.
+    fn reset_connections(&mut self);
+
     /// Reset the backend, dropping all active connections and removing its listeners
     /// from the poll set.
     fn reset(&mut self);

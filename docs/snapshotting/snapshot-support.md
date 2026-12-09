@@ -55,9 +55,8 @@ listed in [README](../../README.md#tested-platforms).
 A Firecracker microVM snapshot can be used for loading it later in a different
 Firecracker process, and the original guest workload is being simply resumed.
 
-The original guest which the snapshot is created from, should see no side
-effects from this process (other than the latency introduced by the snapshot
-creation process).
+The original guest can resume after snapshot creation. In addition to the time
+spent paused, its workload can observe resets on active vsock connections.
 
 Both network and vsock packet loss can be expected on guests that are resumed
 from snapshots in another Firecracker process. It is also not guaranteed that
@@ -744,11 +743,22 @@ between device and driver leading to breakage
 is done by sending a `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` event to the guest
 driver during `SnapshotCreate`
 ([#2562](https://github.com/firecracker-microvm/firecracker/pull/2562)). On
-`SnapshotResume`, when the VM becomes active again, the vsock driver closes all
-existing connections. Existing listen sockets still remain active, but their CID
-is updated to reflect the current `guest_cid`. More details about this event can
-be found in the official Virtio document
+`SnapshotResume`, when the VM becomes active again, the vsock driver closes
+established connections. Existing listen sockets still remain active, but their
+CID is updated to reflect the current `guest_cid`. More details about this event
+can be found in the official Virtio document
 [here](https://docs.oasis-open.org/virtio/virtio/v1.1/csprd01/virtio-v1.1-csprd01.html#x1-4080006).
+
+During snapshot creation Firecracker also queues a reset packet for each active
+connection, closing its host-side socket when it delivers the reset to the RX
+queue. This also affects applications on the host if the source microVM resumes.
+If a handshake response is already in the RX queue, the guest receives the reset
+after that response, whichever queue it processes first.
+
+Each reset packet needs a free guest RX buffer at snapshot time. If there are
+too few, the remaining resets are lost on restore. A guest that processes the
+transport reset before a queued handshake response can then wait indefinitely
+for data on that connection.
 
 ## VMGenID device limitation
 
