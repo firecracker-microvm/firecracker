@@ -304,8 +304,9 @@ def _assert_readonly_multiqueue(vm, expected):
         assert "Operation not permitted" in stderr
 
 
+@pytest.mark.parametrize("before_open", [False, True])
 @pin_pci(False)
-def test_qcow2_live_truncation(uvm, io_engine, num_queues):
+def test_qcow2_live_truncation(uvm, io_engine, num_queues, before_open):
     """Missing allocated bytes read as zero in both I/O engines, matching QEMU."""
     uvm.spawn()
     uvm.basic_config()
@@ -321,6 +322,9 @@ def test_qcow2_live_truncation(uvm, io_engine, num_queues):
     )
     assert tail["data"] and tail["present"]
     host_offset = tail["offset"] + DISK_SIZE - 512 - tail["start"]
+    if before_open:
+        os.truncate(image, host_offset)
+        expected[-512:] = bytes(512)
     uvm.add_drive(
         "qcow2", image, image_format="Qcow2", io_engine=io_engine, num_queues=num_queues
     )
@@ -328,12 +332,13 @@ def test_qcow2_live_truncation(uvm, io_engine, num_queues):
     _assert_queue_mode(uvm, num_queues, io_engine=io_engine)
     _assert_guest_data(uvm, expected)
 
-    os.truncate(image, host_offset + 511)
+    if not before_open:
+        os.truncate(image, host_offset + 511)
+        expected[-1] = 0
     _, stdout, _ = uvm.ssh.check_output(
         "dd if=/dev/vdb bs=512"
         f" skip={DISK_SIZE // 512 - 1} count=1 iflag=direct status=none | sha256sum"
     )
-    expected[-1] = 0
     assert stdout.split()[0] == hashlib.sha256(expected[-512:]).hexdigest()
     offset = 8 * CLUSTER_SIZE
     _write_pattern(uvm, expected, offset, 4096, 97)
@@ -742,8 +747,8 @@ def test_qcow2_patch_dirty_image(uvm, microvm_factory, io_engine, num_queues):
 @pytest.mark.parametrize("damage", ["metadata", "refcount", "copied"])
 @pin_pci(False)
 @pin_vm_backend(VM_BACKEND_KVM)
-def test_qcow2_corrupt_mapping_fails_guest_io(uvm, io_engine, num_queues, damage):
-    """Lazy mapping checks reject guest reads, writes and discard without changing the image."""
+def test_qcow2_corrupt_mapping_is_rejected_at_open(uvm, io_engine, num_queues, damage):
+    """Validate active ownership before writable guest access can change image bytes."""
     uvm.spawn()
     uvm.basic_config()
     uvm.add_net_iface()
@@ -762,40 +767,31 @@ def test_qcow2_corrupt_mapping_fails_guest_io(uvm, io_engine, num_queues, damage
             2, "big"
         )
     image.write_bytes(contents)
-    uvm.add_drive(
-        "qcow2",
-        image,
-        image_format="Qcow2",
-        io_engine=io_engine,
-        num_queues=num_queues,
-        cache_type="Writeback",
-        discard=True,
-    )
-    uvm.start()
-    for command in [
-        "dd if=/dev/vdb of=/dev/null bs=512 count=1 iflag=direct status=none",
-        "dd if=/dev/zero of=/dev/vdb bs=512 count=1 oflag=direct conv=notrunc status=none",
-        f"blkdiscard -f -o 0 -l {CLUSTER_SIZE} /dev/vdb",
-    ]:
-        rc, _, stderr = uvm.ssh.run(command)
-        assert rc != 0, (command, stderr)
-    uvm.kill()
+    with pytest.raises(RuntimeError, match="QCOW2"):
+        uvm.add_drive(
+            "qcow2",
+            image,
+            image_format="Qcow2",
+            io_engine=io_engine,
+            num_queues=num_queues,
+            cache_type="Writeback",
+            discard=True,
+        )
     assert image.read_bytes() == contents
 
 
 @pytest.mark.parametrize("damage", ["refcount", "alias"])
 @pytest.mark.parametrize("same_l2", [False, True])
-@pytest.mark.parametrize("discard", [False, True])
 @pin_pci(False)
 @pin_vm_backend(VM_BACKEND_KVM)
-def test_qcow2_unvisited_clusters_are_preserved(
-    uvm, io_engine, num_queues, damage, same_l2, discard
+def test_qcow2_unvisited_clusters_are_rejected(
+    uvm, io_engine, num_queues, damage, same_l2
 ):
-    """Writes and discard preserve old data despite hidden zero refcounts or aliases."""
+    """Reject hidden zero refcounts and undercounted aliases before writable access."""
     uvm.spawn()
     uvm.basic_config()
     uvm.add_net_iface()
-    image, expected = _image(uvm, "unvisited")
+    image, _ = _image(uvm, "unvisited")
     _convert(image.with_suffix(".raw"), image, cluster_size=512)
     contents = bytearray(image.read_bytes())
     l1 = struct.unpack_from(">Q", contents, 40)[0]
@@ -807,7 +803,6 @@ def test_qcow2_unvisited_clusters_are_preserved(
     protected = struct.unpack_from(">Q", contents, target_entry)[0] & ~(1 << 63)
     if damage == "alias":
         contents[target_entry : target_entry + 8] = contents[source_l2 : source_l2 + 8]
-        protected = struct.unpack_from(">Q", contents, source_l2)[0] & ~(1 << 63)
     else:
         reftable = struct.unpack_from(">Q", contents, 48)[0]
         rb_entry = reftable + protected // 512 // 256 * 8
@@ -815,26 +810,17 @@ def test_qcow2_unvisited_clusters_are_preserved(
         refcount = refblock + protected // 512 % 256 * 2
         contents[refcount : refcount + 2] = bytes(2)
     image.write_bytes(contents)
-    uvm.add_drive(
-        "qcow2",
-        image,
-        image_format="Qcow2",
-        io_engine=io_engine,
-        num_queues=num_queues,
-        cache_type="Writeback",
-        discard=True,
-    )
-    uvm.start()
-    if discard:
-        uvm.ssh.check_output("blkdiscard -f -o 0 -l 512 /dev/vdb")
-    else:
-        _write_pattern(uvm, expected, 0, 512, 71)
-    _write_pattern(uvm, expected, 256 * 1024, 512, 97)
-    uvm.kill()
-    assert (
-        image.read_bytes()[protected : protected + 512]
-        == contents[protected : protected + 512]
-    )
+    with pytest.raises(RuntimeError, match="QCOW2"):
+        uvm.add_drive(
+            "qcow2",
+            image,
+            image_format="Qcow2",
+            io_engine=io_engine,
+            num_queues=num_queues,
+            cache_type="Writeback",
+            discard=True,
+        )
+    assert image.read_bytes() == contents
 
 
 @pytest.mark.parametrize("feature", ["backing", "external", "encrypted", "extended-l2"])

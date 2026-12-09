@@ -1275,6 +1275,25 @@ mod tests {
         engine.flush().unwrap();
         drop(engine);
 
+        let size = file.as_file().metadata().unwrap().len();
+        for _ in 0..2 {
+            let mut engine = Qcow2FileEngine::from_file(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(file.as_path())
+                    .unwrap(),
+                file.as_path(),
+                false,
+            )
+            .unwrap();
+            engine
+                .write(512, &mem, addr, u32::try_from(count).unwrap())
+                .unwrap();
+            engine.flush().unwrap();
+            drop(engine);
+            assert_eq!(file.as_file().metadata().unwrap().len(), size);
+        }
         let mut engine =
             Qcow2FileEngine::from_file(File::open(file.as_path()).unwrap(), file.as_path(), true)
                 .unwrap();
