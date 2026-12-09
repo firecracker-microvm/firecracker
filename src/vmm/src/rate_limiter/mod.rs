@@ -738,7 +738,10 @@ mod verification {
                     || complete_refill_time_ms == 0
                     || complete_refill_time_ms > u64::MAX / NANOSEC_IN_ONE_MILLISEC
             ),
-            Some(bucket) => assert!(bucket.is_valid()),
+            Some(bucket) => {
+                kani::cover!();
+                assert!(bucket.is_valid())
+            }
         }
     }
 
@@ -793,8 +796,7 @@ mod verification {
             assert!(token_bucket.one_time_burst == old_token_bucket.one_time_burst);
 
             // Ensure that it is possible to trigger the BucketReduction::Failure case at all.
-            // kani::cover makes verification fail if no possible execution path reaches
-            // this line.
+            // The Kani CI test fails if no possible execution path reaches this line.
             kani::cover!();
         }
     }

@@ -3,10 +3,11 @@
 #![allow(clippy::restriction)]
 
 use crate::arch::x86_64::generated::msr_index::{
-    MSR_IA32_BNDCFGS, MSR_IA32_CR_PAT, MSR_MTRRdefType, MSR_MTRRfix4K_C0000, MSR_MTRRfix4K_C8000,
-    MSR_MTRRfix4K_D0000, MSR_MTRRfix4K_D8000, MSR_MTRRfix4K_E0000, MSR_MTRRfix4K_E8000,
-    MSR_MTRRfix4K_F0000, MSR_MTRRfix4K_F8000, MSR_MTRRfix16K_80000, MSR_MTRRfix16K_A0000,
-    MSR_MTRRfix64K_00000,
+    MSR_IA32_BNDCFGS, MSR_IA32_CR_PAT, MSR_IA32_INT_SSP_TAB, MSR_IA32_PL0_SSP, MSR_IA32_PL1_SSP,
+    MSR_IA32_PL2_SSP, MSR_IA32_PL3_SSP, MSR_IA32_S_CET, MSR_IA32_U_CET, MSR_MTRRdefType,
+    MSR_MTRRfix4K_C0000, MSR_MTRRfix4K_C8000, MSR_MTRRfix4K_D0000, MSR_MTRRfix4K_D8000,
+    MSR_MTRRfix4K_E0000, MSR_MTRRfix4K_E8000, MSR_MTRRfix4K_F0000, MSR_MTRRfix4K_F8000,
+    MSR_MTRRfix16K_80000, MSR_MTRRfix16K_A0000, MSR_MTRRfix64K_00000,
 };
 
 /// Error type for [`get_cpuid`].
@@ -61,34 +62,41 @@ pub fn get_vendor_id_from_host() -> Result<[u8; 12], GetCpuidError> {
     })
 }
 
+/// Shadow Stack
+pub(crate) const SHSTK_BITINDEX: u32 = 7;
+
+/// Scans through the CPUID and determines if a feature bit is set.
+// TODO: This currently involves a linear search which would be improved
+//       when we'll refactor the cpuid crate.
+macro_rules! cpuid_is_feature_set {
+    ($cpuid:ident, $leaf:expr, $index:expr, $reg:tt, $feature_bit:expr) => {{
+        let mut res = false;
+        for entry in $cpuid.as_slice().iter() {
+            if entry.function == $leaf && entry.index == $index {
+                if entry.$reg & (1 << $feature_bit) != 0 {
+                    res = true;
+                    break;
+                }
+            }
+        }
+        res
+    }};
+}
+pub(crate) use cpuid_is_feature_set;
+
 /// Returns MSRs to be saved based on CPUID features that are enabled.
 pub(crate) fn msrs_to_save_by_cpuid(cpuid: &kvm_bindings::CpuId) -> Vec<u32> {
     /// Memory Protection Extensions
     const MPX_BITINDEX: u32 = 14;
+
+    /// Indirect Branch Tracking
+    const IBT_BITINDEX: u32 = 20;
 
     /// Memory Type Range Registers
     const MTRR_BITINDEX: u32 = 12;
 
     /// Memory Check Exception
     const MCE_BITINDEX: u32 = 7;
-
-    /// Scans through the CPUID and determines if a feature bit is set.
-    // TODO: This currently involves a linear search which would be improved
-    //       when we'll refactor the cpuid crate.
-    macro_rules! cpuid_is_feature_set {
-        ($cpuid:ident, $leaf:expr, $index:expr, $reg:tt, $feature_bit:expr) => {{
-            let mut res = false;
-            for entry in $cpuid.as_slice().iter() {
-                if entry.function == $leaf && entry.index == $index {
-                    if entry.$reg & (1 << $feature_bit) != 0 {
-                        res = true;
-                        break;
-                    }
-                }
-            }
-            res
-        }};
-    }
 
     let mut msrs = Vec::new();
 
@@ -137,6 +145,26 @@ pub(crate) fn msrs_to_save_by_cpuid(cpuid: &kvm_bindings::CpuId) -> Vec<u32> {
     // The number of emulated MCE banks can be configured via KVM_X86_SETUP_MCE.
     cpuid_msr_dep!(0x1, 0, edx, MCE_BITINDEX, 0x400..0x480);
 
+    // CET MSRs. Keep them out of `SERIALIZABLE_MSR_RANGES`: KVM rejects host writes to them, even
+    // of 0, on hosts where it does not advertise CET, so saving them for every guest would break
+    // restoring on such hosts.
+    cpuid_msr_dep!(
+        0x7,
+        0,
+        ecx,
+        SHSTK_BITINDEX,
+        [
+            MSR_IA32_U_CET,
+            MSR_IA32_S_CET,
+            MSR_IA32_PL0_SSP,
+            MSR_IA32_PL1_SSP,
+            MSR_IA32_PL2_SSP,
+            MSR_IA32_PL3_SSP,
+            MSR_IA32_INT_SSP_TAB,
+        ]
+    );
+    cpuid_msr_dep!(0x7, 0, edx, IBT_BITINDEX, [MSR_IA32_U_CET, MSR_IA32_S_CET]);
+
     msrs
 }
 
@@ -158,5 +186,46 @@ mod tests {
             get_cpuid(max_leaf_plus_one, 0),
             Err(GetCpuidError::UnsupportedLeaf(max_leaf_plus_one))
         );
+    }
+
+    fn leaf7_cpuid(ecx: u32, edx: u32) -> kvm_bindings::CpuId {
+        kvm_bindings::CpuId::from_entries(&[kvm_bindings::kvm_cpuid_entry2 {
+            function: 0x7,
+            index: 0,
+            ecx,
+            edx,
+            ..Default::default()
+        }])
+        .unwrap()
+    }
+
+    #[test]
+    fn test_msrs_to_save_by_cpuid_cet() {
+        const SHSTK: u32 = 1 << 7;
+        const IBT: u32 = 1 << 20;
+        let u_s_cet = [MSR_IA32_U_CET, MSR_IA32_S_CET];
+        let ssp = [
+            MSR_IA32_PL0_SSP,
+            MSR_IA32_PL1_SSP,
+            MSR_IA32_PL2_SSP,
+            MSR_IA32_PL3_SSP,
+            MSR_IA32_INT_SSP_TAB,
+        ];
+
+        // Neither SHSTK nor IBT.
+        let msrs = msrs_to_save_by_cpuid(&leaf7_cpuid(!SHSTK, !IBT));
+        assert!(u_s_cet.iter().chain(&ssp).all(|msr| !msrs.contains(msr)));
+
+        // IBT only.
+        let msrs = msrs_to_save_by_cpuid(&leaf7_cpuid(0, IBT));
+        assert!(u_s_cet.iter().all(|msr| msrs.contains(msr)));
+        assert!(ssp.iter().all(|msr| !msrs.contains(msr)));
+
+        // SHSTK, with or without IBT.
+        for edx in [0, IBT] {
+            let cpuid = leaf7_cpuid(SHSTK, edx);
+            let msrs = msrs_to_save_by_cpuid(&cpuid);
+            assert!(u_s_cet.iter().chain(&ssp).all(|msr| msrs.contains(msr)));
+        }
     }
 }

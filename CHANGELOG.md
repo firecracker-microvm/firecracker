@@ -63,6 +63,22 @@ and this project adheres to
   configuration file, where guest memory is shared at boot and the handshake
   carries the memfd alone. See
   [docs/snapshotting/shared-memfd.md](docs/snapshotting/shared-memfd.md).
+- [#6042](https://github.com/firecracker-microvm/firecracker/pull/6042),
+  [#6068](https://github.com/firecracker-microvm/firecracker/pull/6068),
+  [#6085](https://github.com/firecracker-microvm/firecracker/pull/6085),
+  [#6114](https://github.com/firecracker-microvm/firecracker/pull/6114),
+  [#6183](https://github.com/firecracker-microvm/firecracker/pull/6183),
+  [#6219](https://github.com/firecracker-microvm/firecracker/pull/6219),
+  [#6241](https://github.com/firecracker-microvm/firecracker/pull/6241),
+  [#6252](https://github.com/firecracker-microvm/firecracker/pull/6252),
+  [#6316](https://github.com/firecracker-microvm/firecracker/pull/6316),
+  [#6356](https://github.com/firecracker-microvm/firecracker/pull/6356),
+  [#6474](https://github.com/firecracker-microvm/firecracker/pull/6474),
+  [#6479](https://github.com/firecracker-microvm/firecracker/pull/6479),
+  [#6520](https://github.com/firecracker-microvm/firecracker/pull/6520),
+  [#6537](https://github.com/firecracker-microvm/firecracker/pull/6537): Added
+  support for PCI device passthrough with VFIO. See
+  [Device Passthrough](docs/device-passthrough.md) for details.
 
 ### Changed
 
@@ -142,6 +158,26 @@ and this project adheres to
   snapshot now report the memory backend given to `PUT /snapshot/load` in the
   `mem_backend` field of the machine configuration, whatever its type (`File`
   for a restore with the deprecated `mem_file_path`).
+- [#6477](https://github.com/firecracker-microvm/firecracker/pull/6477): A
+  microVM restored from a snapshot now saves that snapshot's vCPU register set
+  in subsequent snapshots, whichever host it runs on: the same registers, in the
+  same order, and on aarch64 the same CPU feature ID register values. Previously
+  it saved the registers that its current host reports, so its snapshots could
+  include registers that the host the snapshot came from cannot restore, for
+  example after a move to a newer host kernel. Guest writes to registers that
+  only the current host reports may not survive a restore, and the original host
+  must still accept the saved values. Registers removed with
+  `snapshot-editor edit-vmstate remove-regs` now stay out of later snapshots
+  too. See
+  [Where can I resume my snapshots?](docs/snapshotting/snapshot-support.md#where-can-i-resume-my-snapshots).
+- [#6377](https://github.com/firecracker-microvm/firecracker/pull/6377): The
+  MMDS TCP stack now measures its retransmission timeout (300 ms) and idle
+  connection eviction threshold (10 s) on a monotonic clock. On x86_64 both were
+  counted in TSC cycles and therefore depended on the host CPU frequency; on
+  aarch64 they were 1.2 s and 40 s. As a result, a connection whose segments are
+  never acknowledged is now reset after 4.5 s (15 retransmission timeouts) on
+  both architectures; that was 18 s on aarch64 and roughly 4.5 s to 7.5 s on
+  x86_64.
 
 ### Deprecated
 
@@ -152,6 +188,14 @@ and this project adheres to
   template definitions remain available in `tests/data/custom_cpu_templates`.
 
 ### Fixed
+
+- [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
+  `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
+  `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of
+  the argument, so garbage in the upper 32 bits could change the result. Use
+  `qword` for these operators. It also rejects a `dword` `val` or `masked_eq`
+  mask wider than 32 bits, which was silently truncated or compared the upper 32
+  bits. The default seccomp filters are not affected.
 
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
@@ -268,6 +312,36 @@ and this project adheres to
   sends the error response, discards everything else received on that
   connection, and closes it once the response has been acknowledged. Data the
   guest sends after that resets the connection.
+
+- [#6501](https://github.com/firecracker-microvm/firecracker/pull/6501): Fixed
+  snapshots not saving guest CET state. After a restore, a guest using IBT or
+  shadow stacks ran without it enforced. Only hosts running Linux 6.18 or later
+  let guests use CET. Snapshots also did not save the `AMD64_VIRT_SPEC_CTRL` MSR
+  on AMD hosts, so after a restore it read back as 0 instead of the value the
+  guest had written.
+
+- [#6477](https://github.com/firecracker-microvm/firecracker/pull/6477): Fixed a
+  failure when creating a snapshot or dumping the CPU configuration on x86_64 if
+  Firecracker needed to read 256 or more model-specific registers.
+
+- [#6477](https://github.com/firecracker-microvm/firecracker/pull/6477): Fixed
+  missing MSRs in snapshots of restored x86_64 microVMs. Firecracker previously
+  saved only MSRs from its filtered KVM list, which could drop MSRs set by a CPU
+  template or required by the guest CPUID.
+
+- [#6563](https://github.com/firecracker-microvm/firecracker/pull/6563): Fixed
+  device emulation not being stopped in a microVM that `PUT /snapshot/load` left
+  `Paused` (`resume_vm` not set). Firecracker kept handling device events, such
+  as packets arriving on a tap, until the first `PATCH /vm` request, so guest
+  memory could change while the microVM was reported as paused. Such a microVM
+  now behaves as one paused with `PATCH /vm`: until it is resumed, metrics are
+  no longer flushed periodically, and host-initiated vsock connections wait to
+  be accepted.
+
+- [#6563](https://github.com/firecracker-microvm/firecracker/pull/6563): Fixed a
+  rejected `PATCH /vm` pause request stopping device emulation although the
+  microVM kept running. On a Nitro Sandbox, which cannot be paused, this froze
+  console and exit handling until a resume request.
 
 ## [1.18.0]
 

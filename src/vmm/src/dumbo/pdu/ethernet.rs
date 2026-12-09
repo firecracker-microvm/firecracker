@@ -305,6 +305,7 @@ mod kani_proofs {
         // Create valid non-deterministic ethernet
         let ethernet = EthernetFrame::from_bytes(bytes.as_mut());
         kani::assume(ethernet.is_ok());
+        kani::cover!();
         let mut ethernet = ethernet.unwrap();
 
         // Verify set_dst_mac
@@ -334,6 +335,7 @@ mod kani_proofs {
         // Create valid non-deterministic ethernet
         let ethernet = EthernetFrame::from_bytes(bytes.as_mut());
         kani::assume(ethernet.is_ok());
+        kani::cover!();
         let mut ethernet = ethernet.unwrap();
 
         // Verify set_src_mac
@@ -363,6 +365,7 @@ mod kani_proofs {
         // Create valid non-deterministic ethernet
         let ethernet = EthernetFrame::from_bytes(bytes.as_mut());
         kani::assume(ethernet.is_ok());
+        kani::cover!();
         let mut ethernet = ethernet.unwrap();
 
         // Verify set_src_mac
@@ -407,6 +410,7 @@ mod kani_proofs {
         // Create valid non-deterministic ethernet
         let ethernet = EthernetFrame::from_bytes(bytes.as_mut());
         kani::assume(ethernet.is_ok());
+        kani::cover!();
         let mut ethernet = ethernet.unwrap();
 
         // Verify set_ethertype
@@ -431,6 +435,7 @@ mod kani_proofs {
         // Create valid non-deterministic ethernet
         let ethernet = EthernetFrame::from_bytes(bytes.as_mut());
         kani::assume(ethernet.is_ok());
+        kani::cover!();
         let ethernet = ethernet.unwrap();
 
         // Verify payload_offset

@@ -29,7 +29,14 @@ from pathlib import Path
 from typing import Optional
 
 import psutil
-from tenacity import Retrying, retry, stop_after_attempt, stop_after_delay, wait_fixed
+from tenacity import (
+    Retrying,
+    retry,
+    retry_if_exception_message,
+    stop_after_attempt,
+    stop_after_delay,
+    wait_fixed,
+)
 
 import host_tools.cargo_build as build_tools
 import host_tools.network as net_tools
@@ -362,8 +369,9 @@ class Microvm:
 
         # Exiting closes the TAPs one by one and each close takes the RTNL
         # mutex, so when the host is busy tearing down other network
-        # namespaces (e.g. containers) the exit can take seconds.
-        kill_timeout = 10.0 + 2.0 * len(self.iface)
+        # namespaces (e.g. containers) the exit can take seconds. With eight
+        # test containers on one host, exits of up to 12.4 s were measured.
+        kill_timeout = 30.0 + 2.0 * len(self.iface)
 
         # Kill Firecracker and the screen wrapper independently so that one
         # already being dead (ProcessLookupError) doesn't leak the other.
@@ -961,16 +969,25 @@ class Microvm:
         )
 
         socket_path = backend.spawn(self.jailer.uid, self.jailer.gid)
-
-        self.api.drive.put(
-            drive_id=drive_id,
-            socket=socket_path,
-            partuuid=partuuid,
-            is_root_device=is_root_device,
-            cache_type=cache_type,
-        )
-
+        # Registered before the PUT, so that a failed PUT still kills the backend.
         self.disks_vhost_user[drive_id] = backend
+
+        # The socket file appears when the backend binds it, just before it listens, and a
+        # connection in between is refused: retry until the backend listens.
+        for attempt in Retrying(
+            retry=retry_if_exception_message(match=".*Connection refused.*"),
+            wait=wait_fixed(0.1),
+            stop=stop_after_delay(5),
+            reraise=True,
+        ):
+            with attempt:
+                self.api.drive.put(
+                    drive_id=drive_id,
+                    socket=socket_path,
+                    partuuid=partuuid,
+                    is_root_device=is_root_device,
+                    cache_type=cache_type,
+                )
 
     def patch_drive(self, drive_id, file=None):
         """Modify/patch an existing block device."""

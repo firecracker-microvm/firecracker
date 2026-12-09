@@ -1880,6 +1880,19 @@
             },
             {
                 "syscall": "ioctl",
+                "comment": "Needed to save the shadow stack pointer of a guest that uses CET",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074835115,
+                        "comment": "KVM_GET_ONE_REG"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
                 "args": [
                     {
                         "index": 1,

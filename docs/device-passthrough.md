@@ -276,6 +276,13 @@ There are restrictions when it comes to snapshots:
   covers the MSI-X table, BARs the host kernel does not allow to `mmap`, and
   BARs smaller than the host page size.
 
+## Known issues
+
+There is a known bug in the upstream `vfio-ioctls` crate we use: If 2 devices
+from same IOMMU group were attached and then detached from a VM next hot-plug of
+VFIO device will fail. When this is fixed upstream we will remove this note.
+Upstream PR with the possible fix: https://github.com/rust-vmm/vfio/pull/181
+
 ## Limitations
 
 | Limitation                  | Details                                                                       |
