@@ -226,7 +226,7 @@ fn override_clidr(vcpus: &[Vcpu]) -> Result<(), ConfigurationError> {
 
 /// Returns the memory address where the kernel could be loaded.
 pub fn get_kernel_start() -> u64 {
-    layout::SYSTEM_MEM_START + layout::SYSTEM_MEM_SIZE
+    layout::SYSTEM_MEM_END
 }
 
 /// Returns the memory address where the initrd could be loaded.

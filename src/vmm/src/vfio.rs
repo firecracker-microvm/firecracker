@@ -2674,8 +2674,7 @@ mod tests {
 
         // 64bit BAR can be placed in the 32bit MMIO window
         let old_base = s.bars.vmm_bars.get_bar_addr(0);
-        let new_base =
-            crate::arch::MEM_32BIT_DEVICES_START + crate::arch::MEM_32BIT_DEVICES_SIZE - 4 * page;
+        let new_base = crate::arch::MEM_32BIT_DEVICES_END - 4 * page;
         relocate(&mut s, 0, new_base);
         assert_bar_at(&s, 0, new_base, old_base, 2);
 

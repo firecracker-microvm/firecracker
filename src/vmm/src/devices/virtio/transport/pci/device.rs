@@ -1280,7 +1280,7 @@ mod tests {
         PciCapabilityType, VirtioPciDevice, VirtioPciDeviceError,
     };
     use crate::Vmm;
-    use crate::arch::{MEM_32BIT_DEVICES_SIZE, MEM_32BIT_DEVICES_START};
+    use crate::arch::{MEM_32BIT_DEVICES_END, MEM_32BIT_DEVICES_START};
     use crate::builder::tests::default_vmm_with_pci;
     use crate::device_manager::tests::pci_devices;
     use crate::devices::virtio::device::VirtioDeviceType;
@@ -1687,7 +1687,7 @@ mod tests {
         let taken_base = old_base + CAPABILITY_BAR_SIZE;
         allocate_bar_range(&vmm, taken_base).unwrap();
         // A range outside the 32-bit MMIO window.
-        let outside_base = MEM_32BIT_DEVICES_START + MEM_32BIT_DEVICES_SIZE;
+        let outside_base = MEM_32BIT_DEVICES_END;
 
         for base in [taken_base, outside_base] {
             let mut device = device.lock().unwrap();

@@ -217,7 +217,7 @@ mod tests {
     use vm_memory::Bytes;
 
     use crate::acpi::{AcpiError, AcpiTableWriter};
-    use crate::arch::x86_64::layout::{SYSTEM_MEM_SIZE, SYSTEM_MEM_START};
+    use crate::arch::x86_64::layout::{SYSTEM_MEM_END, SYSTEM_MEM_SIZE, SYSTEM_MEM_START};
     use crate::builder::tests::default_vmm;
     use crate::utils::u64_to_usize;
     use crate::vstate::resources::ResourceAllocator;
@@ -310,7 +310,7 @@ mod tests {
     // change in the future.
     #[test]
     fn test_write_acpi_table_small_memory() {
-        let vm = setup_vm_with_memory(u64_to_usize(SYSTEM_MEM_START + SYSTEM_MEM_SIZE - 4096));
+        let vm = setup_vm_with_memory(u64_to_usize(SYSTEM_MEM_END - 4096));
         let mut writer = AcpiTableWriter {
             mem: vm.guest_memory(),
         };

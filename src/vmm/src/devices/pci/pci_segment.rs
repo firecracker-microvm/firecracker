@@ -510,7 +510,7 @@ mod tests {
         );
         assert_eq!(
             pci_segment.end_of_mem32_area,
-            arch::MEM_32BIT_DEVICES_START + arch::MEM_32BIT_DEVICES_SIZE - 1
+            arch::MEM_32BIT_DEVICES_END - 1
         );
         assert_eq!(
             pci_segment.start_of_mem64_area,
