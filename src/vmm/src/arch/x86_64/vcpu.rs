@@ -26,7 +26,9 @@ use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADL
 use crate::arch::x86_64::interrupts;
 use crate::arch::x86_64::msr::{MsrError, create_boot_msr_entries};
 use crate::arch::x86_64::regs::{SetupFpuError, SetupRegistersError, SetupSpecialRegistersError};
-use crate::cpu_config::x86_64::cpuid::common::{SHSTK_BITINDEX, cpuid_is_feature_set};
+use crate::cpu_config::x86_64::cpuid::common::{
+    SHSTK_BITINDEX, cpuid_has_nested_virt, cpuid_is_feature_set,
+};
 use crate::cpu_config::x86_64::{CpuConfiguration, cpuid};
 use crate::logger::{IncMetric, METRICS, error, info, warn};
 use crate::vstate::bus::Bus;
@@ -178,6 +180,7 @@ pub struct KvmVcpu {
     ///
     /// Probed at creation, as the seccomp filter of the vCPU thread does not allow the probe.
     tsc_offset_attr: bool,
+    kvm_has_nested_virt: bool,
 }
 
 /// Vcpu peripherals
@@ -210,6 +213,7 @@ impl KvmVcpu {
             msrs_to_save: vm.msrs_to_save().to_vec(),
             xsave2_size: vm.xsave2_size(),
             tsc_offset_attr,
+            kvm_has_nested_virt: cpuid_has_nested_virt(&vm.kvm().supported_cpuid),
         })
     }
 
@@ -290,7 +294,8 @@ impl KvmVcpu {
         // save is `architectural MSRs` + `MSRs inferred through CPUID` + `other
         // MSRs defined by the template`
 
-        let extra_msrs = cpuid::common::msrs_to_save_by_cpuid(configured_cpuid);
+        let extra_msrs =
+            cpuid::common::msrs_to_save_by_cpuid(configured_cpuid, self.kvm_has_nested_virt);
         self.msrs_to_save.extend(extra_msrs);
 
         let kvm_msrs = msrs
