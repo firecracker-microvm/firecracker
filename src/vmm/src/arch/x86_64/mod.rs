@@ -51,8 +51,8 @@ use crate::vstate::vm::KvmVm;
 use crate::{Vcpu, align_down};
 use kvm::Kvm;
 use layout::{
-    CMDLINE_START, MMIO32_MEM_SIZE, MMIO32_MEM_START, MMIO64_MEM_SIZE, MMIO64_MEM_START,
-    PCI_MMCONFIG_SIZE, PCI_MMCONFIG_START,
+    CMDLINE_START, FIRST_ADDR_PAST_64BITS_MMIO, MMIO32_MEM_SIZE, MMIO32_MEM_START, MMIO64_MEM_SIZE,
+    MMIO64_MEM_START, PAST_64BITS_MMIO_SIZE, PCI_MMCONFIG_SIZE, PCI_MMCONFIG_START,
 };
 use linux_loader::configurator::linux::LinuxBootConfigurator;
 use linux_loader::configurator::pvh::PvhBootConfigurator;
@@ -109,13 +109,16 @@ pub enum ConfigurationError {
 }
 
 /// Largest guest memory size that fits in the address space alongside the MMIO gaps.
-pub const MAX_GUEST_MEM_SIZE: usize =
-    usize::MAX - u64_to_usize(MMIO32_MEM_SIZE) - u64_to_usize(MMIO64_MEM_SIZE);
+pub const MAX_GUEST_MEM_SIZE: usize = usize::MAX
+    - u64_to_usize(MMIO32_MEM_SIZE)
+    - u64_to_usize(MMIO64_MEM_SIZE)
+    - u64_to_usize(PAST_64BITS_MMIO_SIZE);
 
 /// Returns a Vec of the valid memory addresses.
 /// These should be used to configure the GuestMemoryMmap structure for the platform.
 /// For x86_64 all addresses are valid from the start of the kernel except an 1GB
-/// carve out at the end of 32bit address space and a second 256GB one at the 256GB limit.
+/// carve out at the end of 32bit address space, a second 256GB one at the 256GB limit
+/// and a third 512GB one at the 512GB limit for pmem and virtio-mem.
 pub fn arch_memory_regions(size: usize) -> Result<Vec<(GuestAddress, usize)>, MemoryError> {
     // If we get here with size == 0 something has seriously gone wrong. Firecracker should never
     // try to allocate guest memory of size 0
@@ -142,10 +145,17 @@ pub fn arch_memory_regions(size: usize) -> Result<Vec<(GuestAddress, usize)>, Me
             u64_to_usize(MMIO64_MEM_START),
             u64_to_usize(MMIO64_MEM_SIZE),
         )
+        && let Some((start_past_pmem_gap, remaining_past_pmem_gap)) = arch_memory_regions_with_gap(
+            &mut regions,
+            start_past_64bit_gap,
+            remaining_past_64bit_gap,
+            u64_to_usize(FIRST_ADDR_PAST_64BITS_MMIO),
+            u64_to_usize(PAST_64BITS_MMIO_SIZE),
+        )
     {
         regions.push((
-            GuestAddress(start_past_64bit_gap as u64),
-            remaining_past_64bit_gap,
+            GuestAddress(start_past_pmem_gap as u64),
+            remaining_past_pmem_gap,
         ));
     }
 
@@ -560,6 +570,7 @@ mod verification {
 
     use crate::arch::x86_64::layout::{
         FIRST_ADDR_PAST_32BITS, FIRST_ADDR_PAST_64BITS_MMIO, MMIO32_MEM_START, MMIO64_MEM_START,
+        PAST_64BITS_MMIO_SIZE,
     };
     use crate::arch::{MAX_GUEST_MEM_SIZE, arch_memory_regions};
 
@@ -590,7 +601,7 @@ mod verification {
                 .iter()
                 .all(|&(start, len)| (start.0 >= FIRST_ADDR_PAST_32BITS
                     || start.0 + len as u64 <= MMIO32_MEM_START)
-                    && (start.0 >= FIRST_ADDR_PAST_64BITS_MMIO
+                    && (start.0 >= FIRST_ADDR_PAST_64BITS_MMIO + PAST_64BITS_MMIO_SIZE
                         || start.0 + len as u64 <= MMIO64_MEM_START))
         );
 
@@ -611,7 +622,10 @@ mod verification {
             kani::cover!();
 
             assert_eq!(regions[1].0.0 + regions[1].1 as u64, MMIO64_MEM_START);
-            assert_eq!(regions[2].0.0, FIRST_ADDR_PAST_64BITS_MMIO);
+            assert_eq!(
+                regions[2].0.0,
+                FIRST_ADDR_PAST_64BITS_MMIO + PAST_64BITS_MMIO_SIZE
+            );
         }
     }
 }
@@ -658,6 +672,32 @@ mod tests {
                 MEMORY_SIZE - regions[0].1
             )
         )
+    }
+
+    #[test]
+    fn regions_gt_256gb() {
+        // DRAM that fits below the 64-bit MMIO gap (255 GiB).
+        let below_gap = u64_to_usize(MMIO64_MEM_START - MMIO32_MEM_SIZE);
+        let regions = arch_memory_regions(below_gap + 0x8000).unwrap();
+        assert_eq!(3, regions.len());
+        assert_eq!(
+            regions[0],
+            (GuestAddress(0), u64_to_usize(MMIO32_MEM_START))
+        );
+        assert_eq!(
+            regions[1],
+            (
+                GuestAddress(FIRST_ADDR_PAST_32BITS),
+                u64_to_usize(MMIO64_MEM_START - FIRST_ADDR_PAST_32BITS)
+            )
+        );
+        assert_eq!(
+            regions[2],
+            (
+                GuestAddress(FIRST_ADDR_PAST_64BITS_MMIO + PAST_64BITS_MMIO_SIZE),
+                0x8000
+            )
+        );
     }
 
     #[test]
