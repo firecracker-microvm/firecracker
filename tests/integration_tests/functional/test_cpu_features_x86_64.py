@@ -1487,3 +1487,11 @@ def test_waitpkg_inaccessibility(uvm_configured, waitpkg_bin):
     _, stdout, stderr = vm.ssh.check_output(cmd)
     assert stdout == "132\n"
     assert "Illegal instruction" in stderr
+
+
+def test_no_guest_pmu(uvm_any):
+    """
+    Check that the guest has no hardware PMU.
+    """
+    # Linux registers the `cpu` PMU only if it finds working counters.
+    uvm_any.ssh.check_output("test ! -e /sys/bus/event_source/devices/cpu")
