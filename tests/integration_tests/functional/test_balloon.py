@@ -726,6 +726,60 @@ def test_diff_snapshot_after_discard(uvm, method, track_dirty_pages):
     assert filecmp.cmp(merged.mem, full.mem, shallow=False)
 
 
+@pytest.mark.parametrize("track_dirty_pages", [True, False])
+@pytest.mark.parametrize("uffd_handler_name", [None, "on_demand"])
+def test_diff_snapshot_after_discard_in_restored_vm(
+    uvm, microvm_factory, uffd_handler_name, track_dirty_pages
+):
+    """
+    Test that a diff snapshot stores the memory discarded in a restored VM.
+
+    The restored guest frees memory that it has not touched since the restore,
+    so the discarded pages are not loaded from the snapshot yet. A diff snapshot
+    merged onto the snapshot the VM was restored from must give the same memory
+    file as a full snapshot taken at the same moment.
+    """
+    microvm = uvm
+    microvm.spawn()
+    microvm.memory_monitor = None
+    microvm.basic_config(
+        vcpu_count=2, mem_size_mib=256, track_dirty_pages=track_dirty_pages
+    )
+    microvm.add_net_iface()
+    microvm.api.balloon.put(
+        amount_mib=0,
+        deflate_on_oom=True,
+        stats_polling_interval_s=STATS_POLLING_INTERVAL_S,
+    )
+    microvm.start()
+
+    pid = start_fast_page_fault_helper(microvm.ssh)
+
+    # Dirty page tracking is on after a restore only if the snapshot is a diff.
+    if track_dirty_pages:
+        base = microvm.snapshot_diff(mem_path="mem_base", vmstate_path="vmstate_base")
+    else:
+        base = microvm.snapshot_full(mem_path="mem_base", vmstate_path="vmstate_base")
+    microvm.kill()
+
+    restored = microvm_factory.build_from_snapshot(
+        base, uffd_handler_name=uffd_handler_name
+    )
+    restored.memory_monitor = None
+
+    restored.ssh.check_output(f"kill -s {signal.SIGKILL} {pid}")
+    restored.api.balloon.patch(amount_mib=RSS_TEST_BALLOON_SIZE_MIB)
+    wait_for_balloon_actual(restored, RSS_TEST_BALLOON_SIZE_MIB)
+
+    diff = restored.snapshot_diff(mem_path="mem_diff", vmstate_path="vmstate_diff")
+    full = restored.snapshot_full(mem_path="mem_full", vmstate_path="vmstate_full")
+    # The restored VM maps the base memory file, which the rebase writes to.
+    restored.kill()
+
+    merged = diff.rebase_snapshot(base, use_snapshot_editor=True)
+    assert filecmp.cmp(merged.mem, full.mem, shallow=False)
+
+
 def test_device_reset(uvm):
     """
     Test that virtio-balloon device reset works.
