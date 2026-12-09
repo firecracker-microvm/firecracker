@@ -205,6 +205,10 @@ CPU features to a heterogeneous fleet consisting of multiple CPU models.
 | MSR_K7_EVNTSELn                         | 0xc0010000 - 0xc0010003 |
 | MSR_K7_PERFCTR0                         | 0xc0010004 - 0xc0010007 |
 | MSR_F15H_PERF_CTLn + MSR_F15H_PERF_CTRn | 0xc0010200 - 0xc001020c |
+| MSR_AMD64_PERF_CNTR_GLOBAL_STATUS       | 0xc0000300              |
+| MSR_AMD64_PERF_CNTR_GLOBAL_CTL          | 0xc0000301              |
+| MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR   | 0xc0000302              |
+| MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_SET   | 0xc0000303              |
 | MSR_IA32_VMX_BASIC                      | 0x00000480              |
 | MSR_IA32_VMX_PINBASED_CTLS              | 0x00000481              |
 | MSR_IA32_VMX_PROCBASED_CTLS             | 0x00000482              |
