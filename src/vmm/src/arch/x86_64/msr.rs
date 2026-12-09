@@ -11,6 +11,7 @@ use crate::arch::x86_64::generated::hyperv_tlfs::*;
 use crate::arch::x86_64::generated::msr_index::*;
 use crate::arch::x86_64::generated::perf_event::*;
 use crate::cpu_config::x86_64::cpuid::common::GetCpuidError;
+use crate::cpu_config::x86_64::cpuid::{CpuidTrait, VENDOR_ID_INTEL};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error, displaydoc::Display)]
 /// MSR related errors.
@@ -257,6 +258,22 @@ pub fn msr_should_serialize(index: u32) -> bool {
         .any(|range| range.contains(index))
 }
 
+/// Returns whether a snapshot of a guest with this CPUID saves the MSR.
+///
+/// The saved MSR set starts from the host's KVM MSR index list, and KVM lists an MSR
+/// there when the host can read it. Ice Lake hosts can read the legacy last-branch MSRs
+/// `MSR_IA32_LASTBRANCHFROMIP` and `MSR_IA32_LASTBRANCHTOIP`, Sapphire Rapids and newer
+/// cannot, so a snapshot holding them failed to restore on the newer hosts. On Intel
+/// (VMX), KVM emulates both as read-as-zero (`kvm_get_msr_common`), so they never carry
+/// guest state and are not saved. On AMD (SVM) they are the guest's real LBR
+/// virtualization state (`svm_vmcb_lbr`) and are kept.
+pub fn msr_saved_for_guest(index: u32, cpuid: &kvm_bindings::CpuId) -> bool {
+    if !matches!(index, MSR_IA32_LASTBRANCHFROMIP | MSR_IA32_LASTBRANCHTOIP) {
+        return true;
+    }
+    cpuid.vendor_id().as_ref() != Some(VENDOR_ID_INTEL)
+}
+
 /// Returns the list of serializable MSR indices.
 ///
 /// # Arguments
@@ -464,6 +481,43 @@ mod tests {
     use kvm_ioctls::Kvm;
 
     use super::*;
+
+    fn cpuid_with_vendor(ebx: u32, edx: u32, ecx: u32) -> kvm_bindings::CpuId {
+        kvm_bindings::CpuId::from_entries(&[kvm_bindings::kvm_cpuid_entry2 {
+            function: 0,
+            index: 0,
+            eax: 0x1b,
+            ebx,
+            ecx,
+            edx,
+            ..Default::default()
+        }])
+        .unwrap()
+    }
+
+    #[test]
+    fn test_msr_saved_for_guest_drops_legacy_lbr_on_intel() {
+        // Given: an Intel guest ("GenuineIntel").
+        let intel = cpuid_with_vendor(0x756e_6547, 0x4965_6e69, 0x6c65_746e);
+        // Then: the read-as-zero legacy last-branch MSRs are not saved; others are.
+        assert!(!msr_saved_for_guest(MSR_IA32_LASTBRANCHFROMIP, &intel));
+        assert!(!msr_saved_for_guest(MSR_IA32_LASTBRANCHTOIP, &intel));
+        assert!(msr_saved_for_guest(MSR_IA32_LASTINTFROMIP, &intel));
+        assert!(msr_saved_for_guest(MSR_IA32_DEBUGCTLMSR, &intel));
+        assert!(msr_saved_for_guest(MSR_IA32_SPEC_CTRL, &intel));
+    }
+
+    #[test]
+    fn test_msr_saved_for_guest_keeps_legacy_lbr_on_amd() {
+        // Given: an AMD guest ("AuthenticAMD"), where the MSRs are LBR state.
+        let amd = cpuid_with_vendor(0x6874_7541, 0x6974_6e65, 0x444d_4163);
+        // Then: they are saved, as before.
+        assert!(msr_saved_for_guest(MSR_IA32_LASTBRANCHFROMIP, &amd));
+        assert!(msr_saved_for_guest(MSR_IA32_LASTBRANCHTOIP, &amd));
+        // And: a CPUID without leaf 0 keeps them too.
+        let empty = kvm_bindings::CpuId::new(0).unwrap();
+        assert!(msr_saved_for_guest(MSR_IA32_LASTBRANCHFROMIP, &empty));
+    }
 
     fn create_vcpu() -> VcpuFd {
         let kvm = Kvm::new().unwrap();

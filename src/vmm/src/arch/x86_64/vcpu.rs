@@ -731,7 +731,13 @@ impl KvmVcpu {
             None
         });
         let cpuid = self.get_cpuid()?;
-        let saved_msrs = self.get_msr_chunks(self.msrs_to_save.iter().copied())?;
+        let msrs_to_save: Vec<u32> = self
+            .msrs_to_save
+            .iter()
+            .copied()
+            .filter(|&index| crate::arch::x86_64::msr::msr_saved_for_guest(index, &cpuid))
+            .collect();
+        let saved_msrs = self.get_msr_chunks(msrs_to_save.into_iter())?;
         // While a task runs in user mode, the SSP register is the only copy of its shadow stack
         // pointer: the CPU copies it to IA32_PL3_SSP only when the task enters the kernel.
         let guest_ssp = if cpuid_is_feature_set!(cpuid, 0x7, 0, ecx, SHSTK_BITINDEX) {
