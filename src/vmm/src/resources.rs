@@ -97,7 +97,7 @@ pub enum CustomCpuTemplateOrPath {
 
 /// Used for configuring a vmm from one single json passed to the Firecracker process.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 #[allow(missing_docs)]
 pub struct VmmConfig {
     pub balloon: Option<BalloonDeviceConfig>,
@@ -114,7 +114,7 @@ pub struct VmmConfig {
     pub entropy: Option<EntropyDeviceConfig>,
     #[serde(default, rename = "pmem")]
     pub pmem_devices: Vec<PmemConfig>,
-    #[serde(skip)]
+    #[serde(default, rename = "serial", skip_serializing)]
     pub serial_config: Option<SerialConfig>,
     pub memory_hotplug: Option<MemoryHotplugConfig>,
     /// Enclave configuration for Nitro Enclaves.
@@ -1437,6 +1437,93 @@ mod tests {
         assert_eq!(
             resources.mmds.unwrap().lock().unwrap().data_store_value(),
             Value::Object(map)
+        );
+    }
+
+    #[test]
+    fn test_from_json_serial_config() {
+        let kernel_file = TempFile::new().unwrap();
+        let json = format!(
+            r#"{{
+                    "boot-source": {{
+                        "kernel_image_path": "{}",
+                        "boot_args": "console=ttyS0 reboot=k panic=1 pci=off"
+                    }},
+                    "drives": [],
+                    "machine-config": {{
+                        "vcpu_count": 1,
+                        "mem_size_mib": 128
+                    }},
+                    "serial": {{
+                        "serial_out_path": "/run/vm0/console",
+                        "rate_limiter": {{
+                            "size": 1024,
+                            "refill_time": 100
+                        }}
+                    }}
+            }}"#,
+            kernel_file.as_path().to_str().unwrap(),
+        );
+
+        let resources = VmResources::from_json(
+            json.as_str(),
+            &InstanceInfo::default(),
+            HTTP_MAX_PAYLOAD_SIZE,
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resources.serial_out_path,
+            Some(PathBuf::from("/run/vm0/console"))
+        );
+        assert_eq!(
+            resources.serial_rate_limiter_cfg,
+            Some(TokenBucketConfig {
+                size: 1024,
+                one_time_burst: None,
+                refill_time: 100,
+            })
+        );
+
+        // Serial configuration is not serialized back into snapshots.
+        let vmm_config: VmmConfig = (&resources).into();
+        let serialized = serde_json::to_value(vmm_config).unwrap();
+        assert!(serialized.get("serial").is_none());
+    }
+
+    #[test]
+    fn test_from_json_rejects_unknown_top_level_key() {
+        let kernel_file = TempFile::new().unwrap();
+        let json = format!(
+            r#"{{
+                    "boot-source": {{
+                        "kernel_image_path": "{}"
+                    }},
+                    "drives": [],
+                    "machine_config": {{
+                        "vcpu_count": 1,
+                        "mem_size_mib": 128
+                    }}
+            }}"#,
+            kernel_file.as_path().to_str().unwrap(),
+        );
+
+        let result = VmResources::from_json(
+            json.as_str(),
+            &InstanceInfo::default(),
+            HTTP_MAX_PAYLOAD_SIZE,
+            None,
+            false,
+        );
+        assert!(result.is_err(), "unknown top-level key should be rejected");
+
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, ResourcesError::InvalidJson(_)),
+            "{:?}",
+            error
         );
     }
 
