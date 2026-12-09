@@ -105,6 +105,7 @@ impl super::AmdCpuid {
         self.passthrough_cache_topology()?;
         self.update_structured_extended_entry()?;
         self.update_extended_feature_fn_entry()?;
+        self.update_performance_monitoring_entry();
         self.update_amd_feature_entry(cpu_count)?;
         self.update_extended_cache_topology_entry(cpu_count, cpus_per_core)?;
         self.update_extended_apic_id_entry(cpu_index, cpus_per_core)?;
@@ -189,7 +190,30 @@ impl super::AmdCpuid {
         // Topology extensions support. Indicates support for CPUID Fn8000_001D_EAX_x[N:0]-CPUID
         // Fn8000_001E_EDX.
         set_bit(&mut leaf_80000001.result.ecx, 22, true);
+
+        // Hide the PMU.
+        // CPUID Fn8000_0001_ECX[23] (Field Name: PerfCtrExtCore)
+        set_bit(&mut leaf_80000001.result.ecx, 23, false);
+        // CPUID Fn8000_0001_ECX[24] (Field Name: PerfCtrExtNB)
+        set_bit(&mut leaf_80000001.result.ecx, 24, false);
+        // CPUID Fn8000_0001_ECX[28] (Field Name: PerfCtrExtLLC)
+        set_bit(&mut leaf_80000001.result.ecx, 28, false);
+
         Ok(())
+    }
+
+    /// Hide PerfMonV2 from the guest CPUID.
+    fn update_performance_monitoring_entry(&mut self) {
+        // CPUID Fn8000_0022 (Extended Performance Monitoring and Debug) describes PerfMonV2.
+        // Only zero it if present: KVM does not report this leaf before Linux 6.5.
+        if let Some(leaf_80000022) = self.get_mut(&CpuidKey::leaf(0x80000022)) {
+            leaf_80000022.result = CpuidRegisters {
+                eax: 0,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            };
+        }
     }
 
     // Update structured extended feature entry.
@@ -433,5 +457,43 @@ mod tests {
                 & (1 << 29),
             0
         );
+    }
+
+    #[test]
+    fn test_pmu_is_hidden() {
+        const PMU_BITS: u32 = (1 << 23) | (1 << 24) | (1 << 28);
+        let entry = |ecx| CpuidEntry {
+            flags: KvmCpuidFlags::EMPTY,
+            result: CpuidRegisters {
+                eax: u32::MAX,
+                ebx: u32::MAX,
+                ecx,
+                edx: u32::MAX,
+            },
+        };
+        let mut cpuid = AmdCpuid(BTreeMap::from([
+            (CpuidKey::leaf(0x80000001), entry(u32::MAX)),
+            (CpuidKey::leaf(0x80000022), entry(u32::MAX)),
+        ]));
+
+        cpuid.update_extended_feature_fn_entry().unwrap();
+        cpuid.update_performance_monitoring_entry();
+
+        let ecx = cpuid.get(&CpuidKey::leaf(0x80000001)).unwrap().result.ecx;
+        assert_eq!(ecx, !PMU_BITS);
+        assert_eq!(
+            cpuid.get(&CpuidKey::leaf(0x80000022)).unwrap().result,
+            CpuidRegisters {
+                eax: 0,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            }
+        );
+
+        // A missing leaf 0x80000022 stays missing.
+        let mut cpuid = AmdCpuid(BTreeMap::new());
+        cpuid.update_performance_monitoring_entry();
+        assert!(cpuid.get(&CpuidKey::leaf(0x80000022)).is_none());
     }
 }
