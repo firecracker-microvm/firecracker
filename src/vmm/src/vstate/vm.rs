@@ -1161,6 +1161,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::arch;
+    use crate::model::memory_snapshot::Op;
     use crate::pci::PciSBDF;
     use crate::pci::msix::MsixTableEntry;
     use crate::snapshot::Persist;
@@ -1696,6 +1697,200 @@ pub(crate) mod tests {
 
         // SAFETY: The mapping was made above and nothing else refers to it.
         unsafe { libc::munmap(addr.cast(), 200 * page_size) };
+    }
+
+    /// Checks diff snapshots against their model, one sequence of operations at a time. Each
+    /// sequence runs on pages of its own, in a microVM that it shares with the sequences before
+    /// it, since making a microVM takes much longer than running a sequence.
+    struct ModelConformance {
+        memfd: bool,
+        huge_pages: HugePageConfig,
+        track_dirty_pages: bool,
+        vm: Option<(KvmVm, File)>,
+        /// The number of sequences that ran on `vm`.
+        sequences: usize,
+    }
+
+    impl ModelConformance {
+        /// The pages of the model that a sequence runs on. They are one huge page.
+        const PAGES: u8 = 2;
+        const VM_SIZE: usize = 64 << 20;
+
+        fn new(memfd: bool, huge_pages: HugePageConfig, track_dirty_pages: bool) -> Self {
+            Self {
+                memfd,
+                huge_pages,
+                track_dirty_pages,
+                vm: None,
+                sequences: 0,
+            }
+        }
+
+        /// Runs `sequence` and then a diff snapshot, and checks the memory file against the model.
+        fn check(&mut self, sequence: &[Op]) {
+            use std::os::unix::fs::FileExt;
+
+            use vmm_sys_util::tempfile::TempFile;
+
+            use crate::model::guest_memory::{Backing, GuestMemory};
+            use crate::model::memory_snapshot::{Design, Model};
+            use crate::vstate::memory::{Bytes, MemfdBacking};
+
+            let page_size = host_page_size();
+            let (backing, sequence_size) = match self.huge_pages {
+                HugePageConfig::Hugetlbfs2M => (Backing::HugePages, self.huge_pages.page_size()),
+                _ => (Backing::SmallPages, usize::from(Self::PAGES) * page_size),
+            };
+            if (self.sequences + 1) * sequence_size > Self::VM_SIZE {
+                self.vm = None;
+            }
+            let (vm, file) = self.vm.get_or_insert_with(|| {
+                let layout = [(GuestAddress(0), Self::VM_SIZE)];
+                let regions = if self.memfd {
+                    MemfdBacking::new(Self::VM_SIZE as u64, self.huge_pages)
+                        .unwrap()
+                        .allocate(&layout, self.track_dirty_pages, self.huge_pages)
+                } else {
+                    anonymous(&layout, self.track_dirty_pages, self.huge_pages)
+                };
+                let mut vm = setup_vm();
+                vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+                vm.guest_memory().allocate_discard_records();
+                let file = TempFile::new().unwrap().into_file();
+                file.set_len(Self::VM_SIZE as u64).unwrap();
+                self.sequences = 0;
+                (vm, file)
+            });
+            let start = self.sequences * sequence_size;
+            self.sequences += 1;
+
+            let memory = vm.guest_memory();
+            let mut model = Model::new(
+                GuestMemory::booted(backing, host_has_swap()),
+                self.track_dirty_pages,
+                Design::CHOSEN,
+            );
+            let addr = |page: u8| GuestAddress((start + usize::from(page) * page_size) as u64);
+
+            for &op in sequence.iter().chain(&[Op::Snapshot { fails: false }]) {
+                model.step(op);
+                match op {
+                    Op::Write { page, value } => memory
+                        .write_slice(&vec![value; page_size], addr(page))
+                        .unwrap(),
+                    Op::Discard { .. } if backing == Backing::HugePages => memory
+                        .discard_range(GuestAddress(start as u64), sequence_size)
+                        .unwrap(),
+                    Op::Discard { page } | Op::DiscardPart { page } => {
+                        memory.discard_range(addr(page), page_size).unwrap()
+                    }
+                    Op::Read { page } => memory
+                        .read_slice(&mut vec![0; page_size], addr(page))
+                        .unwrap(),
+                    Op::Snapshot { fails: true } => {
+                        let mut failing_file = TestMemoryFile {
+                            file: TempFile::new().unwrap().into_file(),
+                            state: TestMemoryFileState::Fails("flush"),
+                        };
+                        vm.snapshot_memory_to_file(&mut failing_file, SnapshotType::Diff, false)
+                            .unwrap_err();
+                    }
+                    Op::Snapshot { fails: false } => {
+                        file.rewind().unwrap();
+                        vm.snapshot_memory_to_file(file, SnapshotType::Diff, false)
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            for page in 0..Self::PAGES {
+                let mut content = vec![0; page_size];
+                file.read_exact_at(&mut content, addr(page).0).unwrap();
+                assert_eq!(
+                    content,
+                    vec![model.file[usize::from(page)]; page_size],
+                    "memfd: {}, {backing:?}, track_dirty_pages: {}, page {page} after \
+                     {sequence:?}",
+                    self.memfd,
+                    self.track_dirty_pages
+                );
+            }
+
+            // Without dirty tracking a diff copies every resident page of the microVM, so free
+            // the pages of this sequence for the ones that follow it.
+            if !self.track_dirty_pages {
+                memory
+                    .discard_range(GuestAddress(start as u64), sequence_size)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn test_diff_memory_snapshot_conforms_to_model() {
+        use itertools::Itertools;
+
+        const STEPS: usize = 3;
+
+        let mut ops = vec![Op::Snapshot { fails: false }];
+        for page in 0..ModelConformance::PAGES {
+            ops.extend([
+                Op::Write { page, value: 1 },
+                Op::Write { page, value: 2 },
+                Op::Discard { page },
+                Op::Read { page },
+            ]);
+        }
+
+        for (memfd, track_dirty_pages) in
+            [(false, true), (true, true), (false, false), (true, false)]
+        {
+            let mut conformance =
+                ModelConformance::new(memfd, HugePageConfig::None, track_dirty_pages);
+            let sequences = std::iter::repeat_n(ops.iter().copied(), STEPS);
+            for sequence in sequences.multi_cartesian_product() {
+                conformance.check(&sequence);
+            }
+        }
+    }
+
+    #[test]
+    fn test_diff_memory_snapshot_conforms_to_model_on_random_sequences() {
+        use std::cell::RefCell;
+
+        use proptest::prelude::*;
+
+        use crate::vstate::memory::tests::free_hugepages_2m;
+
+        let page = || 0..ModelConformance::PAGES;
+        let op = prop_oneof![
+            (page(), 1..=2u8).prop_map(|(page, value)| Op::Write { page, value }),
+            page().prop_map(|page| Op::Discard { page }),
+            page().prop_map(|page| Op::DiscardPart { page }),
+            page().prop_map(|page| Op::Read { page }),
+            any::<bool>().prop_map(|fails| Op::Snapshot { fails }),
+        ];
+        let sequences = proptest::collection::vec(op, 1..=10);
+
+        for (memfd, huge_pages) in [
+            (false, HugePageConfig::None),
+            (true, HugePageConfig::None),
+            (true, HugePageConfig::Hugetlbfs2M),
+        ] {
+            let needed = ModelConformance::VM_SIZE / huge_pages.page_size();
+            if huge_pages == HugePageConfig::Hugetlbfs2M && free_hugepages_2m() < needed {
+                println!("Skipping hugetlbfs: fewer than {needed} free 2 MiB hugepages available");
+                continue;
+            }
+            for track_dirty_pages in [true, false] {
+                let conformance =
+                    RefCell::new(ModelConformance::new(memfd, huge_pages, track_dirty_pages));
+                proptest!(ProptestConfig::with_cases(64), |(sequence in &sequences)| {
+                    conformance.borrow_mut().check(&sequence);
+                });
+            }
+        }
     }
 
     #[test]
