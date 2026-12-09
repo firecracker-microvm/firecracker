@@ -176,6 +176,8 @@ and this project adheres to
   never acknowledged is now reset after 4.5 s (15 retransmission timeouts) on
   both architectures; that was 18 s on aarch64 and roughly 4.5 s to 7.5 s on
   x86_64.
+- [#6548](https://github.com/firecracker-microvm/firecracker/pull/6548): Guests
+  on AMD hosts no longer have a PMU, so `perf` falls back to software events.
 
 ### Deprecated
 
