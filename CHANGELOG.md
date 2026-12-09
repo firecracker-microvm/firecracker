@@ -12,6 +12,10 @@ and this project adheres to
 
 ### Changed
 
+- [#6592](https://github.com/firecracker-microvm/firecracker/pull/6592):
+  Snapshots no longer save the legacy last-branch record (LBR) MSRs
+  (0x1db-0x1de), whose presence depends on the host CPU generation.
+
 ### Deprecated
 
 ### Removed
