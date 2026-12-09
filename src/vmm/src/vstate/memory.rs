@@ -754,7 +754,7 @@ impl GuestRegionMmapExt {
         // Linux guests inflate the traditional balloon at most 1 MiB at a time, so with
         // hugetlbfs, inflation frees nothing and can increase host memory use. Free page hinting
         // reports whole huge pages, and so does free page reporting by default.
-        let backing_page_size = RawGuestRegionMmap::page_size(self.inner.flags()) as u64;
+        let backing_page_size = self.backing_page_size() as u64;
         let backing_aligned_start = align_up!(start, backing_page_size).min(end);
         let backing_aligned_end = align_down!(end, backing_page_size).max(backing_aligned_start);
         let backing_aligned_addr = MemoryRegionAddress(backing_aligned_start);
@@ -793,6 +793,12 @@ impl GuestRegionMmapExt {
             edge.bitmap().mark_dirty(0, edge.len());
         }
         Ok(())
+    }
+
+    /// The size of the pages backing this region: the host page size, or the huge page size with
+    /// hugetlbfs.
+    pub(crate) fn backing_page_size(&self) -> usize {
+        RawGuestRegionMmap::page_size(self.inner.flags())
     }
 
     fn remap_anonymous_range(
@@ -1146,6 +1152,16 @@ pub fn mark_dirty_host(mem: &GuestMemoryMmap, ptr: *const u8, len: usize) {
 }
 
 /// Marks dirty in `bitmap` the pages whose bits are set in `bits`.
+/// Sets `bits` in `words`, up to a whole word at a time.
+pub(crate) fn set_bit_range(words: &mut [u64], bits: Range<usize>) {
+    let mut bit = bits.start;
+    while bit < bits.end {
+        let end = ((bit / 64 + 1) * 64).min(bits.end);
+        words[bit / 64] |= (u64::MAX >> (64 - (end - bit))) << (bit % 64);
+        bit = end;
+    }
+}
+
 fn set_bits(bitmap: &AtomicBitmap, bits: &[u64]) {
     for (i, &word) in bits.iter().enumerate() {
         let mut word = word;
@@ -1475,7 +1491,7 @@ pub mod test_utils {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]
 
     use std::collections::HashMap;
@@ -2469,6 +2485,19 @@ mod tests {
     }
 
     #[test]
+    fn test_set_bit_range() {
+        let mut words = [0u64; 3];
+        set_bit_range(&mut words, 4..8);
+        assert_eq!(words, [0xf0, 0, 0]);
+        set_bit_range(&mut words, 60..132);
+        assert_eq!(words, [0xf000_0000_0000_00f0, u64::MAX, 0xf]);
+        set_bit_range(&mut words, 132..192);
+        assert_eq!(words, [0xf000_0000_0000_00f0, u64::MAX, u64::MAX]);
+        set_bit_range(&mut words, 8..8);
+        assert_eq!(words, [0xf000_0000_0000_00f0, u64::MAX, u64::MAX]);
+    }
+
+    #[test]
     fn test_discard_range_on_memfd() {
         for huge_pages in [HugePageConfig::None, HugePageConfig::Transparent] {
             check_discard_range_on_memfd(huge_pages);
@@ -3077,7 +3106,7 @@ mod tests {
     }
 
     /// Returns the number of free 2 MiB hugepages on the system.
-    fn free_hugepages_2m() -> usize {
+    pub(crate) fn free_hugepages_2m() -> usize {
         let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         meminfo
             .lines()
