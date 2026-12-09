@@ -114,6 +114,10 @@ impl VsockBackend for TestBackend {
         Ok(())
     }
 
+    fn reset_connections(&mut self) {
+        self.pending_rx = false;
+    }
+
     fn reset(&mut self) {}
 
     fn metrics(&self) -> Arc<VsockDeviceMetrics> {

@@ -300,6 +300,7 @@ def validate_fc_metrics(metrics):
             "conns_added",
             "conns_killed",
             "conns_removed",
+            "snapshot_resets_pending",
             "killq_resync",
             "tx_flush_fails",
             "tx_write_fails",

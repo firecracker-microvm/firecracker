@@ -103,6 +103,11 @@ impl MuxerRxQ {
         false
     }
 
+    /// Standalone resets are deliverable even when no connections remain.
+    pub fn has_standalone_reset(&self) -> bool {
+        self.q.iter().any(|rx| matches!(rx, MuxerRx::RstPkt { .. }))
+    }
+
     /// Peek into the front of the queue.
     pub fn peek(&self) -> Option<MuxerRx> {
         self.q.front().copied()
