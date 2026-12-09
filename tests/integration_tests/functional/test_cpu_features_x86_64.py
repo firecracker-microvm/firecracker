@@ -252,7 +252,6 @@ MSR_EXCEPTION_LIST = [
     # we are adding them to the common exception list to keep things simple
     "0x834"     ,  # LVT Performance Monitor Interrupt Register
     "0xc0010007",  # MSR_K7_PERFCTR3
-    "0xc0010207",  # MSR_F15H_PERF_CTR3, alias of MSR_K7_PERFCTR3 on 5.10 hosts
     "0xc001020b",  # Performance Event Counter MSR_F15H_PERF_CTR5
     "0xc0011029",  # MSR_F10H_DECFG also referred to as MSR_AMD64_DE_CFG
     "0x830"     ,  # IA32_X2APIC_ICR is interrupt command register and,

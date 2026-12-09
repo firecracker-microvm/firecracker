@@ -9,10 +9,15 @@ use kvm_bindings::{
     KVM_IRQCHIP_PIC_SLAVE, KVM_PIT_SPEAKER_DUMMY, KVM_PMU_CAP_DISABLE, MsrList, kvm_clock_data,
     kvm_enable_cap, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
 };
-use kvm_ioctls::{Cap, VmFd};
+use kvm_ioctls::{Cap, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VmFd};
 use serde::{Deserialize, Serialize};
 
+use crate::arch::x86_64::generated::msr_index::{
+    MSR_AMD64_PERF_CNTR_GLOBAL_STATUS, MSR_F15H_PERF_CTL0, MSR_K7_EVNTSEL0,
+};
 use crate::arch::x86_64::msr::MsrError;
+use crate::cpu_config::x86_64::cpuid::VENDOR_ID_AMD;
+use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
 use crate::snapshot::Persist;
 use crate::utils::u64_to_usize;
 use crate::vstate::bus::Bus;
@@ -30,6 +35,8 @@ pub enum KvmVmError {
     CheckCapability(Cap, kvm_ioctls::Error),
     /// Failed to disable the guest PMU: {0}
     DisablePmu(kvm_ioctls::Error),
+    /// Failed to set the AMD PMU MSR filter: {0}
+    FilterAmdPmuMsrs(kvm_ioctls::Error),
     /// Set PIT2 error: {0}
     SetPit2(kvm_ioctls::Error),
     /// Set clock error: {0}
@@ -77,6 +84,7 @@ impl KvmVm {
     pub fn new(kvm: Kvm) -> Result<KvmVm, VmError> {
         let common = Self::create_common(kvm)?;
         Self::disable_pmu(&common.fd)?;
+        Self::filter_amd_pmu_msrs(&common.fd)?;
 
         let msrs_to_save = common
             .kvm
@@ -132,6 +140,34 @@ impl KvmVm {
             ..Default::default()
         };
         fd.enable_cap(&cap).map_err(KvmVmError::DisablePmu)
+    }
+
+    /// On AMD hosts, denies the guest access to the PMU MSRs.
+    fn filter_amd_pmu_msrs(fd: &VmFd) -> Result<(), KvmVmError> {
+        if !get_vendor_id_from_host().is_ok_and(|vendor| &vendor == VENDOR_ID_AMD) {
+            return Ok(());
+        }
+
+        // A cleared bit denies the MSR. KVM reads each bitmap in units of `long`.
+        const DENY: [u8; 8] = [0; 8];
+        let deny = |base, msr_count| MsrFilterRange {
+            flags: MsrFilterRangeFlags::READ | MsrFilterRangeFlags::WRITE,
+            base,
+            msr_count,
+            bitmap: &DENY,
+        };
+        fd.set_msr_filter(
+            MsrFilterDefaultAction::ALLOW,
+            &[
+                // Legacy event selects and counters (0xC0010000..=0xC0010007)
+                deny(MSR_K7_EVNTSEL0, 8),
+                // PerfCtrExtCore event selects and counters (0xC0010200..=0xC001020B)
+                deny(MSR_F15H_PERF_CTL0, 12),
+                // PerfMonV2 global control and status (0xC0000300..=0xC0000303)
+                deny(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS, 4),
+            ],
+        )
+        .map_err(KvmVmError::FilterAmdPmuMsrs)
     }
 
     /// Pre-vCPU creation setup.
