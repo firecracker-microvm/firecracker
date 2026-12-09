@@ -106,6 +106,8 @@ AMD_MILAN_HOST_ONLY_FEATS = {
     "mwaitx",
     "overflow_recov",
     "pausefilter",
+    # Firecracker hides the PMU from the guest CPUID.
+    "perfctr_core",
     "perfctr_llc",
     "perfctr_nb",
     "pfthreshold",
@@ -329,14 +331,9 @@ def test_host_vs_guest_cpu_features(uvm):
             elif host_version < (6, 18):
                 expected_host_minus_guest = AMD_GENOA_HOST_ONLY_FEATS_6_1.copy()
             else:
-                # KVM advertises AMD PerfMonV2 to guests since v6.5, so a v6.18 host
-                # (KVM >= 6.5) passes it through. The guest only reports "perfmon_v2" if its
-                # kernel knows the flag (added in v5.19), so it stays host-only for older
-                # guests (e.g. 5.10).
+                # KVM advertises PerfMonV2 since v6.5, but Firecracker hides it.
                 # https://github.com/torvalds/linux/commit/4a2771895ca6 (KVM AMD PerfMonV2, v6.5)
                 expected_host_minus_guest = AMD_GENOA_HOST_ONLY_FEATS_6_18.copy()
-                if vm.guest_kernel_version >= (5, 19):
-                    expected_host_minus_guest -= {"perfmon_v2"}
 
             expected_guest_minus_host = AMD_GUEST_ONLY_FEATS.copy()
 
