@@ -760,7 +760,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 [[package]]
 name = "imago"
 version = "0.2.6"
-source = "git+https://github.com/ChengyuZhu6/imago.git?rev=69aefce890123f95f4a5d7dfe2b08ba80e352fc8#69aefce890123f95f4a5d7dfe2b08ba80e352fc8"
+source = "git+https://github.com/ChengyuZhu6/imago.git?rev=5034ac0b20dc62ab0d5cc4b406d19fe553cc03a8#5034ac0b20dc62ab0d5cc4b406d19fe553cc03a8"
 dependencies = [
  "cfg-if",
  "libc",
