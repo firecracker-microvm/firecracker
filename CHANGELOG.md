@@ -189,6 +189,13 @@ and this project adheres to
 
 ### Fixed
 
+- [#6494](https://github.com/firecracker-microvm/firecracker/issues/6494): Fixed
+  diff snapshots keeping the old contents of guest memory freed by the balloon
+  device (inflation, free page hinting or free page reporting) or by virtio-mem
+  unplug, when merged onto the snapshot they are based on. Diff snapshots now
+  write zeros for the pages freed since the previous snapshot and not written
+  again, with or without `track_dirty_pages`.
+
 - [#6538](https://github.com/firecracker-microvm/firecracker/pull/6538): Fixed
   diff snapshots taken without `track_dirty_pages` picking the wrong pages of a
   microVM backed by huge pages on host kernels older than 6.7, where
