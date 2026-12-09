@@ -1328,6 +1328,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_exception_payload_enabled() {
+        // KVM_GET_VCPU_EVENTS sets KVM_VCPUEVENT_VALID_PAYLOAD only if the VM has
+        // KVM_CAP_EXCEPTION_PAYLOAD enabled.
+        let (_vm, vcpu) = setup_vcpu(0x1000);
+        let events = vcpu.fd.get_vcpu_events().unwrap();
+        assert_ne!(events.flags & kvm_bindings::KVM_VCPUEVENT_VALID_PAYLOAD, 0);
+    }
+
+    #[test]
     fn test_vcpu_restore_fails_on_unknown_msr() {
         // A snapshot can hold an MSR that the restoring host's KVM does not implement, as one
         // taken on a newer kernel can. KVM_SET_MSRS stops at the first MSR it cannot set and
