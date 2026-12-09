@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use kvm_bindings::nested::KvmNestedStateBuffer;
 use kvm_bindings::{
     CpuId, KVM_MAX_CPUID_ENTRIES, KVM_REG_GUEST_SSP, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, KVMIO,
     Msrs, Xsave, kvm_debugregs, kvm_device_attr, kvm_lapic_state, kvm_mp_state, kvm_regs,
@@ -26,7 +27,9 @@ use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADL
 use crate::arch::x86_64::interrupts;
 use crate::arch::x86_64::msr::{MsrError, create_boot_msr_entries};
 use crate::arch::x86_64::regs::{SetupFpuError, SetupRegistersError, SetupSpecialRegistersError};
-use crate::cpu_config::x86_64::cpuid::common::{SHSTK_BITINDEX, cpuid_is_feature_set};
+use crate::cpu_config::x86_64::cpuid::common::{
+    SHSTK_BITINDEX, cpuid_has_nested_virt, cpuid_is_feature_set,
+};
 use crate::cpu_config::x86_64::{CpuConfiguration, cpuid};
 use crate::logger::{IncMetric, METRICS, error, info, warn};
 use crate::vstate::bus::Bus;
@@ -77,6 +80,8 @@ pub enum KvmVcpuError {
     VcpuGetLapic(kvm_ioctls::Error),
     /// Failed to get KVM vcpu mp state: {0}
     VcpuGetMpState(kvm_ioctls::Error),
+    /// Failed to get KVM vcpu nested state: {0}
+    VcpuGetNestedState(kvm_ioctls::Error),
     /// Failed to get KVM vcpu msr: {0:#x}
     VcpuGetMsr(u32),
     /// Failed to get KVM vcpu msrs: {0}
@@ -107,6 +112,8 @@ pub enum KvmVcpuError {
     VcpuSetLapic(kvm_ioctls::Error),
     /// Failed to set KVM vcpu mp state: {0}
     VcpuSetMpState(kvm_ioctls::Error),
+    /// Failed to set KVM vcpu nested state: {0}
+    VcpuSetNestedState(kvm_ioctls::Error),
     /// Failed to set KVM vcpu msrs: {0}
     VcpuSetMsrs(kvm_ioctls::Error),
     /// Failed to set all KVM MSRs for this vCPU. Only a partial write was done.
@@ -466,6 +473,16 @@ impl KvmVcpu {
         Ok(())
     }
 
+    /// Reads the vCPU's nested virtualization state: whether it is in VMX operation or running a
+    /// nested guest, and that guest's VMCS or VMCB. KVM keeps it outside the registers and MSRs.
+    fn get_nested_state(&self) -> Result<Box<KvmNestedStateBuffer>, KvmVcpuError> {
+        let mut nested_state = Box::new(KvmNestedStateBuffer::empty());
+        self.fd
+            .nested_state(&mut nested_state)
+            .map_err(KvmVcpuError::VcpuGetNestedState)?;
+        Ok(nested_state)
+    }
+
     /// Get CPUID for this vCPU.
     ///
     /// Opposed to KVM_GET_SUPPORTED_CPUID, KVM_GET_CPUID2 does not update "nent" with valid number
@@ -742,6 +759,11 @@ impl KvmVcpu {
         } else {
             None
         };
+        let nested_state = if cpuid_has_nested_virt(&cpuid) {
+            Some(self.get_nested_state()?)
+        } else {
+            None
+        };
         let vcpu_events = self
             .fd
             .get_vcpu_events()
@@ -760,6 +782,7 @@ impl KvmVcpu {
             xsave,
             tsc_khz,
             guest_ssp,
+            nested_state,
         })
     }
 
@@ -819,6 +842,12 @@ impl KvmVcpu {
         //
         // SET_LAPIC must come before SET_MSRS, because the TSC deadline MSR
         // only restores successfully, when the LAPIC is correctly configured.
+        //
+        // SET_NESTED_STATE must come after SET_CPUID2 and SET_SREGS, because KVM
+        // checks the guest has VMX/SVM and EFER.SVME. It must come after SET_MSRS
+        // too, because KVM refuses to change the VMX capability MSRs once the vCPU
+        // is in VMX operation. It must come before SET_VCPU_EVENTS, which may
+        // refer to the nested guest.
 
         self.fd
             .set_cpuid2(&state.cpuid)
@@ -858,7 +887,13 @@ impl KvmVcpu {
                 return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
             }
         }
-        // After CPUID: KVM only has the register if the guest CPUID has SHSTK.
+        if let Some(nested_state) = &state.nested_state {
+            self.fd
+                .set_nested_state(nested_state)
+                .map_err(KvmVcpuError::VcpuSetNestedState)?;
+        }
+        // After CPUID: KVM only has the register if the guest CPUID has SHSTK. After the nested
+        // state: the SSP was read from the nested guest if the vCPU was running it.
         if let Some(guest_ssp) = state.guest_ssp {
             self.set_guest_ssp(guest_ssp)
                 .map_err(KvmVcpuError::VcpuSetGuestSsp)?;
@@ -939,6 +974,8 @@ pub struct VcpuState {
     pub tsc_khz: Option<u32>,
     /// Shadow stack pointer, if the guest CPUID has SHSTK.
     pub guest_ssp: Option<u64>,
+    /// Nested state, if the guest CPUID offers VMX or SVM. Boxed, as it is about 8 KiB.
+    pub nested_state: Option<Box<KvmNestedStateBuffer>>,
 }
 
 impl Debug for VcpuState {
@@ -961,6 +998,13 @@ impl Debug for VcpuState {
             .field("xsave", &self.xsave)
             .field("tsc_khz", &self.tsc_khz)
             .field("guest_ssp", &self.guest_ssp)
+            .field(
+                "nested_state",
+                &self
+                    .nested_state
+                    .as_ref()
+                    .map(|nested| (nested.format, nested.flags, nested.size)),
+            )
             .finish()
     }
 }
@@ -972,6 +1016,7 @@ pub(crate) mod tests {
     use kvm_bindings::kvm_msr_entry;
     use kvm_ioctls::Cap;
     use vm_memory::GuestAddress;
+    use zerocopy::IntoBytes;
 
     use super::*;
     use crate::arch::BootProtocol;
@@ -1001,6 +1046,7 @@ pub(crate) mod tests {
                 xsave: Xsave::new(0).unwrap(),
                 tsc_khz: Some(0),
                 guest_ssp: None,
+                nested_state: None,
             }
         }
     }
@@ -1334,6 +1380,46 @@ pub(crate) mod tests {
         let (_vm, vcpu) = setup_vcpu(0x1000);
         let events = vcpu.fd.get_vcpu_events().unwrap();
         assert_ne!(events.flags & kvm_bindings::KVM_VCPUEVENT_VALID_PAYLOAD, 0);
+    }
+
+    #[test]
+    fn test_vcpu_nested_state_save_restore() {
+        let (vm, vcpu) = setup_vcpu(0x10000);
+        // Newer kernels refuse the nested state ioctls with nested virtualization disabled.
+        if !vm.kvm().fd.check_extension(Cap::NestedState) {
+            return;
+        }
+        vcpu.fd.set_cpuid2(&vm.kvm().supported_cpuid).unwrap();
+
+        // Add the nested state, which save_state() includes only if the CPUID has VMX or SVM.
+        let mut state = vcpu.save_state().unwrap();
+        state.nested_state = Some(vcpu.get_nested_state().unwrap());
+
+        let (_vm, mut vcpu) = setup_vcpu(0x10000);
+        vcpu.restore_state(&state).unwrap();
+        assert_eq!(
+            vcpu.get_nested_state().unwrap().as_bytes(),
+            state.nested_state.unwrap().as_bytes()
+        );
+    }
+
+    #[test]
+    fn test_nested_state_serialization() {
+        // Test that the whole nested state buffer survives snapshot serialization.
+        let mut nested_state = Box::new(KvmNestedStateBuffer::empty());
+        nested_state.as_mut_bytes().fill(0xa5);
+        let state = VcpuState {
+            nested_state: Some(nested_state),
+            ..Default::default()
+        };
+
+        let serialized = bitcode::serialize(&state).unwrap();
+        let restored: VcpuState = bitcode::deserialize(&serialized).unwrap();
+
+        assert_eq!(
+            restored.nested_state.unwrap().as_bytes(),
+            state.nested_state.unwrap().as_bytes()
+        );
     }
 
     #[test]
