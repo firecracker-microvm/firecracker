@@ -25,7 +25,9 @@ use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
 use crate::device_manager::mmio::MMIODeviceInfo;
 use crate::device_manager::persist::{DeviceStates, VirtioDeviceState};
 use crate::device_manager::{DevicePersistError, DevicesState};
+use crate::devices::acpi::vmclock::VMCLOCK_SIZE;
 use crate::devices::pci::root_port::{ROOT_PORT_MSIX_BAR, ROOT_PORT_MSIX_BAR_SIZE};
+use crate::devices::virtio::pmem::persist::PmemState;
 use crate::devices::virtio::transport::pci::device::CAPABILITY_BAR_SIZE;
 // Re-exported so external crates inspecting a `MicrovmState` snapshot can match on the
 // serialised virtio transport variant.
@@ -312,6 +314,10 @@ pub enum SnapShotStateSanityCheckError {
     VirtioMmioRangeOutOfWindow(u64, u64),
     /// PCI BAR address {0:#x} is outside the 32-bit MMIO device window.
     PciBarAddressOutOfWindow(u64),
+    /// Pmem device region (addr {0:#x}, len {1:#x}) is outside the window past the 64-bit MMIO gap.
+    PmemRegionOutOfWindow(u64, u64),
+    /// VMClock guest address {0:#x} is outside the system data window.
+    VmClockAddressOutOfWindow(u64),
 }
 
 /// Performs sanity checks against the state file and returns specific errors.
@@ -397,6 +403,16 @@ fn check_restored_device_addresses(
         crate::arch::MEM_32BIT_DEVICES_START,
         crate::arch::MEM_32BIT_DEVICES_END,
     );
+    // Pmem regions live past the 64-bit MMIO gap. A zero size puts the region's end before
+    // its start, which panics when the region is freed on drop.
+    let check_pmem = |state: &PmemState| {
+        let past_mmio64 = (
+            crate::arch::FIRST_ADDR_PAST_64BITS_MMIO,
+            crate::arch::PAST_64BITS_MMIO_END,
+        );
+        let (start, size) = (state.config_space.start, state.config_space.size);
+        check(start, size, past_mmio64, PmemRegionOutOfWindow(start, size))
+    };
 
     match &device_states.virtio_state {
         VirtioDevicesState::Mmio(devices) => {
@@ -404,8 +420,14 @@ fn check_restored_device_addresses(
                 let MMIODeviceInfo { addr, len, .. } = transport_state.device_info;
                 check(addr, len, mmio32, VirtioMmioRangeOutOfWindow(addr, len))?;
             }
+            for pmem in &devices.pmem_devices {
+                check_pmem(&pmem.device_state)?;
+            }
         }
         VirtioDevicesState::Pci(pci_state) => {
+            for pmem in &pci_state.virtio_devices.pmem_devices {
+                check_pmem(&pmem.device_state)?;
+            }
             for transport_state in pci_state.virtio_devices.transport_states() {
                 let bar = transport_state.bar_address;
                 check(
@@ -431,6 +453,17 @@ fn check_restored_device_addresses(
             }
         }
     }
+
+    // The VMClock write path does unchecked additions on the restored guest address
+    // (`GuestAddress::unchecked_add` is a plain `+`).
+    let system = (crate::arch::SYSTEM_MEM_START, crate::arch::SYSTEM_MEM_END);
+    let vmclock_addr = device_states.acpi_state.vmclock.guest_address;
+    check(
+        vmclock_addr,
+        u64::from(VMCLOCK_SIZE),
+        system,
+        VmClockAddressOutOfWindow(vmclock_addr),
+    )?;
 
     Ok(())
 }
@@ -775,6 +808,7 @@ mod tests {
     use crate::construct_kvm_mpidrs;
     use crate::devices::virtio::block::CacheType;
     use crate::devices::virtio::mem::device::test_utils::default_hotpluggable_region;
+    use crate::devices::virtio::pmem::device::ConfigSpace;
     use crate::mem_backend::receive_handshake;
     use crate::snapshot::Persist;
     use crate::vmm_config::balloon::BalloonDeviceConfig;
@@ -1029,7 +1063,9 @@ mod tests {
 
     #[test]
     fn test_snapshot_state_sanity_check_memory_hotplug() {
-        let without_device = DevicesState::default();
+        // A defaulted VMClock address (0) fails the sanity check; give it a valid one.
+        let mut without_device = DevicesState::default();
+        without_device.acpi_state.vmclock.guest_address = crate::arch::SYSTEM_MEM_START;
         let dram = GuestMemoryRegionState {
             base_address: 0,
             size: 0x20000,
@@ -1214,6 +1250,126 @@ mod tests {
                     ))
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn test_snapshot_state_sanity_check_pmem_addresses() {
+        for mut vmm in [default_vmm(), default_vmm_with_pci()] {
+            let pmem_config = PmemConfig {
+                id: String::from("pmem"),
+                path_on_host: String::new(),
+                root_device: false,
+                read_only: false,
+                rate_limiter: None,
+            };
+            // A pmem device needs no tap device, so the test runs unprivileged. Its saved
+            // state only records the backing file path, so the file need not outlive the
+            // save.
+            insert_pmem_devices(
+                &mut vmm,
+                &mut default_kernel_cmdline(),
+                &mut EventManager::new().unwrap(),
+                vec![pmem_config],
+            );
+
+            let mut microvm_state = MicrovmState {
+                device_states: vmm.device_manager.save(),
+                vcpu_states: vec![VcpuState::default()],
+                ..Default::default()
+            };
+            microvm_state.vm_state.memory.regions = vec![GuestMemoryRegionState {
+                base_address: 0,
+                size: 0x20000,
+                region_type: GuestRegionType::Dram,
+                plugged: vec![true],
+            }];
+            snapshot_state_sanity_check(&microvm_state).unwrap();
+
+            fn config_space(microvm_state: &mut MicrovmState) -> &mut ConfigSpace {
+                match &mut microvm_state.device_states.virtio_state {
+                    VirtioDevicesState::Mmio(devices) => {
+                        &mut devices.pmem_devices[0].device_state.config_space
+                    }
+                    VirtioDevicesState::Pci(pci_state) => {
+                        &mut pci_state.virtio_devices.pmem_devices[0]
+                            .device_state
+                            .config_space
+                    }
+                }
+            }
+            let size = config_space(&mut microvm_state).size;
+
+            // A region ending exactly at the window's end is valid: the allocator can hand
+            // out the window's last byte.
+            config_space(&mut microvm_state).start = crate::arch::PAST_64BITS_MMIO_END - size;
+            snapshot_state_sanity_check(&microvm_state).unwrap();
+
+            // Starts a malformed snapshot could carry: below the window, past its end, and one
+            // whose end overflows u64.
+            for start in [
+                crate::arch::FIRST_ADDR_PAST_64BITS_MMIO - 1,
+                crate::arch::PAST_64BITS_MMIO_END,
+                u64::MAX,
+            ] {
+                config_space(&mut microvm_state).start = start;
+                assert_eq!(
+                    snapshot_state_sanity_check(&microvm_state),
+                    Err(SnapShotStateSanityCheckError::PmemRegionOutOfWindow(
+                        start, size
+                    ))
+                );
+            }
+
+            // A zero-sized region's end would precede its start, and freeing it on drop
+            // would panic.
+            *config_space(&mut microvm_state) = ConfigSpace {
+                start: crate::arch::FIRST_ADDR_PAST_64BITS_MMIO,
+                size: 0,
+            };
+            assert_eq!(
+                snapshot_state_sanity_check(&microvm_state),
+                Err(SnapShotStateSanityCheckError::PmemRegionOutOfWindow(
+                    crate::arch::FIRST_ADDR_PAST_64BITS_MMIO,
+                    0
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn test_snapshot_state_sanity_check_vmclock_address() {
+        let vmm = default_vmm();
+        let mut microvm_state = MicrovmState {
+            device_states: vmm.device_manager.save(),
+            vcpu_states: vec![VcpuState::default()],
+            ..Default::default()
+        };
+        microvm_state.vm_state.memory.regions = vec![GuestMemoryRegionState {
+            base_address: 0,
+            size: 0x20000,
+            region_type: GuestRegionType::Dram,
+            plugged: vec![true],
+        }];
+        snapshot_state_sanity_check(&microvm_state).unwrap();
+
+        // Addresses ending exactly at the window's end are valid; see the device address test.
+        microvm_state.device_states.acpi_state.vmclock.guest_address =
+            crate::arch::SYSTEM_MEM_END - u64::from(VMCLOCK_SIZE);
+        snapshot_state_sanity_check(&microvm_state).unwrap();
+
+        for addr in [
+            crate::arch::SYSTEM_MEM_START - 1,
+            crate::arch::SYSTEM_MEM_END,
+            u64::MAX,
+        ] {
+            microvm_state.device_states.acpi_state.vmclock.guest_address = addr;
+            assert_eq!(
+                snapshot_state_sanity_check(&microvm_state),
+                Err(SnapShotStateSanityCheckError::VmClockAddressOutOfWindow(
+                    addr
+                ))
+            );
         }
     }
 

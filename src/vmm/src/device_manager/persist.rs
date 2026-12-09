@@ -222,8 +222,10 @@ impl fmt::Debug for MMIODevManagerConstructorArgs<'_> {
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct ACPIDeviceManagerState {
-    vmgenid: VMGenIDState,
-    vmclock: VmClockState,
+    /// State of the VMGenID device.
+    pub vmgenid: VMGenIDState,
+    /// State of the VMClock device.
+    pub vmclock: VmClockState,
 }
 
 /// Holds the states of the non-virtio (platform) devices connected over the MMIO transport.

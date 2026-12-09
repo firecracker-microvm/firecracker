@@ -64,6 +64,9 @@ pub const SYSTEM_MEM_START: u64 = DRAM_MEM_START;
 /// image, which needs to be 2MB aligned.
 pub const SYSTEM_MEM_SIZE: u64 = 0x20_0000;
 
+/// First address past the memory region for system data.
+pub const SYSTEM_MEM_END: u64 = SYSTEM_MEM_START + SYSTEM_MEM_SIZE;
+
 /// Kernel command line maximum size.
 /// As per `arch/arm64/include/uapi/asm/setup.h`.
 pub const CMDLINE_MAX_SIZE: usize = 2048;
@@ -143,3 +146,5 @@ pub const MEM_64BIT_DEVICES_SIZE: u64 = MMIO64_MEM_SIZE;
 pub const FIRST_ADDR_PAST_64BITS_MMIO: u64 = MMIO64_MEM_START + MMIO64_MEM_SIZE;
 /// Size of the memory past 64-bit MMIO gap
 pub const PAST_64BITS_MMIO_SIZE: u64 = 512 << 30;
+/// First address past the memory region after the 64-bit MMIO gap
+pub const PAST_64BITS_MMIO_END: u64 = FIRST_ADDR_PAST_64BITS_MMIO + PAST_64BITS_MMIO_SIZE;
