@@ -5,9 +5,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use kvm_bindings::{
-    KVM_CAP_PMU_CAPABILITY, KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER,
-    KVM_IRQCHIP_PIC_SLAVE, KVM_PIT_SPEAKER_DUMMY, KVM_PMU_CAP_DISABLE, MsrList, kvm_clock_data,
-    kvm_enable_cap, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
+    KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_PMU_CAPABILITY, KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC,
+    KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_PIT_SPEAKER_DUMMY, KVM_PMU_CAP_DISABLE,
+    MsrList, kvm_clock_data, kvm_enable_cap, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
 };
 use kvm_ioctls::{Cap, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VmFd};
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,8 @@ pub enum KvmVmError {
     GetMsrsToSave(MsrError),
     /// Failed during KVM_SET_TSS_ADDRESS: {0}
     SetTssAddress(kvm_ioctls::Error),
+    /// Failed to enable KVM_CAP_EXCEPTION_PAYLOAD: {0}
+    EnableExceptionPayload(kvm_ioctls::Error),
     /// Failed to restore resource allocator: {0}
     ResourceAllocator(#[from] vm_allocator::Error),
 }
@@ -100,6 +102,7 @@ impl KvmVm {
         let common = Self::create_common(kvm)?;
         Self::disable_pmu(&common.fd)?;
         Self::filter_amd_pmu_msrs(&common.fd)?;
+        Self::enable_exception_payload(&common.fd)?;
 
         let msrs_to_save = common
             .kvm
@@ -184,6 +187,28 @@ impl KvmVm {
             ],
         )
         .map_err(KvmVmError::FilterAmdPmuMsrs)
+    }
+
+    /// Enables `KVM_CAP_EXCEPTION_PAYLOAD` if the host's KVM supports it.
+    ///
+    /// The capability changes the format of the vCPU events that `KVM_GET_VCPU_EVENTS` returns and
+    /// a snapshot saves: KVM reports an exception that it has queued but not injected yet as
+    /// pending, with its CR2 (#PF) or DR6 (#DB) payload in separate fields. `KVM_SET_VCPU_EVENTS`
+    /// takes the same format, so a nested hypervisor can still intercept the exception after a
+    /// snapshot restore.
+    /// <https://docs.kernel.org/virt/kvm/api.html#kvm-cap-exception-payload>
+    fn enable_exception_payload(fd: &VmFd) -> Result<(), KvmVmError> {
+        if fd.check_extension_raw(u64::from(KVM_CAP_EXCEPTION_PAYLOAD)) <= 0 {
+            return Ok(());
+        }
+
+        let cap = kvm_enable_cap {
+            cap: KVM_CAP_EXCEPTION_PAYLOAD,
+            args: [1, 0, 0, 0],
+            ..Default::default()
+        };
+        fd.enable_cap(&cap)
+            .map_err(KvmVmError::EnableExceptionPayload)
     }
 
     /// Pre-vCPU creation setup.
