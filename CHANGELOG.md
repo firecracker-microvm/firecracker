@@ -189,6 +189,10 @@ and this project adheres to
 
 ### Fixed
 
+- [#6449](https://github.com/firecracker-microvm/firecracker/issues/6449): Fixed
+  virtio-pmem and memory hotplug failing to start for guests with more than 256
+  GiB of memory.
+
 - [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
   `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
   `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of
