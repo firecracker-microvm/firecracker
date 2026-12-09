@@ -1553,6 +1553,95 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_diff_memory_snapshot_conforms_to_model() {
+        use std::os::unix::fs::FileExt;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::model::guest_memory::{Backing, GuestMemory};
+        use crate::model::memory_snapshot::{Design, Model, Op};
+        use crate::vstate::memory::Bytes;
+
+        const PAGES: u8 = 2;
+        const STEPS: usize = 3;
+
+        let page_size = host_page_size();
+        let mut ops = vec![Op::Snapshot { fails: false }];
+        for page in 0..PAGES {
+            ops.extend([
+                Op::Write { page, value: 1 },
+                Op::Write { page, value: 2 },
+                Op::Discard { page },
+                Op::Read { page },
+            ]);
+        }
+
+        // Each sequence gets its own pages of a microVM shared with the sequences next to it.
+        const SEQUENCES_PER_VM: usize = 81;
+        let vm_size = SEQUENCES_PER_VM * usize::from(PAGES) * page_size;
+        let sequence_count = ops.len().pow(u32::try_from(STEPS).unwrap());
+
+        for track_dirty_pages in [true, false] {
+            let mut vm = setup_vm();
+            let mut file = TempFile::new().unwrap().into_file();
+            for n in 0..sequence_count {
+                let first_page = (n % SEQUENCES_PER_VM) * usize::from(PAGES);
+                if first_page == 0 {
+                    vm = setup_vm();
+                    let regions = anonymous(
+                        &[(GuestAddress(0), vm_size)],
+                        track_dirty_pages,
+                        HugePageConfig::None,
+                    );
+                    vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+                    file = TempFile::new().unwrap().into_file();
+                    file.set_len(vm_size as u64).unwrap();
+                }
+                let sequence: Vec<_> = (0..STEPS)
+                    .map(|step| ops[n / ops.len().pow(u32::try_from(step).unwrap()) % ops.len()])
+                    .collect();
+                let memory = GuestMemory::booted(Backing::SmallPages, host_has_swap());
+                let mut model = Model::new(memory, track_dirty_pages, Design::CHOSEN);
+                let offset = |page: u8| ((first_page + usize::from(page)) * page_size) as u64;
+
+                for &op in sequence.iter().chain(&[Op::Snapshot { fails: false }]) {
+                    model.step(op);
+                    match op {
+                        Op::Write { page, value } => vm
+                            .guest_memory()
+                            .write_slice(&vec![value; page_size], GuestAddress(offset(page)))
+                            .unwrap(),
+                        Op::Discard { page } => vm
+                            .guest_memory()
+                            .discard_range(GuestAddress(offset(page)), page_size)
+                            .unwrap(),
+                        Op::Read { page } => vm
+                            .guest_memory()
+                            .read_slice(&mut vec![0; page_size], GuestAddress(offset(page)))
+                            .unwrap(),
+                        Op::Snapshot { .. } => {
+                            file.rewind().unwrap();
+                            vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, false)
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+
+                for page in 0..PAGES {
+                    let mut content = vec![0; page_size];
+                    file.read_exact_at(&mut content, offset(page)).unwrap();
+                    assert_eq!(
+                        content,
+                        vec![model.file[usize::from(page)]; page_size],
+                        "track_dirty_pages: {track_dirty_pages}, page {page} after {sequence:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_write_during_memory_snapshot_stays_dirty() {
         use std::os::unix::fs::FileExt;
 
