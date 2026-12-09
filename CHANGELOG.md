@@ -347,6 +347,12 @@ and this project adheres to
   the digits of a value did not line up. Values are now printed at the full
   width of the register.
 
+- [#6550](https://github.com/firecracker-microvm/firecracker/pull/6550): Fixed a
+  race condition during vCPU exit where `Vcpu::exit()` signaled `exit_evt`
+  before queuing `VcpuResponse::Exited`. If the VMM thread drained
+  `response_receiver` with `try_iter()` before the response was sent, it missed
+  a non-zero exit code and exited with `FcExitCode::Ok` instead.
+
 ## [1.18.0]
 
 ### Added

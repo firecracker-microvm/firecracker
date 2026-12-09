@@ -386,19 +386,21 @@ impl Vcpu {
     // Note that this function isn't called when the guest asks for a CPU
     // reset via the i8042 controller on x86.
     fn exit(&mut self, exit_code: FcExitCode) -> VcpuRunState {
+        // Send the exit response before signaling `exit_evt`: the VMM thread
+        // drains `response_receiver` with `try_iter()` as soon as `exit_evt`
+        // wakes it, so the response must already be queued.
+        self.response_sender
+            .send(VcpuResponse::Exited(exit_code))
+            .expect("vcpu channel unexpectedly closed");
         if let Err(err) = self.exit_evt.write(1) {
             METRICS.vcpu.failures.inc();
             error!("Failed signaling vcpu exit event: {}", err);
         }
         // From this state we only accept going to finished.
-        loop {
+        while !matches!(self.event_receiver.recv(), Ok(VcpuEvent::Finish)) {
             self.response_sender
                 .send(VcpuResponse::Exited(exit_code))
                 .expect("vcpu channel unexpectedly closed");
-            // Wait for and only accept 'VcpuEvent::Finish'.
-            if let Ok(VcpuEvent::Finish) = self.event_receiver.recv() {
-                break;
-            }
         }
         VcpuRunState::Finished
     }
@@ -1182,5 +1184,35 @@ pub(crate) mod tests {
     #[test]
     fn test_vcpu_rtsig_offset() {
         validate_signal_num(sigrtmin() + VCPU_RTSIG_OFFSET).unwrap();
+    }
+
+    #[test]
+    fn test_exit_sends_response_before_signaling_exit_evt() {
+        let (_vm, mut vcpu) = setup_vcpu(0x1000);
+        // Use a blocking EventFd so `read()` wakes as soon as `exit()` writes.
+        vcpu.exit_evt = EventFd::new(0).unwrap();
+        let exit_evt = vcpu.exit_evt.try_clone().unwrap();
+        let event_sender = vcpu.event_sender.take().unwrap();
+        let response_receiver = vcpu.response_receiver.take().unwrap();
+
+        let handle = thread::spawn(move || vcpu.exit(FcExitCode::GenericError));
+
+        // Wait until `exit()` signals `exit_evt`, then drain `response_receiver`
+        // non-blockingly just like `Vmm::process` does.
+        assert_eq!(exit_evt.read().unwrap(), 1);
+        assert_eq!(
+            response_receiver.try_recv(),
+            Ok(VcpuResponse::Exited(FcExitCode::GenericError))
+        );
+
+        // Subsequent non-Finish events must keep returning the exit response.
+        event_sender.send(VcpuEvent::Pause).unwrap();
+        assert_eq!(
+            response_receiver.recv_timeout(RECV_TIMEOUT_SEC).unwrap(),
+            VcpuResponse::Exited(FcExitCode::GenericError)
+        );
+
+        event_sender.send(VcpuEvent::Finish).unwrap();
+        assert!(matches!(handle.join().unwrap(), VcpuRunState::Finished));
     }
 }
