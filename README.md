@@ -193,7 +193,10 @@ You can get in touch with the Firecracker community in the following ways:
 - Chat with us on our
   [Slack workspace](https://join.slack.com/t/firecracker-microvm/shared_invite/zt-3v81btcpe-usCf8Qk7k1gUlSAEKKdYMg)
   _Note: most of the maintainers are on a European time zone._
-- Open a GitHub issue in this repository.
+- Open a GitHub issue in this repository for a problem you have hit using
+  Firecracker or a feature your use case needs (see
+  [CONTRIBUTING.md](CONTRIBUTING.md) first; AI coding agents, see
+  [AGENTS.md](AGENTS.md)).
 - Email the maintainers at
   [firecracker-maintainers@amazon.com](mailto:firecracker-maintainers@amazon.com).
 
