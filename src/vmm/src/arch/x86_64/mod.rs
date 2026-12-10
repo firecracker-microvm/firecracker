@@ -38,7 +38,7 @@ use super::EntryPoint;
 use crate::acpi::create_acpi_tables;
 use crate::arch::{BootProtocol, SYSTEM_MEM_SIZE, SYSTEM_MEM_START, arch_memory_regions_with_gap};
 use crate::cpu_config::templates::{CustomCpuTemplate, GuestConfigError};
-use crate::cpu_config::x86_64::{apply_template_to_cpuid, apply_template_to_msrs, cpuid::Cpuid};
+use crate::cpu_config::x86_64::{apply_template_to_msrs, cpuid::Cpuid, templated_cpuid};
 use crate::device_manager::DeviceManager;
 use crate::initrd::InitrdConfig;
 use crate::logger::debug;
@@ -180,12 +180,13 @@ pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Opti
 ///
 /// CPU configuration follows this order:
 ///
-/// 1. Apply CPUID modifiers.
-/// 2. Set each vCPU's normalized CPUID with `KVM_SET_CPUID2`.
-/// 3. Retrieve CPUID-dependent MSRs from vCPU 0 with `KVM_GET_MSRS`.
-/// 4. Apply MSR modifiers.
-/// 5. Add Linux boot MSRs and update CPUID-derived MSR snapshot bookkeeping.
-/// 6. Set each vCPU's MSRs with `KVM_SET_MSRS`.
+/// 1. Pre-normalize the CPUID that KVM supports.
+/// 2. Apply CPUID modifiers.
+/// 3. Set each vCPU's normalized CPUID with `KVM_SET_CPUID2`.
+/// 4. Retrieve CPUID-dependent MSRs from vCPU 0 with `KVM_GET_MSRS`.
+/// 5. Apply MSR modifiers.
+/// 6. Add Linux boot MSRs and update CPUID-derived MSR snapshot bookkeeping.
+/// 7. Set each vCPU's MSRs with `KVM_SET_MSRS`.
 ///
 /// The remaining Linux boot state is configured after CPU configuration.
 fn configure_vcpus_for_boot(
@@ -198,8 +199,9 @@ fn configure_vcpus_for_boot(
     entry_point: EntryPoint,
 ) -> Result<(), ConfigurationError> {
     // Phase 1: construct the shared, templated guest CPUID.
-    let cpuid = Cpuid::try_from(kvm.supported_cpuid.clone()).map_err(GuestConfigError::from)?;
-    let cpuid = apply_template_to_cpuid(cpuid, cpu_template)?;
+    let supported_cpuid =
+        Cpuid::try_from(kvm.supported_cpuid.clone()).map_err(GuestConfigError::from)?;
+    let cpuid = templated_cpuid(supported_cpuid, cpu_template)?;
 
     // Phase 2: set each normalized CPUID before reading CPUID-dependent MSRs.
     let configured_cpuids = vcpus

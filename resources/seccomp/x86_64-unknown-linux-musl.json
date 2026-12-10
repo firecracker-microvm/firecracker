@@ -1909,6 +1909,19 @@
             },
             {
                 "syscall": "ioctl",
+                "comment": "Needed to save the nested virtualization state of a guest whose CPUID has VMX or SVM",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3229658814,
+                        "comment": "KVM_GET_NESTED_STATE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
                 "args": [
                     {
                         "index": 1,

@@ -148,6 +148,24 @@ const fn get_mask(range: std::ops::RangeInclusive<u8>) -> u32 {
 // `normalize`.
 #[allow(clippy::multiple_inherent_impl)]
 impl super::Cpuid {
+    /// Applies defaults that a CPU template can override, so call it before applying the template.
+    /// Changes that a template must not override belong in [`Self::normalize`].
+    pub fn pre_normalize(&mut self) {
+        self.disable_nested_virt();
+    }
+
+    /// Hides nested virtualization from guests by clearing VMX and SVM.
+    fn disable_nested_virt(&mut self) {
+        // CPUID.01H:ECX[5] (Mnemonic: VMX). Reserved on AMD.
+        if let Some(leaf_1) = self.get_mut(&CpuidKey::leaf(0x1)) {
+            set_bit(&mut leaf_1.result.ecx, 5, false);
+        }
+        // CPUID Fn8000_0001_ECX[2] (Field Name: SVM). Reserved on Intel.
+        if let Some(leaf_80000001) = self.get_mut(&CpuidKey::leaf(0x80000001)) {
+            set_bit(&mut leaf_80000001.result.ecx, 2, false);
+        }
+    }
+
     /// Applies required modifications to CPUID respective of a vCPU.
     ///
     /// # Errors
@@ -495,6 +513,28 @@ mod tests {
         assert_eq!(guest_leaf_0.result.ebx, host_leaf_0.ebx);
         assert_eq!(guest_leaf_0.result.ecx, host_leaf_0.ecx);
         assert_eq!(guest_leaf_0.result.edx, host_leaf_0.edx);
+    }
+
+    #[test]
+    fn test_pre_normalize() {
+        let entry = || CpuidEntry {
+            flags: KvmCpuidFlags::EMPTY,
+            result: CpuidRegisters {
+                ecx: u32::MAX,
+                ..Default::default()
+            },
+        };
+        let leaf_1 = CpuidKey::leaf(0x1);
+        let leaf_80000001 = CpuidKey::leaf(0x80000001);
+        let mut cpuid = Cpuid::Intel(IntelCpuid(BTreeMap::from([
+            (leaf_1.clone(), entry()),
+            (leaf_80000001.clone(), entry()),
+        ])));
+
+        // Only VMX and SVM are cleared.
+        cpuid.pre_normalize();
+        assert_eq!(cpuid.get(&leaf_1).unwrap().result.ecx, !(1 << 5));
+        assert_eq!(cpuid.get(&leaf_80000001).unwrap().result.ecx, !(1 << 2));
     }
 
     #[test]

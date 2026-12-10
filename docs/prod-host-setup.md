@@ -227,10 +227,16 @@ Additional details of Jailer features can be found in the
 
 ### Nested virtualization
 
-Firecracker does not need to expose nested virtualization to its guests. To
-reduce the attack surface, disable it on Firecracker hosts: load KVM with
-`kvm_intel.nested=0` or `kvm_amd.nested=0`, and do not boot arm64 hosts with
-`kvm-arm.mode=nested`.
+On x86_64, Firecracker hides VMX (Intel) and SVM (AMD) from the guest CPUID by
+default, so guests do not see nested virtualization even when the host's KVM has
+it enabled. A custom CPU template can set them again, which we recommend
+against; see
+[CPUID pre-normalization](cpu_templates/cpuid-normalization.md#cpuid-pre-normalization).
+
+We recommend disabling nested virtualization on the host as well, to reduce the
+attack surface: load KVM with `kvm_intel.nested=0` or `kvm_amd.nested=0`, and do
+not boot arm64 hosts with `kvm-arm.mode=nested`. Firecracker's CI runs with
+nested virtualization disabled on its hosts, so it does not test nested guests.
 
 Running Firecracker itself inside a virtual machine is the opposite case: it
 then relies on the nested virtualization of the hypervisor underneath, a setup

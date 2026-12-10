@@ -105,6 +105,7 @@ impl super::AmdCpuid {
         self.passthrough_cache_topology()?;
         self.update_structured_extended_entry()?;
         self.update_extended_feature_fn_entry()?;
+        self.update_svm_features_entry()?;
         self.update_performance_monitoring_entry();
         self.update_amd_feature_entry(cpu_count)?;
         self.update_extended_cache_topology_entry(cpu_count, cpus_per_core)?;
@@ -198,6 +199,23 @@ impl super::AmdCpuid {
         set_bit(&mut leaf_80000001.result.ecx, 24, false);
         // CPUID Fn8000_0001_ECX[28] (Field Name: PerfCtrExtLLC)
         set_bit(&mut leaf_80000001.result.ecx, 28, false);
+
+        Ok(())
+    }
+
+    /// Zero the SVM features leaf if the guest CPUID has no SVM.
+    fn update_svm_features_entry(&mut self) -> Result<(), NormalizeCpuidError> {
+        let leaf_80000001 = self
+            .get(&CpuidKey::leaf(0x80000001))
+            .ok_or(NormalizeCpuidError::MissingLeaf0x80000001)?;
+        // CPUID Fn8000_0001_ECX[2] (Field Name: SVM)
+        let svm = get_range(leaf_80000001.result.ecx, 2..=2) == 1;
+
+        // CPUID Fn8000_000A (SVM features) is reserved without SVM, and KVM reports it zeroed when
+        // nested virtualization is disabled on the host.
+        if !svm && let Some(leaf_8000000a) = self.get_mut(&CpuidKey::leaf(0x8000000a)) {
+            leaf_8000000a.result = CpuidRegisters::default();
+        }
 
         Ok(())
     }
@@ -414,6 +432,19 @@ mod tests {
     use super::*;
     use crate::cpu_config::x86_64::cpuid::AmdCpuid;
 
+    /// Returns a CPUID entry with the given ECX and all bits of EAX, EBX and EDX set.
+    fn entry(ecx: u32) -> CpuidEntry {
+        CpuidEntry {
+            flags: KvmCpuidFlags::EMPTY,
+            result: CpuidRegisters {
+                eax: u32::MAX,
+                ebx: u32::MAX,
+                ecx,
+                edx: u32::MAX,
+            },
+        }
+    }
+
     #[test]
     fn test_update_structured_extended_entry_invalid() {
         // `update_structured_extended_entry()` should exit with MissingLeaf0x7Subleaf0 error for
@@ -462,15 +493,6 @@ mod tests {
     #[test]
     fn test_pmu_is_hidden() {
         const PMU_BITS: u32 = (1 << 23) | (1 << 24) | (1 << 28);
-        let entry = |ecx| CpuidEntry {
-            flags: KvmCpuidFlags::EMPTY,
-            result: CpuidRegisters {
-                eax: u32::MAX,
-                ebx: u32::MAX,
-                ecx,
-                edx: u32::MAX,
-            },
-        };
         let mut cpuid = AmdCpuid(BTreeMap::from([
             (CpuidKey::leaf(0x80000001), entry(u32::MAX)),
             (CpuidKey::leaf(0x80000022), entry(u32::MAX)),
@@ -495,5 +517,23 @@ mod tests {
         let mut cpuid = AmdCpuid(BTreeMap::new());
         cpuid.update_performance_monitoring_entry();
         assert!(cpuid.get(&CpuidKey::leaf(0x80000022)).is_none());
+    }
+
+    #[test]
+    fn test_update_svm_features_entry() {
+        let leaf_8000000a = CpuidKey::leaf(0x8000000a);
+        let normalized_leaf = |leaf_80000001_ecx| {
+            let mut cpuid = AmdCpuid(BTreeMap::from([
+                (CpuidKey::leaf(0x80000001), entry(leaf_80000001_ecx)),
+                (leaf_8000000a.clone(), entry(u32::MAX)),
+            ]));
+            cpuid.update_svm_features_entry().unwrap();
+            cpuid.get(&leaf_8000000a).unwrap().result.clone()
+        };
+
+        // Without SVM, the SVM features leaf is zeroed.
+        assert_eq!(normalized_leaf(!(1 << 2)), CpuidRegisters::default());
+        // With SVM, which a CPU template can set, the leaf is kept.
+        assert_eq!(normalized_leaf(1 << 2), entry(u32::MAX).result);
     }
 }
