@@ -153,6 +153,9 @@ pub struct LoadSnapshotParams {
     pub clock_realtime: bool,
     /// Selects the huge-page configuration to use for the restored microVM.
     pub huge_pages: SnapshotLoadHugePageConfig,
+    /// Sparse memory files layered over the `File` backend's memory file, oldest first, such as
+    /// the diff snapshots of a chain. Each guest page maps the newest layer holding it.
+    pub mem_file_layers: Vec<PathBuf>,
 }
 
 /// Stores the configuration for loading a snapshot that is provided by the user.
@@ -197,6 +200,10 @@ pub struct LoadSnapshotConfig {
     /// Selects the huge-page configuration to use for the restored microVM.
     #[serde(default)]
     pub huge_pages: SnapshotLoadHugePageConfig,
+    /// Sparse memory files layered over the `File` backend's memory file, oldest first, such as
+    /// the diff snapshots of a chain. Each guest page maps the newest layer holding it.
+    #[serde(default)]
+    pub mem_file_layers: Vec<PathBuf>,
 }
 
 /// Stores the configuration used for managing snapshot memory.

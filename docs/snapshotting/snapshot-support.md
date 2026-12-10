@@ -256,6 +256,10 @@ not merge state files which resulted from `/snapshot/create` API calls and they
 should use the state file created in the same call as the memory file which was
 merged last on top of the base.
 
+With the `File` memory backend, a chain of diff snapshots can also be loaded
+without merging it, see
+[Loading a chain of diff snapshots](#loading-a-chain-of-diff-snapshots).
+
 #### Creating full snapshots
 
 For creating a full snapshot, you can use the following API command:
@@ -474,6 +478,39 @@ hugetlbfs pages require the `Uffd` or `SharedMemfd` backend, so combining `2M`
 with `File` returns an error. With `Uffd`, the effectiveness of transparent huge
 pages may be limited.
 
+#### Loading a chain of diff snapshots
+
+With the `File` backend, a diff snapshot can be loaded on top of the snapshots
+it was taken from, without merging them first. Set `backend_path` to the oldest
+memory file, list the diff snapshots' memory files in `mem_file_layers`, oldest
+first, and use the newest diff snapshot's state file:
+
+```bash
+curl --unix-socket /tmp/firecracker.socket -i \
+    -X PUT 'http://localhost/snapshot/load' \
+    -H  'Accept: application/json' \
+    -H  'Content-Type: application/json' \
+    -d '{
+            "snapshot_path": "./diff2/snapshot_file",
+            "mem_backend": {
+                "backend_path": "./full/mem_file",
+                "backend_type": "File"
+            },
+            "mem_file_layers": ["./diff1/mem_file", "./diff2/mem_file"],
+            "track_dirty_pages": true
+    }'
+```
+
+Each guest page is mapped from the newest file holding data for it, found with
+`SEEK_DATA` and `SEEK_HOLE`, so:
+
+- layers must keep their holes. Copying a layer in a way that turns zero-filled
+  data into holes makes those pages read from the file below.
+- layers cannot be on hugetlbfs, and the microVM cannot use `2M` pages.
+- each data extent is a separate mapping and counts against `vm.max_map_count`.
+
+To take further diff snapshots of the restored microVM, set `track_dirty_pages`.
+
 When relying on the OS to handle page faults, the command below is also
 accepted. Note that `mem_file_path` field is currently under the deprecation
 policy. `mem_file_path` and `mem_backend` are mutually exclusive, therefore
@@ -514,10 +551,11 @@ overridden as described in
   - The loaded microVM is now in the `Paused` state, so it needs to be resumed
     for it to run.
   - The memory file (pointed by `backend_path` when using `File` backend type,
-    or pointed by `mem_file_path`) **must** be considered immutable from
-    Firecracker and host point of view. It backs the guest OS memory for read
-    access through the page cache. External modification to this file corrupts
-    the guest memory and leads to undefined behavior.
+    or pointed by `mem_file_path`) and any files in `mem_file_layers` **must**
+    be considered immutable from Firecracker and host point of view. They back
+    the guest OS memory for read access through the page cache. External
+    modification to these files corrupts the guest memory and leads to undefined
+    behavior.
   - The file indicated by `snapshot_path`, that is used to load from, is
     released and no longer used by this process.
   - If `track_dirty_pages` is set, subsequent diff snapshots will be based on

@@ -10,6 +10,9 @@ and this project adheres to
 
 ### Added
 
+- [#6485](https://github.com/firecracker-microvm/firecracker/issues/6485): Added
+  `mem_file_layers` to `PUT /snapshot/load`, which restores a chain of diff
+  snapshots with the `File` memory backend without merging them first.
 - [#6226](https://github.com/firecracker-microvm/firecracker/pull/6226),
   [#6227](https://github.com/firecracker-microvm/firecracker/pull/6227),
   [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228),

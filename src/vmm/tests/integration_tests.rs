@@ -387,6 +387,7 @@ fn verify_load_snapshot(
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages,
+            mem_file_layers: vec![],
         }))
         .unwrap();
 
@@ -617,6 +618,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
+            mem_file_layers: vec![],
         }))
         .unwrap_err();
 
@@ -692,6 +694,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         pmem_overrides: vec![],
         clock_realtime: false,
         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+        mem_file_layers: vec![],
     });
     let err = preboot_api_controller.handle_preboot_request(req);
     assert!(

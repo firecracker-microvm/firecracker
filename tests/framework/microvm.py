@@ -1160,6 +1160,7 @@ class Microvm:
         huge_pages: Optional[HugePagesConfig] = None,
         uffd_handler_name: str = None,
         mem_backend: bool = False,
+        mem_file_layers: Optional[list] = None,
     ):
         """Restore a snapshot
 
@@ -1171,6 +1172,9 @@ class Microvm:
         handler through UFFD. With `mem_backend` as well, the restore uses
         `backend_type: SharedMemfd`: the handler additionally receives the
         guest memory memfd.
+
+        `mem_file_layers` lists host paths of diff snapshot memory files to layer
+        over the snapshot's memory file, oldest first.
         """
         self.backend.require_restore_support()
 
@@ -1263,6 +1267,11 @@ class Microvm:
 
         if huge_pages is not None:
             optional_kwargs["huge_pages"] = huge_pages
+
+        if mem_file_layers:
+            optional_kwargs["mem_file_layers"] = [
+                str(self.create_jailed_resource(path)) for path in mem_file_layers
+            ]
 
         self.api.snapshot_load.put(
             mem_backend=mem_backend_config,
