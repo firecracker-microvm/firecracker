@@ -12,6 +12,15 @@ and this project adheres to
 
 ### Changed
 
+- [#6589](https://github.com/firecracker-microvm/firecracker/pull/6589): On
+  x86_64, nested virtualization is no longer enabled by default: guests see VMX
+  (Intel) or SVM (AMD) in their CPUID only if a custom CPU template sets the
+  bit. Previously, guests saw the bit on hosts with nested virtualization
+  enabled in KVM, unless their CPU template cleared it. On such hosts, snapshots
+  of guests that have the bit now save their nested virtualization state. We
+  recommend against enabling nested virtualization for guests; see
+  [Nested virtualization](docs/prod-host-setup.md#nested-virtualization).
+
 ### Deprecated
 
 ### Removed
