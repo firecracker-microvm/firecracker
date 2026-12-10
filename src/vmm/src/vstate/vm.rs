@@ -33,6 +33,7 @@ use crate::nitro_enclave::enclave_vm::EnclaveVm;
 use crate::pci::PciSBDF;
 use crate::pci::msix::MsixTableEntry;
 use crate::persist::CreateSnapshotError;
+use crate::vmm_config::machine_config::HugePageConfig;
 use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
@@ -556,6 +557,7 @@ impl KvmVm {
         &mut self,
         regions: Vec<GuestRegionMmap>,
         state: &GuestMemoryState,
+        huge_pages: HugePageConfig,
     ) -> Result<(), VmError> {
         for (region, state) in regions.into_iter().zip(state.regions.iter()) {
             let slot_cnt = state
@@ -568,7 +570,12 @@ impl KvmVm {
                 .next_kvm_slot(slot_cnt)
                 .ok_or(VmError::NotEnoughMemorySlots(self.common.max_memslots))?;
 
-            let arcd_region = Arc::new(GuestRegionMmapExt::from_state(region, state, next_slot)?);
+            let arcd_region = Arc::new(GuestRegionMmapExt::from_state(
+                region,
+                state,
+                next_slot,
+                huge_pages.madvise_flags(),
+            )?);
 
             self.register_memory_region(arcd_region)?
         }
@@ -914,7 +921,6 @@ pub(crate) mod tests {
     use crate::snapshot::Persist;
     use crate::test_utils::single_region_mem_raw;
     use crate::utils::mib_to_bytes;
-    use crate::vmm_config::machine_config::HugePageConfig;
     use crate::vstate::kvm::Kvm;
     use crate::vstate::memory::anonymous;
 

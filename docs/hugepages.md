@@ -77,6 +77,34 @@ Explicit `2M` hugetlbfs pages require a page fault handler (`Uffd` or
 `Transparent` is accepted with UFFD, although UFFD may limit the effectiveness
 of transparent huge pages.
 
+A file-backed restore maps the memory file `MAP_PRIVATE`, and the kernel does
+not back a private file mapping with transparent huge pages. With `Transparent`,
+Firecracker therefore maps the 2MB-aligned runs of holes in the memory file as
+anonymous memory advised for THP, so the guest's first write there can be backed
+by a huge page. Pages that hold data stay file-backed at 4K. This applies
+without asking for it at load: `huge_pages` defaults to the snapshot's value, so
+a microVM booted with `Transparent` and restored from a sparse memory file gets
+it. A few things follow from that:
+
+- It only helps if the memory file is sparse. A Full snapshot writes every page,
+  zeros included (apart from unplugged virtio-mem slots, which are skipped),
+  while a Diff snapshot leaves the pages it skips as holes. A Full snapshot can
+  be made sparse afterwards, e.g. with `fallocate --dig-holes`. A preallocated
+  memory file is treated as dense and gets no huge pages.
+- To keep the number of mappings bounded, a fragmented memory file only gets its
+  largest 1024 runs of holes mapped anonymously.
+- Nothing else may write to the memory file after the load. A hole mapped
+  anonymously no longer reads from the file, so a later write to that part of
+  the file never reaches the guest. Firecracker writing a snapshot of the same
+  microVM there (a Full snapshot to the same path, or a Diff merged in place) is
+  fine, as it writes the guest's own content.
+- A whole 2MB block the guest gives back through the balloon device is backed
+  by a huge page again as soon as the guest reuses a page of it, as on a booted
+  microVM.
+- A Full snapshot of the restored microVM writes the zeros back as data, so the
+  next restore from it is dense again, and a Diff snapshot without dirty page
+  tracking counts a whole 2MB block once one page in it has been touched.
+
 When restoring snapshots via UFFD, Firecracker will send the configured page
 size (in bytes) for each memory region as part of the initial handshake, as
 described in our documentation on

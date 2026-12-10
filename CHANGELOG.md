@@ -80,6 +80,14 @@ and this project adheres to
 
 ### Changed
 
+- [#6396](https://github.com/firecracker-microvm/firecracker/pull/6396): A
+  `File` snapshot restore with `huge_pages: Transparent` now maps the 2 MiB
+  aligned runs of holes in the memory file anonymously, so the guest's first
+  write there can be backed by a transparent huge page. Previously the private
+  file mapping meant `Transparent` had no effect on a `File` restore. This also
+  applies to a restore that doesn't set `huge_pages` when the snapshot was taken
+  from a microVM booted with `Transparent`, and that microVM's memory is then
+  charged in 2 MiB steps wherever the memory file has holes.
 - [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228): Device
   hotplug now requires `pcie_hotplug_ports` to be set in the machine
   configuration, and only devices behind a PCIe root port can be hot-unplugged.
