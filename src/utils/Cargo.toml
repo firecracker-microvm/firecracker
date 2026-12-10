@@ -9,7 +9,7 @@ license = "Apache-2.0"
 bench = false
 
 [features]
-tracing = ["log-instrument"]
+tracing = ["dep:log-instrument"]
 test-utils = []
 
 [dependencies]

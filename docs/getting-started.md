@@ -230,6 +230,26 @@ sudo cp ./firecracker_src/build/cargo_target/${ARCH}-unknown-linux-musl/debug/fi
 See [Building Firecracker](../CONTRIBUTING.md#building-firecracker) for release
 builds and other build options.
 
+### Display Firecracker version
+
+Use `firecracker --version` to print its version:
+
+```bash
+$ firecracker --version
+Firecracker v1.19.0-dev
+```
+
+Enabled build features appear as sorted, dot-separated SemVer build metadata.
+For example, a binary built with `gdb` and `tracing` reports:
+
+```bash
+$ firecracker --version
+Firecracker v1.19.0-dev+gdb.tracing
+```
+
+The same version is returned by `GET /` and `GET /version`. Builds without
+enabled features, including release binaries, have no build metadata suffix.
+
 ### Starting Firecracker
 
 Running firecracker will require two terminals, the first one running the

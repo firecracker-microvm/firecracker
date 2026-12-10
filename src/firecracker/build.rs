@@ -11,7 +11,13 @@ const SECCOMPILER_SRC_DIR: &str = "../seccompiler/src";
 // This script is run on every modification in the target-specific JSON file in `resources/seccomp`.
 // It compiles the JSON seccomp policies into a serializable BPF format, using seccompiler-bin.
 // The generated binary code will get included in Firecracker's code, at compile-time.
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let version = utils::version::with_features(
+        &std::env::var("CARGO_PKG_VERSION")?,
+        &std::env::var("CARGO_CFG_FEATURE").unwrap_or_default(),
+    );
+    println!("cargo:rustc-env=FIRECRACKER_VERSION={version}");
+
     // Target triple
     let target = std::env::var("TARGET").expect("Missing target.");
     let debug: bool = std::env::var("DEBUG")
@@ -53,4 +59,6 @@ fn main() {
     let out_path = format!("{}/{}", out_dir, ADVANCED_BINARY_FILTER_FILE_NAME);
     seccompiler::compile_bpf(&seccomp_json_path, &target_arch, &out_path, false, false)
         .expect("Cannot compile seccomp filters");
+
+    Ok(())
 }

@@ -10,7 +10,7 @@ name = "rebase-snap"
 bench = false
 
 [features]
-tracing = ["log-instrument", "utils/tracing"]
+tracing = ["dep:log-instrument", "utils/tracing"]
 
 [dependencies]
 displaydoc = "0.2.6"

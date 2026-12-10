@@ -49,11 +49,7 @@ use crate::seccomp::SeccompConfig;
 // runtime file.
 // see https://refspecs.linuxfoundation.org/FHS_3.0/fhs/ch03s15.html for more information.
 const DEFAULT_API_SOCK_PATH: &str = "/run/firecracker.socket";
-const FIRECRACKER_VERSION: &str = if cfg!(feature = "fuzzing") {
-    concat!(env!("CARGO_PKG_VERSION"), "+fuzzing")
-} else {
-    env!("CARGO_PKG_VERSION")
-};
+const FIRECRACKER_VERSION: &str = env!("FIRECRACKER_VERSION");
 const MMDS_CONTENT_ARG: &str = "metadata";
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
