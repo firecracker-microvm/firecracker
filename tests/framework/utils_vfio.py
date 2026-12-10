@@ -32,6 +32,11 @@ def vfio_nvme_pci_class(pci_device_path):
     return pci_class_path.read_text(encoding="ascii").strip()
 
 
+def vfio_nvme_has_iommu_group(pci_device_path):
+    """Whether the PCI device at `pci_device_path` is in an IOMMU group."""
+    return (pci_device_path / "iommu_group").exists()
+
+
 def vfio_nvme_find_pci_device(device, allow_unclaimed):
     """
     PCI device of `device`, which is either a PCI SBDF or an NVMe block device.

@@ -43,6 +43,7 @@ from framework.utils_vfio import (
     vfio_nvme_check_unused,
     vfio_nvme_driver_name,
     vfio_nvme_find_pci_device,
+    vfio_nvme_has_iommu_group,
     vfio_nvme_pci_class,
     vfio_nvme_rebind,
     vfio_nvme_unbind,
@@ -688,6 +689,11 @@ def vfio_nvme(request):
     pci_device_path = vfio_nvme_find_pci_device(device, allow_unclaimed=is_ci)
     pci_class = vfio_nvme_pci_class(pci_device_path)
     assert pci_class == NVME_PCI_CLASS, f"{device} is not an NVMe PCI device"
+    if not vfio_nvme_has_iommu_group(pci_device_path):
+        # Metal CI hosts boot with the IOMMU enabled, so a missing group is a failure
+        if is_ci and not global_props.is_ec2_virt:
+            pytest.fail(f"{device} has no IOMMU group")
+        pytest.skip(f"{device} has no IOMMU group, so vfio-pci can not claim it")
     vfio_nvme_check_unused(pci_device_path)
 
     try:
