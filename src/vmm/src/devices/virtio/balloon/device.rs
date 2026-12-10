@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use utils::time::TimerFd;
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::IntoBytes;
 
 use super::super::ActivateError;
 use super::super::device::{DeviceState, VirtioDevice};
@@ -423,19 +424,18 @@ impl Balloon {
                         break;
                     }
 
-                    // This is safe, `len` was validated above.
-                    for index in (0..len).step_by(SIZE_OF_U32) {
-                        let addr = head
-                            .addr
-                            .checked_add(index as u64)
-                            .ok_or(BalloonError::MalformedDescriptor)?;
-
-                        let page_frame_number = mem
-                            .read_obj::<u32>(addr)
+                    // Read all PFNs from the descriptor directly into `pfn_buffer`
+                    // instead of performing a separate `read_obj` per 4-byte PFN.
+                    if len > 0 {
+                        let page_count = len / SIZE_OF_U32;
+                        let pfns =
+                            &mut self.pfn_buffer[pfn_buffer_idx..pfn_buffer_idx + page_count];
+                        mem.read_slice(pfns.as_mut_bytes(), head.addr)
                             .map_err(|_| BalloonError::MalformedDescriptor)?;
-
-                        self.pfn_buffer[pfn_buffer_idx] = page_frame_number;
-                        pfn_buffer_idx += 1;
+                        for pfn in pfns.iter_mut() {
+                            *pfn = u32::from_le(*pfn);
+                        }
+                        pfn_buffer_idx += page_count;
                     }
                 }
 
@@ -1045,7 +1045,7 @@ pub(crate) mod tests {
         VirtioTestDevice, VirtioTestHelper, create_virtio_mem,
     };
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
-    use crate::test_utils::single_region_mem;
+    use crate::test_utils::{multi_region_mem, single_region_mem};
     use crate::vstate::memory::GuestAddress;
 
     impl VirtioTestDevice for Balloon {
@@ -2073,5 +2073,173 @@ pub(crate) mod tests {
                 tc.stats_updated,
             );
         }
+    }
+
+    fn setup_inflate_balloon(mem: &GuestMemoryMmap) -> (Balloon, VirtQueue<'_>) {
+        let mut balloon = Balloon::new(0, true, 0, false, false).unwrap();
+        let infq = VirtQueue::new(GuestAddress(0), mem, 16);
+        balloon.set_queue(INFLATE_INDEX, infq.create_queue());
+        balloon.set_queue(DEFLATE_INDEX, infq.create_queue());
+        balloon.activate(mem.clone(), default_interrupt()).unwrap();
+        (balloon, infq)
+    }
+
+    fn host_page_pfns(start_addr: usize, host_page: usize) -> Vec<u32> {
+        let virtio_page = 1usize << VIRTIO_BALLOON_PFN_SHIFT;
+        let base_pfn = u32::try_from(start_addr / virtio_page).unwrap();
+        let count = u32::try_from(host_page / virtio_page).unwrap();
+        (base_pfn..base_pfn + count).collect()
+    }
+
+    fn encode_pfns_le(pfns: &[u32]) -> Vec<u8> {
+        pfns.iter().flat_map(|p| p.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn test_inflate_cross_region_and_multi_descriptor_batch() {
+        let host_page = host_page_size();
+        // Two contiguous regions of 4 host pages each; queue lives in page 0.
+        let region_size = 4 * host_page;
+        let mem = multi_region_mem(&[
+            (GuestAddress(0), region_size),
+            (GuestAddress(region_size as u64), region_size),
+        ]);
+        let (mut balloon, infq) = setup_inflate_balloon(&mem);
+
+        let target_a = region_size + host_page;
+        let control = region_size + 2 * host_page;
+        let target_b = region_size + 3 * host_page;
+        let fill = vec![0xABu8; host_page];
+        for addr in [target_a, control, target_b] {
+            mem.write_slice(&fill, GuestAddress(addr as u64)).unwrap();
+        }
+
+        // Descriptor 0 starts 2 bytes before the region boundary so the first
+        // 4-byte PFN itself straddles both regions.
+        let pfns_a = encode_pfns_le(&host_page_pfns(target_a, host_page));
+        let desc0_addr = (region_size - 2) as u64;
+        mem.write_slice(&pfns_a, GuestAddress(desc0_addr)).unwrap();
+
+        // Descriptor 1 exercises non-zero `pfn_buffer_idx` in the same batch.
+        let pfns_b = encode_pfns_le(&host_page_pfns(target_b, host_page));
+        let desc1_addr = (region_size + pfns_a.len()) as u64;
+        mem.write_slice(&pfns_b, GuestAddress(desc1_addr)).unwrap();
+
+        set_request(
+            &infq,
+            0,
+            desc0_addr,
+            u32::try_from(pfns_a.len()).unwrap(),
+            0,
+        );
+        set_request(
+            &infq,
+            1,
+            desc1_addr,
+            u32::try_from(pfns_b.len()).unwrap(),
+            0,
+        );
+        invoke_handler_for_queue_event(&mut balloon, INFLATE_INDEX);
+        assert_eq!(infq.used.idx.get(), 2);
+        assert_eq!(infq.used.ring[0].get().id, 0);
+        assert_eq!(infq.used.ring[1].get().id, 1);
+
+        let mut buf = vec![0u8; host_page];
+        for addr in [target_a, target_b] {
+            mem.read_slice(&mut buf, GuestAddress(addr as u64)).unwrap();
+            assert!(buf.iter().all(|&b| b == 0));
+        }
+        mem.read_slice(&mut buf, GuestAddress(control as u64))
+            .unwrap();
+        assert!(buf.iter().all(|&b| b == 0xAB));
+    }
+
+    #[test]
+    fn test_inflate_empty_and_max_pages_descriptors() {
+        let host_page = host_page_size();
+        let virtio_page = 1usize << VIRTIO_BALLOON_PFN_SHIFT;
+        let max_region_bytes = MAX_PAGES_IN_DESC * virtio_page; // 1 MiB (multiple of 4K & 64K)
+        let target_base = 3 * host_page;
+        let control = target_base + max_region_bytes;
+        let mem = single_region_mem(control + host_page);
+        let (mut balloon, infq) = setup_inflate_balloon(&mem);
+
+        let first_target = target_base;
+        let last_target = target_base + max_region_bytes - host_page;
+        let fill = vec![0x5Au8; host_page];
+        for addr in [first_target, last_target, control] {
+            mem.write_slice(&fill, GuestAddress(addr as u64)).unwrap();
+        }
+
+        // Empty descriptor (len == 0) with an unmapped address completes cleanly.
+        set_request(&infq, 0, u64::MAX - 3, 0, 0);
+        invoke_handler_for_queue_event(&mut balloon, INFLATE_INDEX);
+        check_request_completion(&infq, 0);
+        assert_eq!(
+            mem.read_obj::<u8>(GuestAddress(first_target as u64))
+                .unwrap(),
+            0x5A
+        );
+
+        // Full MAX_PAGES_IN_DESC (256 distinct consecutive PFNs = 1 MiB).
+        let base_pfn = u32::try_from(target_base / virtio_page).unwrap();
+        let pfns: Vec<u32> =
+            (base_pfn..base_pfn + u32::try_from(MAX_PAGES_IN_DESC).unwrap()).collect();
+        let payload = encode_pfns_le(&pfns);
+        let desc_addr = (2 * host_page) as u64;
+        mem.write_slice(&payload, GuestAddress(desc_addr)).unwrap();
+
+        set_request(
+            &infq,
+            1,
+            desc_addr,
+            u32::try_from(payload.len()).unwrap(),
+            0,
+        );
+        invoke_handler_for_queue_event(&mut balloon, INFLATE_INDEX);
+        check_request_completion(&infq, 1);
+
+        let mut buf = vec![0u8; host_page];
+        for addr in [first_target, last_target] {
+            mem.read_slice(&mut buf, GuestAddress(addr as u64)).unwrap();
+            assert!(buf.iter().all(|&b| b == 0));
+        }
+        mem.read_slice(&mut buf, GuestAddress(control as u64))
+            .unwrap();
+        assert!(buf.iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn test_inflate_partial_unmapped_descriptor_returns_malformed() {
+        let host_page = host_page_size();
+        let region_size = 4 * host_page;
+        let mem = single_region_mem(region_size);
+        let (mut balloon, infq) = setup_inflate_balloon(&mem);
+
+        let target = 2 * host_page;
+        let fill = vec![0x77u8; host_page];
+        mem.write_slice(&fill, GuestAddress(target as u64)).unwrap();
+
+        // Mapped prefix holds a full host page of valid PFNs right up to region_size;
+        // the trailing 4 bytes cross past the end of guest memory.
+        let valid_prefix = encode_pfns_le(&host_page_pfns(target, host_page));
+        let desc_addr = (region_size - valid_prefix.len()) as u64;
+        mem.write_slice(&valid_prefix, GuestAddress(desc_addr))
+            .unwrap();
+        set_request(
+            &infq,
+            0,
+            desc_addr,
+            u32::try_from(valid_prefix.len() + SIZE_OF_U32).unwrap(),
+            0,
+        );
+
+        let err = balloon.process_inflate().unwrap_err();
+        assert!(matches!(err, BalloonError::MalformedDescriptor));
+        assert_eq!(infq.used.idx.get(), 0);
+        let mut buf = vec![0u8; host_page];
+        mem.read_slice(&mut buf, GuestAddress(target as u64))
+            .unwrap();
+        assert!(buf.iter().all(|&b| b == 0x77));
     }
 }
