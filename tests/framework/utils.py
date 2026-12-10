@@ -35,6 +35,13 @@ CommandReturn = namedtuple("CommandReturn", "returncode stdout stderr")
 CMDLOG = logging.getLogger("commands")
 
 
+# The most pages of guest memory that taking a snapshot of a paused microVM dirties, with
+# dirty page tracking. None on x86_64. On aarch64, saving the GIC state makes KVM write the LPI
+# pending tables (and the ITS tables, with PCI) into guest memory: the same few pages each
+# time.
+MAX_PAGES_DIRTIED_BY_SNAPSHOT = {"x86_64": 0, "aarch64": 4}[platform.machine()]
+
+
 def get_threads(pid: int) -> dict:
     """Return dict consisting of child threads."""
     try:

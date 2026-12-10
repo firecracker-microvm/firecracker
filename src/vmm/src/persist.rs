@@ -38,7 +38,9 @@ use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfigError;
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
+use crate::vmm_config::snapshot::{
+    CreateSnapshotParams, LoadSnapshotParams, MemBackendType, SnapshotMemoryLayout, SnapshotType,
+};
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
     self, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemfdBacking, MemoryError,
@@ -139,17 +141,37 @@ pub enum CreateSnapshotError {
     SerializeMicrovmState(#[from] crate::snapshot::SnapshotError),
     /// Cannot perform {0} on the snapshot backing file: {1}
     SnapshotBackingFile(&'static str, io::Error),
+    /// `mem_file_path` is required for `Full` and `Diff` snapshots.
+    MissingMemFilePath,
+    /// `mem_file_path` is not allowed for `External` snapshots: Firecracker writes no guest memory.
+    MemFilePathNotAllowed,
+    /// Guest memory is too large for an `External` snapshot.
+    MemoryTooLarge,
 }
 
 /// Snapshot version
 pub const SNAPSHOT_VERSION: Version = Version::new(13, 0, 0);
 
 /// Creates a Microvm snapshot.
+///
+/// `Full` and `Diff` snapshots write guest memory to `params.mem_file_path`. An `External`
+/// snapshot writes none and returns the pages that changed instead.
 pub fn create_snapshot(
     vmm: &mut Vmm,
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
-) -> Result<(), CreateSnapshotError> {
+) -> Result<Option<SnapshotMemoryLayout>, CreateSnapshotError> {
+    let mem_file_path = match (params.snapshot_type, &params.mem_file_path) {
+        (SnapshotType::External, None) => None,
+        (SnapshotType::External, Some(_)) => {
+            return Err(CreateSnapshotError::MemFilePathNotAllowed);
+        }
+        (SnapshotType::Full | SnapshotType::Diff, None) => {
+            return Err(CreateSnapshotError::MissingMemFilePath);
+        }
+        (SnapshotType::Full | SnapshotType::Diff, Some(path)) => Some(path),
+    };
+
     vmm.can_snapshot(params.snapshot_type)
         .map_err(CreateSnapshotError::MicrovmState)?;
 
@@ -172,15 +194,21 @@ pub fn create_snapshot(
     // when asked, to keep the data path free of contention on the bitmap.
     vmm.device_manager.commit_dirty();
 
+    let Some(mem_file_path) = mem_file_path else {
+        return kvm_vm.snapshot_memory_layout().map(Some);
+    };
+
     kvm_vm.snapshot_memory_to_path(
-        &params.mem_file_path,
+        mem_file_path,
         params.snapshot_type,
         params.sync_snapshot_files,
     )?;
-    // The memory file now holds all of the guest memory, so Diff snapshots can build on it
-    vmm.can_create_diff_snapshots = true;
+    // The memory file now holds all of the guest memory, whatever wrote it, so Diff and
+    // External snapshots can build on it
+    vmm.vhost_user_hotplugged = false;
+    vmm.passthrough_hotplugged = false;
 
-    Ok(())
+    Ok(None)
 }
 
 fn snapshot_state_to_file(
@@ -1029,7 +1057,7 @@ mod tests {
         let mut params = CreateSnapshotParams {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: snapshot_file.as_path().to_path_buf(),
-            mem_file_path: mem_file.as_path().to_path_buf(),
+            mem_file_path: Some(mem_file.as_path().to_path_buf()),
             sync_snapshot_files: false,
         };
         let diff_rejected = |vmm: &mut Vmm, params: &CreateSnapshotParams| {
@@ -1040,22 +1068,116 @@ mod tests {
             )
         };
 
-        // As if a passthrough device was hot-plugged and unplugged
-        vmm.can_create_diff_snapshots = false;
-        assert!(diff_rejected(&mut vmm, &params));
+        let hotplug: [fn(&mut Vmm); 2] = [
+            |vmm| vmm.vhost_user_hotplugged = true,
+            |vmm| vmm.passthrough_hotplugged = true,
+        ];
+        for hotplug in hotplug {
+            // As if such a device was hot-plugged and unplugged
+            hotplug(&mut vmm);
+            assert!(diff_rejected(&mut vmm, &params));
 
-        // A failed Full snapshot does not count
-        params.snapshot_type = SnapshotType::Full;
-        params.mem_file_path = "/nonexistent/mem".into();
-        create_snapshot(&mut vmm, &vm_info, &params).unwrap_err();
-        params.snapshot_type = SnapshotType::Diff;
-        params.mem_file_path = mem_file.as_path().to_path_buf();
-        assert!(diff_rejected(&mut vmm, &params));
+            // A failed Full snapshot does not count
+            params.snapshot_type = SnapshotType::Full;
+            params.mem_file_path = Some("/nonexistent/mem".into());
+            create_snapshot(&mut vmm, &vm_info, &params).unwrap_err();
+            params.snapshot_type = SnapshotType::Diff;
+            params.mem_file_path = Some(mem_file.as_path().to_path_buf());
+            assert!(diff_rejected(&mut vmm, &params));
 
-        params.snapshot_type = SnapshotType::Full;
-        create_snapshot(&mut vmm, &vm_info, &params).unwrap();
-        params.snapshot_type = SnapshotType::Diff;
-        create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+            params.snapshot_type = SnapshotType::Full;
+            create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+            assert!(!vmm.vhost_user_hotplugged && !vmm.passthrough_hotplugged);
+            params.snapshot_type = SnapshotType::Diff;
+            create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_snapshot_without_mem_file_path() {
+        let mut vmm = default_vmm();
+        vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
+        let vm_info = VmInfo::from(&vmm);
+        let snapshot_file = TempFile::new().unwrap();
+
+        // Full and Diff snapshots write guest memory to `mem_file_path`. A request without it is
+        // rejected before the microVM state is written.
+        for snapshot_type in [SnapshotType::Full, SnapshotType::Diff] {
+            let params = CreateSnapshotParams {
+                snapshot_type,
+                snapshot_path: snapshot_file.as_path().to_path_buf(),
+                mem_file_path: None,
+                sync_snapshot_files: false,
+            };
+            assert!(matches!(
+                create_snapshot(&mut vmm, &vm_info, &params),
+                Err(CreateSnapshotError::MissingMemFilePath)
+            ));
+        }
+        assert_eq!(snapshot_file.as_file().metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_external_snapshot() {
+        use crate::vmm_config::snapshot::{BitmapEncoding, SnapshotMemoryLayout};
+
+        let mut vmm = default_vmm();
+        vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
+        let vm_info = VmInfo::from(&vmm);
+        let snapshot_file = TempFile::new().unwrap();
+        let mut params = CreateSnapshotParams {
+            snapshot_type: SnapshotType::External,
+            snapshot_path: snapshot_file.as_path().to_path_buf(),
+            mem_file_path: None,
+            sync_snapshot_files: false,
+        };
+        let not_allowed = |vmm: &mut Vmm, params: &CreateSnapshotParams, expected: &str| {
+            matches!(
+                create_snapshot(vmm, &vm_info, params),
+                Err(CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(msg)))
+                    if msg.starts_with(expected)
+            )
+        };
+
+        // Firecracker writes no memory file
+        params.mem_file_path = Some("/nonexistent/mem".into());
+        assert!(matches!(
+            create_snapshot(&mut vmm, &vm_info, &params),
+            Err(CreateSnapshotError::MemFilePathNotAllowed)
+        ));
+        params.mem_file_path = None;
+        // None of the above wrote the microVM state
+        assert_eq!(snapshot_file.as_file().metadata().unwrap().len(), 0);
+
+        // Nothing can tell which pages a passthrough device wrote
+        vmm.passthrough_hotplugged = true;
+        assert!(not_allowed(
+            &mut vmm,
+            &params,
+            "External snapshots are not allowed"
+        ));
+        assert!(vmm.passthrough_hotplugged);
+        vmm.passthrough_hotplugged = false;
+
+        // The backend can ask a vhost-user server, which only stands in the way of Diff snapshots
+        vmm.vhost_user_hotplugged = true;
+
+        let SnapshotMemoryLayout {
+            page_size,
+            bitmap_encoding,
+            pages_to_copy: _,
+            pages_to_discard,
+        } = create_snapshot(&mut vmm, &vm_info, &params)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page_size, crate::arch::host_page_size());
+        assert_eq!(bitmap_encoding, BitmapEncoding::Roaring);
+        assert!(pages_to_discard.is_empty());
+        assert_ne!(snapshot_file.as_file().metadata().unwrap().len(), 0);
+
+        // It wrote no memory file for Diff snapshots to build on
+        assert!(vmm.vhost_user_hotplugged);
+        vmm.can_snapshot(SnapshotType::Diff).unwrap_err();
     }
 
     /// Restoring with `SharedMemfd` hands the handler the uffd and then the memfd, one memfd

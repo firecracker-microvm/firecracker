@@ -45,7 +45,9 @@ use crate::vmm_config::net::{
 };
 use crate::vmm_config::pmem::{PmemConfig, PmemConfigError, PmemDeviceUpdateConfig};
 use crate::vmm_config::serial::SerialConfig;
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, SnapshotType};
+use crate::vmm_config::snapshot::{
+    CreateSnapshotParams, LoadSnapshotParams, SnapshotMemoryResponse, SnapshotType,
+};
 use crate::vmm_config::vsock::{VsockConfigError, VsockDeviceConfig};
 use crate::vmm_config::{self, HotplugDeviceConfig, RateLimiterUpdate};
 
@@ -272,6 +274,8 @@ pub enum VmmData {
     VirtioMemStatus(VirtioMemStatus),
     /// The status of the virtio-balloon hinting run
     HintingStatus(HintingStatus),
+    /// The pages of guest memory that make up an `External` snapshot.
+    SnapshotMemory(SnapshotMemoryResponse),
 }
 
 fn mmds_patch_data(
@@ -1045,15 +1049,19 @@ impl RuntimeApiController {
         &mut self,
         create_params: &CreateSnapshotParams,
     ) -> Result<VmmData, VmmActionError> {
-        if create_params.snapshot_type == SnapshotType::Diff {
-            log_dev_preview_warning("Virtual machine diff snapshots", None);
+        match create_params.snapshot_type {
+            SnapshotType::Full => (),
+            SnapshotType::Diff => log_dev_preview_warning("Virtual machine diff snapshots", None),
+            SnapshotType::External => {
+                log_dev_preview_warning("Virtual machine external snapshots", None)
+            }
         }
 
         let mut locked_vmm = self.vmm.lock().unwrap();
         let vm_info = VmInfo::from(&*locked_vmm);
         let create_start = Instant::now();
 
-        create_snapshot(&mut locked_vmm, &vm_info, create_params)?;
+        let memory = create_snapshot(&mut locked_vmm, &vm_info, create_params)?;
 
         match create_params.snapshot_type {
             SnapshotType::Full => {
@@ -1076,8 +1084,21 @@ impl RuntimeApiController {
                     elapsed_time_us
                 );
             }
+            SnapshotType::External => {
+                let elapsed_time_us = update_metric_with_elapsed_time(
+                    &METRICS.latencies_us.vmm_external_create_snapshot,
+                    create_start,
+                );
+                info!(
+                    "'create external snapshot' VMM action took {} us.",
+                    elapsed_time_us
+                );
+            }
         }
-        Ok(VmmData::Empty)
+        Ok(match memory {
+            Some(memory) => VmmData::SnapshotMemory(SnapshotMemoryResponse { memory }),
+            None => VmmData::Empty,
+        })
     }
 
     /// Updates block device properties:
@@ -1381,7 +1402,7 @@ mod tests {
             CreateSnapshotParams {
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: PathBuf::new(),
-                mem_file_path: PathBuf::new(),
+                mem_file_path: Some(PathBuf::new()),
                 sync_snapshot_files: true,
             },
         )));

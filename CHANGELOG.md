@@ -77,6 +77,16 @@ and this project adheres to
   [#6537](https://github.com/firecracker-microvm/firecracker/pull/6537): Added
   support for PCI device passthrough with VFIO. See
   [Device Passthrough](docs/device-passthrough.md) for details.
+- [#6522](https://github.com/firecracker-microvm/firecracker/pull/6522): Added
+  the `External` snapshot type to `PUT /snapshot/create` (developer preview).
+  Firecracker writes the microVM state but no guest memory, and the response
+  lists the pages of guest memory that changed, for something outside
+  Firecracker to copy them, such as a `SharedMemfd` memory backend.
+  `mem_file_path` is no longer required by the API schema; it is still mandatory
+  for `Full` and `Diff` snapshots, with a different error message when it is
+  missing. Added the `latencies_us.external_create_snapshot` and
+  `latencies_us.vmm_external_create_snapshot` metrics. See
+  [Creating external snapshots](docs/snapshotting/snapshot-support.md#creating-external-snapshots).
 
 ### Changed
 

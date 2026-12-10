@@ -982,7 +982,7 @@ paths:
 
   /snapshot/create:
     put:
-      summary: Creates a full or diff snapshot. Post-boot only.
+      summary: Creates a full, diff or external snapshot. Post-boot only.
       description:
         Creates a snapshot of the microVM state. The microVM should be
         in the `Paused` state.
@@ -995,8 +995,14 @@ paths:
           schema:
             $ref: "#/definitions/SnapshotCreateParams"
       responses:
+        200:
+          description:
+            External snapshot created. The microVM state was written, and the
+            response lists the pages of guest memory that make up the snapshot.
+          schema:
+            $ref: "#/definitions/SnapshotCreateResponse"
         204:
-          description: Snapshot created
+          description: Full or diff snapshot created
         400:
           description: Snapshot cannot be created due to bad input
           schema:
@@ -2059,12 +2065,13 @@ definitions:
   SnapshotCreateParams:
     type: object
     required:
-      - mem_file_path
       - snapshot_path
     properties:
       mem_file_path:
         type: string
-        description: Path to the file that will contain the guest memory.
+        description:
+          Path to the file that will contain the guest memory. Required for
+          `Full` and `Diff` snapshots, not allowed for `External` snapshots.
       snapshot_path:
         type: string
         description: Path to the file that will contain the microVM state.
@@ -2073,15 +2080,21 @@ definitions:
         enum:
           - Full
           - Diff
+          - External
         description:
           Type of snapshot to create. It is optional and by default, a full
-          snapshot is created.
+          snapshot is created. With `External` (developer preview),
+          Firecracker writes the microVM state and no guest memory, and returns
+          which pages of guest memory changed. A `SharedMemfd` memory backend
+          can copy them out of the memfd.
       sync_snapshot_files:
         type: boolean
         default: true
         description:
           Whether the snapshot state and guest memory files are synced to
-          disk (fsync) before the request returns. Optional, defaults to true,
+          disk (fsync) before the request returns. For `External` snapshots
+          it applies to the state file, the only file they write. Optional,
+          defaults to true,
           guaranteeing durability across host crashes. Setting it to false
           returns without waiting for the writeback, making snapshot creation
           faster at the cost of durability across a host crash; the data stays
@@ -2155,6 +2168,51 @@ definitions:
           The new path of the pmem device's backing file. The file must have the
           same contents as the device's backing file when the snapshot was
           created.
+
+  SnapshotCreateResponse:
+    type: object
+    description: Response to the creation of an `External` snapshot.
+    required:
+      - memory
+    properties:
+      memory:
+        $ref: "#/definitions/SnapshotMemoryLayout"
+
+  SnapshotMemoryLayout:
+    type: object
+    description:
+      The pages of guest memory that make up an `External` snapshot, as two
+      disjoint sets of page indices. Page `i` is the `page_size` bytes at
+      offset `i * page_size` of a memory snapshot file, and of the memfd shared
+      with a memory backend. A page in neither set did not change.
+    required:
+      - page_size
+      - bitmap_encoding
+      - pages_to_copy
+      - pages_to_discard
+    properties:
+      page_size:
+        type: integer
+        description:
+          Granularity of both sets, in bytes. It is the host page size, also
+          when guest memory is backed by huge pages.
+      bitmap_encoding:
+        type: string
+        enum:
+          - roaring
+        description:
+          How `pages_to_copy` and `pages_to_discard` are serialized. `roaring`
+          is the standard base64 of a Roaring bitmap in the portable
+          serialization format.
+      pages_to_copy:
+        type: string
+        description:
+          The pages that changed. A memory backend copies them from the memfd.
+      pages_to_discard:
+        type: string
+        description:
+          The pages the guest discarded, which read as zero. Firecracker does
+          not track discarded pages yet, so this set is always empty.
 
   SnapshotLoadParams:
     type: object
