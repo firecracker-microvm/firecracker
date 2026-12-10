@@ -6,7 +6,7 @@
 // found in the THIRD-PARTY file.
 
 use std::collections::HashSet;
-use std::fmt::{Debug, Write};
+use std::fmt::Debug;
 use std::mem::offset_of;
 use std::sync::Arc;
 
@@ -599,18 +599,7 @@ impl Debug for VcpuState {
         writeln!(f, "kvm_mp_state: {:#x}", self.mp_state.mp_state)?;
         writeln!(f, "mpidr: {:#x}", self.mpidr)?;
         for reg in self.regs.iter() {
-            writeln!(
-                f,
-                "{:#x} 0x{}",
-                reg.id,
-                reg.as_slice()
-                    .iter()
-                    .rev()
-                    .fold(String::new(), |mut output, b| {
-                        let _ = write!(output, "{b:x}");
-                        output
-                    })
-            )?;
+            writeln!(f, "{:#x} {}", reg.id, reg.value_str())?;
         }
         Ok(())
     }
@@ -1086,5 +1075,23 @@ pub(crate) mod tests {
         std::mem::forget(vcpu);
 
         assert!(matches!(res, Err(VcpuArchError::SetMp(_))), "{:?}", res);
+    }
+
+    #[test]
+    fn test_vcpu_state_debug() {
+        let mut state = VcpuState {
+            mpidr: 0x8000_0000,
+            ..Default::default()
+        };
+        // Bytes below 0x10 make sure that each byte is printed as two digits.
+        state.regs.push(Aarch64RegisterRef::new(
+            KVM_REG_ARM_PTIMER_CNT,
+            &0x0000_0000_3a0b_c45a_u64.to_le_bytes(),
+        ));
+
+        assert_eq!(
+            format!("{state:?}"),
+            "kvm_mp_state: 0x0\nmpidr: 0x80000000\n0x603000000013df01 0x000000003a0bc45a\n"
+        );
     }
 }

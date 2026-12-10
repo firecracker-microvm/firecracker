@@ -343,6 +343,12 @@ and this project adheres to
   microVM kept running. On a Nitro Sandbox, which cannot be paused, this froze
   console and exit handling until a resume request.
 
+- [#6540](https://github.com/firecracker-microvm/firecracker/pull/6540): Fixed
+  `snapshot-editor info-vmstate vcpu-states` printing wrong register values on
+  aarch64. A byte below `0x10` was printed as one hex digit instead of two, so
+  the digits of a value did not line up. Values are now printed at the full
+  width of the register.
+
 ## [1.18.0]
 
 ### Added
