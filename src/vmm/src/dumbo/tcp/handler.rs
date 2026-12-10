@@ -16,8 +16,11 @@ use micro_http::{Request, Response};
 use crate::dumbo::pdu::bytes::NetworkBytes;
 use crate::dumbo::pdu::ipv4::{IPv4Packet, Ipv4Error as IPv4PacketError, PROTOCOL_TCP};
 use crate::dumbo::pdu::tcp::{Flags as TcpFlags, TcpError as TcpSegmentError, TcpSegment};
+use std::sync::Arc;
+
 use crate::dumbo::tcp::endpoint::Endpoint;
 use crate::dumbo::tcp::{NextSegmentStatus, RstConfig};
+use crate::mmds::metrics::MmdsMetrics;
 
 /// Describes events which may occur when the handler receives packets.
 #[derive(Debug, PartialEq, Eq)]
@@ -138,6 +141,7 @@ pub struct TcpIPv4Handler {
     rst_queue: Vec<(ConnectionTuple, RstConfig)>,
     // Maximum size of the RST queue.
     max_pending_resets: NonZeroUsize,
+    mmds_metrics: Arc<MmdsMetrics>,
 }
 
 // Only used locally, in the receive_packet method, to differentiate between different outcomes
@@ -162,6 +166,7 @@ impl TcpIPv4Handler {
         local_port: u16,
         max_connections: NonZeroUsize,
         max_pending_resets: NonZeroUsize,
+        mmds_metrics: Arc<MmdsMetrics>,
     ) -> Self {
         TcpIPv4Handler {
             local_ipv4_addr,
@@ -172,6 +177,7 @@ impl TcpIPv4Handler {
             next_timeout: None,
             rst_queue: Vec::with_capacity(max_pending_resets.get()),
             max_pending_resets,
+            mmds_metrics,
         }
     }
 
@@ -249,7 +255,7 @@ impl TcpIPv4Handler {
                 Ok(RecvEvent::Nothing)
             }
             RecvSegmentOutcome::NewConnection => {
-                let endpoint = match Endpoint::new_with_defaults(&segment) {
+                let endpoint = match Endpoint::new_with_defaults(&segment, &self.mmds_metrics) {
                     Ok(endpoint) => endpoint,
                     Err(_) => return Ok(RecvEvent::FailedNewConnection),
                 };
@@ -584,11 +590,13 @@ mod tests {
         let max_connections = 2;
         let max_pending_resets = 2;
 
+        let mmds_metrics = crate::mmds::metrics::register();
         let mut h = TcpIPv4Handler::new(
             local_addr,
             local_port,
             NonZeroUsize::new(max_connections).unwrap(),
             NonZeroUsize::new(max_pending_resets).unwrap(),
+            mmds_metrics,
         );
 
         // We start with a wrong destination address and destination port to check those error
@@ -834,11 +842,13 @@ mod tests {
         let remote_addr = Ipv4Addr::new(10, 0, 0, 1);
         let remote_port = 1012;
 
+        let mmds_metrics = crate::mmds::metrics::register();
         let mut h = TcpIPv4Handler::new(
             local_addr,
             local_port,
             NonZeroUsize::new(1).unwrap(),
             NonZeroUsize::new(1).unwrap(),
+            mmds_metrics,
         );
 
         let mut buf = [0u8; 100];
