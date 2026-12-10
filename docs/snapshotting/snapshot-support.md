@@ -173,6 +173,14 @@ the feature can be combined with guest_memfd support in Firecracker.
   This is to guarantee that the vCPU will continue receiving TSC interrupts
   after restoring from the snapshot even if an interrupt is lost when taking a
   snapshot.
+- On x86_64, if a [custom CPU template](../cpu_templates/cpu-templates.md) sets
+  VMX or SVM in the guest CPUID and the host's KVM has nested virtualization
+  enabled, the snapshot includes the vCPU's nested virtualization state, so a
+  guest running nested guests keeps running them after restoring from the
+  snapshot. The host's KVM must have nested virtualization enabled to restore
+  such a snapshot. We recommend against enabling nested virtualization for
+  guests; see
+  [Nested virtualization](../prod-host-setup.md#nested-virtualization).
 
 ## Snapshot versioning
 
