@@ -917,13 +917,18 @@ cmd_setup_kvm() {
 # so enclave tests can attach their devices. No-op when the sysfs knob is
 # absent (i.e. not an NE host / older driver).
 #
-# pcie_slots is an aggregate target and the donations backing it are spread
-# round-robin across the parent's memory nodes, but slots are accounted per
-# host NUMA node and our enclaves all land on one. A flat target therefore
-# leaves that node only a fraction of it, so scale with the node count to
-# keep its share at what a single-node host gets.
+# pcie_slots is one aggregate target: the memory donations backing it are
+# spread evenly across the parent's memory nodes, but slots are spent per
+# node and our enclaves all land on one. That node only gets a 1/nodes share
+# of what we write, so scale the target with the node count.
+#
+# 192 per node covers the worst burst on the shared 48xl CI hosts: several
+# agents (6 at the time of writing) each run pytest with -n 32, and every
+# worker of every agent can hold an enclave at once, 6 * 32 = 192. Slots are
+# cheap: 128 MiB of donated memory buys 8 of them, under 10 GiB for 3 nodes.
 setup_nitro_enclaves() {
-    local pcie_slots=/sys/devices/virtual/misc/nitro_enclaves/pcie_slots
+    local ne_sysfs=/sys/devices/virtual/misc/nitro_enclaves
+    local pcie_slots=$ne_sysfs/pcie_slots
     if [[ -e $pcie_slots ]]; then
         # Only nodes with memory: that is what the driver round-robins over.
         local nodes
@@ -932,9 +937,30 @@ setup_nitro_enclaves() {
                 [[ -s $n/meminfo ]] && echo "$n"
             done | wc -l)
         [[ $nodes -ge 1 ]] || nodes=1
-        local target=$((4 + 64 * nodes))
-        say "Setting NE pcie_slots to $target ($nodes memory node(s))"
-        echo "$target" | sudo tee $pcie_slots &> /dev/null
+        local target=$((4 + 192 * nodes))
+        # A write above pcie_slots_total fails with EINVAL. The budget grows
+        # from 4 in chunks of 8, so clamp to the highest chunk-reachable
+        # value under the total: that is valid whether the driver caps or
+        # rejects a value it cannot reach exactly.
+        local total
+        total=$(cat $ne_sysfs/pcie_slots_total 2>/dev/null)
+        if [[ -n $total && $target -gt $total ]]; then
+            target=$((4 + 8 * ((total - 4) / 8)))
+            say "NE pcie_slots target clamped to $target (pcie_slots_total: $total)"
+        fi
+        # The budget only grows: writing a lower value fails with EINVAL, and
+        # another agent may already have raised it, so skip the write then.
+        if [[ $(cat $pcie_slots 2>/dev/null) -ge $target ]]; then
+            say "NE pcie_slots already at or above $target"
+        else
+            say "Setting NE pcie_slots to $target ($nodes memory node(s))"
+            # A failed write (a racing EINVAL, or ENOMEM in the memory pool)
+            # leaves the budget where it was; warn, so that later enclave
+            # start failures can be traced back here.
+            echo "$target" | sudo tee $pcie_slots > /dev/null ||
+                say_warn "Failed to set NE pcie_slots to $target," \
+                    "budget stays at $(cat $pcie_slots 2>/dev/null || echo unknown)"
+        fi
     fi
 }
 
