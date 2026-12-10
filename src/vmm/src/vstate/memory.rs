@@ -412,6 +412,10 @@ pub struct GuestRegionMmapExt {
     slot_size: usize,
     /// a bitvec indicating whether slot `i` is plugged into KVM (1) or not (0)
     pub plugged: Mutex<BitVec>,
+    /// the madvise advice to give memory that `discard_range` maps anonymously. Only a restore
+    /// from a snapshot file does that, and `from_state` builds its regions, so the other
+    /// constructors leave it at `MADV_NORMAL`.
+    madvise_flags: libc::c_int,
 }
 
 /// A guest memory slot, which is a slice of a guest memory region
@@ -543,6 +547,7 @@ impl GuestRegionMmapExt {
             slot_from: slot,
             slot_size,
             plugged: Mutex::new(BitVec::repeat(true, 1)),
+            madvise_flags: libc::MADV_NORMAL,
         }
     }
 
@@ -564,6 +569,7 @@ impl GuestRegionMmapExt {
             slot_from,
             slot_size,
             plugged: Mutex::new(BitVec::repeat(false, slot_cnt)),
+            madvise_flags: libc::MADV_NORMAL,
         }
     }
 
@@ -571,6 +577,7 @@ impl GuestRegionMmapExt {
         region: GuestRegionMmap,
         state: &GuestMemoryRegionState,
         slot_from: u32,
+        madvise_flags: libc::c_int,
     ) -> Result<Self, MemoryError> {
         let slot_cnt = state.plugged.len();
         let region_len = u64_to_usize(region.len());
@@ -590,6 +597,7 @@ impl GuestRegionMmapExt {
             region_type: state.region_type,
             slot_from,
             plugged: Mutex::new(BitVec::from_iter(state.plugged.iter())),
+            madvise_flags,
         })
     }
 
@@ -811,10 +819,8 @@ impl GuestRegionMmapExt {
         // it's zeroed.
         // Keep MAP_NORESERVE to match the flags the region was created with (see `create`).
         // Without it the replacement is subject to overcommit accounting and can fail with
-        // ENOMEM, by which point MAP_FIXED has already unmapped the range.
-        // TODO: this does not re-apply the region's madvise flags, so it would drop the
-        // MADV_HUGEPAGE hint on a THP + file-restore VM. That combination is unsupported
-        // today; revisit if it becomes supported.
+        // ENOMEM, by which point MAP_FIXED has already unmapped the range. The new mapping
+        // doesn't inherit the region's madvise advice, so that is given again.
         //
         // Map each intersecting slot directly to its final protection: fully unplugged
         // slots get PROT_NONE, plugged (or mixed) slots stay PROT_READ | PROT_WRITE. This
@@ -857,6 +863,17 @@ impl GuestRegionMmapExt {
             if ret == libc::MAP_FAILED {
                 panic!(
                     "discard_range: mmap failed: {:?}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            if self.madvise_flags == libc::MADV_NORMAL {
+                continue;
+            }
+            // SAFETY: the range was mapped just above. Unplugged slots stay PROT_NONE.
+            if unsafe { libc::madvise(ret, u64_to_usize(end - start), self.madvise_flags) } != 0 {
+                // The range reads as zeros either way, only the hint is lost.
+                error!(
+                    "discard_range: madvise failed: {:?}",
                     std::io::Error::last_os_error()
                 );
             }
@@ -1758,6 +1775,46 @@ mod tests {
     }
 
     #[test]
+    fn test_discard_range_keeps_thp_advice_after_file_restore() {
+        const MIB: usize = 1 << 20;
+        // An 8 MiB region over a file with data in its first 2 MiB, so a Transparent restore
+        // maps [2, 8) MiB anonymously, advised for huge pages.
+        let size = 8 * MIB;
+        let file = TempFile::new().unwrap().into_file();
+        file.set_len(size as u64).unwrap();
+        file.write_all_at(&vec![0x42u8; 2 * MIB], 0).unwrap();
+        let mut guest_regions = snapshot_file(
+            file,
+            &[(GuestAddress(0), size)],
+            false,
+            HugePageConfig::Transparent,
+        )
+        .unwrap();
+        let state = GuestMemoryRegionState {
+            base_address: 0,
+            size,
+            region_type: GuestRegionType::Dram,
+            plugged: vec![true],
+        };
+        let region = GuestRegionMmapExt::from_state(
+            guest_regions.pop().unwrap(),
+            &state,
+            0,
+            HugePageConfig::Transparent.madvise_flags(),
+        )
+        .unwrap();
+        let base = region.as_ptr() as u64;
+        let before = mappings_in(base, base + size as u64).len();
+
+        // Discarding inside the anonymous run maps that range anonymously again. With the
+        // advice given back it merges into its neighbours, without it the run is split in three.
+        region
+            .discard_range(MemoryRegionAddress((4 * MIB) as u64), MIB)
+            .unwrap();
+        assert_eq!(mappings_in(base, base + size as u64).len(), before);
+    }
+
+    #[test]
     fn test_aligned_hole_runs_skips_short_holes() {
         const MIB: usize = 1 << 20;
         let page_size = host_page_size();
@@ -2472,8 +2529,13 @@ mod tests {
             region_type: GuestRegionType::Hotpluggable,
             plugged: vec![true, true, true],
         };
-        let region =
-            GuestRegionMmapExt::from_state(region.into_iter().next().unwrap(), &state, 0).unwrap();
+        let region = GuestRegionMmapExt::from_state(
+            region.into_iter().next().unwrap(),
+            &state,
+            0,
+            libc::MADV_NORMAL,
+        )
+        .unwrap();
         let guest_memory = GuestMemoryMmap::from_regions(vec![region]).unwrap();
 
         let mut dirty_bitmap = guest_memory.take_dirty();
@@ -3004,6 +3066,7 @@ mod tests {
                     mmap_regions.into_iter().next().unwrap(),
                     &state,
                     slot_from,
+                    libc::MADV_NORMAL,
                 )
                 .unwrap();
 
@@ -3213,7 +3276,7 @@ mod tests {
             plugged: vec![true, true, false, true],
         };
 
-        let ext = GuestRegionMmapExt::from_state(region, &state, 0).unwrap();
+        let ext = GuestRegionMmapExt::from_state(region, &state, 0, libc::MADV_NORMAL).unwrap();
 
         // Slot 0 (offset 0..0x1000): plugged
         ext.check_range_plugged(MemoryRegionAddress(0), 0x100)

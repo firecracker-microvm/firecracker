@@ -569,8 +569,12 @@ pub fn build_microvm_from_snapshot(
     // Build custom CPU config if a custom template is provided.
     let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
 
-    vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
-        .map_err(StartMicrovmError::KvmVm)?;
+    vm.restore_memory_regions(
+        guest_memory,
+        &microvm_state.vm_state.memory,
+        vm_resources.machine_config.huge_pages,
+    )
+    .map_err(StartMicrovmError::KvmVm)?;
     vm.set_uffd(uffd);
 
     let kvm_vm = Arc::new(vm);

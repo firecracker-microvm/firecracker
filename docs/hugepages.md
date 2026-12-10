@@ -98,6 +98,9 @@ it. A few things follow from that:
   the file never reaches the guest. Firecracker writing a snapshot of the same
   microVM there (a Full snapshot to the same path, or a Diff merged in place) is
   fine, as it writes the guest's own content.
+- A whole 2MB block the guest gives back through the balloon device is backed
+  by a huge page again as soon as the guest reuses a page of it, as on a booted
+  microVM.
 - A Full snapshot of the restored microVM writes the zeros back as data, so the
   next restore from it is dense again, and a Diff snapshot without dirty page
   tracking counts a whole 2MB block once one page in it has been touched.
