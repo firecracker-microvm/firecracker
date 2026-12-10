@@ -50,3 +50,7 @@ strip = "none"
 
 [profile.bench]
 strip = "debuginfo"
+
+[patch.crates-io]
+linux-loader = { git = "https://github.com/RyanJHamby/rust-vmm", branch = "linux-loader-pvh-reloc" }
+vm-memory = { git = "https://github.com/RyanJHamby/rust-vmm", branch = "linux-loader-pvh-reloc" }
