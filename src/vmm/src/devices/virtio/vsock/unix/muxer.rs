@@ -317,6 +317,13 @@ impl VsockBackend for VsockMuxer {
             .map_err(VsockError::VsockUdsBackend)
     }
 
+    fn reset_connections(&mut self) {
+        let keys: Vec<ConnMapKey> = self.conn_map.keys().copied().collect();
+        for key in keys {
+            self.kill_connection(key);
+        }
+    }
+
     fn reset(&mut self) {
         // Remove all connections and their epoll listeners.
         let keys: Vec<ConnMapKey> = self.conn_map.keys().copied().collect();
@@ -1383,6 +1390,30 @@ mod tests {
 
         let buf = test_utils::read_packet_data(&ctx.tx_pkt, 4);
         assert_eq!(&buf, &data);
+    }
+
+    #[test]
+    fn test_reset_connections_with_pending_data() {
+        let mut ctx = MuxerTestContext::new("reset_connections");
+        let (_idle, idle_port) = ctx.local_connect(1025);
+        let (mut writer, writer_port) = ctx.local_connect(1026);
+        writer.write_all(b"pending").unwrap();
+        ctx.notify_muxer();
+        assert!(ctx.muxer.has_pending_rx());
+
+        ctx.muxer.reset_connections();
+        let mut expected_ports = HashSet::from([idle_port, writer_port]);
+        for _ in 0..2 {
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+            assert!(expected_ports.remove(&ctx.rx_pkt.hdr.src_port()));
+        }
+        assert!(ctx.muxer.conn_map.is_empty());
+        assert!(matches!(
+            ctx.muxer
+                .recv_pkt(&ctx._vsock_test_ctx.mem, &mut ctx.rx_pkt),
+            Err(VsockError::NoData)
+        ));
     }
 
     #[test]

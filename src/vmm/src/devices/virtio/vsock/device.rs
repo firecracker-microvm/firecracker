@@ -171,8 +171,11 @@ where
         if self.pending_event_ack {
             return Ok(false);
         }
+        self.fill_rx_queue()
+    }
 
-        // This is safe since we checked in the event handler that the device is activated.
+    fn fill_rx_queue(&mut self) -> Result<bool, InvalidAvailIdx> {
+        // Both the event handlers and prepare_save check that the device is activated.
         let mem = &self.device_state.active_state().unwrap().mem;
 
         let queue = &mut self.queues[RXQ_INDEX];
@@ -183,10 +186,15 @@ where
             let used_len = match self.rx_packet.parse(mem, head) {
                 Ok(()) => match self.backend.recv_pkt(mem, &mut self.rx_packet) {
                     Ok(()) => match self.rx_packet.commit_hdr(mem) {
-                        // This addition cannot overflow, because packet length
-                        // is previously validated against `MAX_PKT_BUF_SIZE`
-                        // bound as part of `commit_hdr()`.
-                        Ok(()) => VSOCK_PKT_HDR_SIZE + self.rx_packet.hdr.len(),
+                        Ok(()) => {
+                            debug_assert!(
+                                !self.pending_event_ack
+                                    || self.rx_packet.hdr.op() == defs::uapi::VSOCK_OP_RST,
+                                "only connection resets may bypass the transport reset ack"
+                            );
+                            // commit_hdr() checked the length against MAX_PKT_BUF_SIZE.
+                            VSOCK_PKT_HDR_SIZE + self.rx_packet.hdr.len()
+                        }
                         Err(err) => {
                             warn!(
                                 "vsock: Error writing packet header to guest memory: \
@@ -444,25 +452,25 @@ where
 
     fn kick(&mut self) {
         if self.is_activated() {
-            // Vsock has a complicated protocol that isn't resilient to any packet loss,
-            // so for Vsock we don't support connection persistence through snapshot. Any
-            // in-flight packets or events are simply lost and Vsock is restored 'empty'.
-            //
             // A set `pending_event_ack` means a `TRANSPORT_RESET_EVENT` sits in the
             // event queue's used ring, not yet acknowledged by the guest: we are
             // resuming either the VM a snapshot was just taken from, or a VM restored
             // from a snapshot (the flag is part of the persisted device state). Signal
-            // the event queue so the guest processes the event. (We signal it
-            // host->guest rather than writing its eventfd, which would invoke the
-            // guest's reset-ack path and clear `pending_event_ack` prematurely.)
+            // the event queue for that reset and the RX queue for any per-connection
+            // RSTs already in guest memory. Writing the event queue's eventfd would
+            // invoke the guest's reset-ack path and clear the gate prematurely.
             //
             // On a bare pause/resume no reset event was published, so there is nothing
             // to signal and the flag must stay clear: arming it here would gate
             // `process_rx` on an acknowledgment the guest can never send, hanging all
             // subsequent host-initiated connections.
             if self.pending_event_ack {
-                info!("[{}] signaling event queue", self.label());
-                self.signal_used_queue(EVQ_INDEX).unwrap();
+                info!("[{}] signaling event and RX queues", self.label());
+                self.signal_used_queues(&[
+                    EVQ_INDEX.try_into().unwrap(),
+                    RXQ_INDEX.try_into().unwrap(),
+                ])
+                .unwrap();
             }
 
             // Replay the TX queue notification, like the default `VirtioDevice::kick`
@@ -486,9 +494,22 @@ where
     }
 
     fn prepare_save(&mut self) {
-        // Send Transport event to reset connections if device
-        // is activated.
         if self.is_activated() {
+            // A guest may consume a queued RESPONSE after the transport reset skipped its
+            // still-connecting socket. Append an RST on the same RX ring, behind the response.
+            self.backend.reset_connections();
+            // Bypass even an earlier snapshot's pending_event_ack. Each killed connection
+            // yields RST before other pending operations and is then removed. The muxer's
+            // only other RX entries are standalone RSTs.
+            if self.backend.has_pending_rx() {
+                match self.fill_rx_queue() {
+                    Ok(true) => self.signal_used_queue(RXQ_INDEX).unwrap_or_else(|err| {
+                        error!("Failed to signal the vsock RX queue: {err:?}");
+                    }),
+                    Ok(false) => {}
+                    Err(err) => error!("Failed to queue vsock connection resets: {err:?}"),
+                }
+            }
             self.send_transport_reset_event().unwrap_or_else(|err| {
                 error!("Failed to send reset transport event: {:?}", err);
             });
