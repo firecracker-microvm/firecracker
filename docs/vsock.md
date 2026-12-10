@@ -120,7 +120,7 @@ Client B initiates connection to Server B in [figure below](#vsock-connections):
 The channel is established between the sockets obtained at steps 4 (host) and 3
 (guest).
 
-![Vsock Connections](images/vsock-connections.png?raw=true "Vsock Connections")
+![Vsock Connections](images/vsock-connections.png "Vsock Connections")
 
 ## Setting up the virtio-vsock device
 

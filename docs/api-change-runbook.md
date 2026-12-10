@@ -69,7 +69,7 @@ point of view.
 > a backwards compatible manner; PATCH version when you make backwards
 > compatible bug fixes.
 
-![Flowchart for changing the Firecracker API](images/api_change_flowchart.png?raw=true "Flowchart for changing the Firecracker API")
+![Flowchart for changing the Firecracker API](images/api_change_flowchart.png "Flowchart for changing the Firecracker API")
 
 *All deprecated endpoints are supported until at least the next major version
 release, where they may be _removed_.*
