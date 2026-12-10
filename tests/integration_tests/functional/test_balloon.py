@@ -136,8 +136,10 @@ def test_inflate_reduces_free(uvm):
     # Get the free memory before ballooning.
     available_mem_deflated = meminfo.get().mem_free.kib()
 
-    # Inflate 64 MB == 16384 page balloon.
+    # Inflate 64 MB == 16384 page balloon. PATCH only sets the target, so
+    # wait until the guest has actually filled the balloon.
     test_microvm.api.balloon.patch(amount_mib=64)
+    wait_for_balloon_actual(test_microvm, 64)
     # This call will internally wait for rss to become stable.
     _ = get_stable_rss_mem(test_microvm)
 
@@ -471,8 +473,11 @@ def test_balloon_snapshot(uvm, microvm_factory):
     # Check memory usage.
     first_reading = get_stable_rss_mem(vm)
 
-    # Now inflate the balloon with 20MB of pages.
+    # Now inflate the balloon with 20MB of pages. PATCH only sets a target
+    # that the guest then fills asynchronously, and an idle VM's RSS looks
+    # "stable" even before the inflation starts, so wait for the fill first.
     vm.api.balloon.patch(amount_mib=20)
+    wait_for_balloon_actual(vm, 20)
 
     # Check memory usage again.
     second_reading = get_stable_rss_mem(vm)
@@ -503,8 +508,10 @@ def test_balloon_snapshot(uvm, microvm_factory):
 
     assert fourth_reading > third_reading
 
-    # Inflate the balloon with another 20MB of pages.
+    # Inflate the balloon with another 20MB of pages and wait for the fill
+    # (see the first inflation above).
     microvm.api.balloon.patch(amount_mib=40)
+    wait_for_balloon_actual(microvm, 40)
 
     fifth_reading = get_stable_rss_mem(microvm)
 
@@ -631,8 +638,10 @@ def test_memory_scrub(uvm, method):
     make_guest_dirty_memory(microvm.ssh, amount_mib=60)
 
     if method == "traditional":
-        # Now inflate the balloon with 60MB of pages.
+        # Now inflate the balloon with 60MB of pages. PATCH only sets the
+        # target, so wait until the guest has actually filled the balloon.
         microvm.api.balloon.patch(amount_mib=60)
+        wait_for_balloon_actual(microvm, 60)
     elif method == "hinting":
         time.sleep(1)
         microvm.api.balloon_hinting_start.patch()
@@ -640,13 +649,14 @@ def test_memory_scrub(uvm, method):
         # Reporting can take up to 2 seconds to complete
         time.sleep(2)
 
-    # Wait for the inflate to complete.
+    # Wait for the RSS to settle after the inflate, hinting, or reporting.
     _ = get_stable_rss_mem(microvm)
 
     if method == "traditional":
-        # Deflate the balloon completely.
+        # Deflate the balloon completely and wait for the guest to empty it.
         microvm.api.balloon.patch(amount_mib=0)
-        # Wait for the deflate to complete.
+        wait_for_balloon_actual(microvm, 0)
+        # Wait for the RSS to settle after the deflate.
         _ = get_stable_rss_mem(microvm)
 
     microvm.ssh.check_output("/usr/local/bin/readmem {} {}".format(60, 1))
