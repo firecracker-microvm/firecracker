@@ -17,7 +17,6 @@ pub mod vcpu;
 pub mod vm;
 
 use std::fmt::Debug;
-use std::fs::File;
 
 use linux_loader::loader::pe::PE as Loader;
 use linux_loader::loader::{Cmdline, KernelLoader};
@@ -30,6 +29,7 @@ use crate::cpu_config::templates::CustomCpuTemplate;
 use crate::initrd::InitrdConfig;
 use crate::logger::warn;
 use crate::utils::{Version, u64_to_usize, usize_to_u64};
+use crate::vmm_config::boot_source::BootConfig;
 use crate::vstate::memory::{
     Address, Bytes, GuestAddress, GuestMemoryMmap, GuestRegionType, MemoryError,
 };
@@ -262,12 +262,13 @@ fn get_fdt_addr(mem: &GuestMemoryMmap) -> u64 {
 
 /// Load linux kernel into guest memory.
 pub fn load_kernel(
-    kernel: &File,
+    boot_config: &BootConfig,
     guest_memory: &GuestMemoryMmap,
 ) -> Result<EntryPoint, ConfigurationError> {
     // Need to clone the File because reading from it
     // mutates it.
-    let mut kernel_file = kernel
+    let mut kernel_file = boot_config
+        .kernel_file
         .try_clone()
         .map_err(|_| ConfigurationError::KernelFile)?;
 

@@ -1291,6 +1291,14 @@ definitions:
       kernel_image_path:
         type: string
         description: Host level path to the kernel image used to boot the guest
+      physical_kaslr:
+        type: boolean
+        default: false
+        description:
+          Load the guest kernel at a random guest physical address (physical KASLR).
+          Only supported on x86_64, for uncompressed (vmlinux) kernels with a PVH
+          entry point that supports relocation (Linux 6.12 or later built with
+          CONFIG_PVH=y). Booting fails if the kernel does not support it.
 
   CpuTemplate:
     type: string
