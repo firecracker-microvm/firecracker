@@ -92,6 +92,9 @@ pub const SYSTEM_MEM_START: u64 = 0x9fc00;
 /// ACPI features (new tables and/or devices).
 pub const SYSTEM_MEM_SIZE: u64 = RSDP_ADDR - SYSTEM_MEM_START;
 
+/// First address past the memory region for system data.
+pub const SYSTEM_MEM_END: u64 = SYSTEM_MEM_START + SYSTEM_MEM_SIZE;
+
 /// First address that cannot be addressed using 32 bit anymore.
 pub const FIRST_ADDR_PAST_32BITS: u64 = 1 << 32;
 
@@ -117,6 +120,8 @@ pub const BOOT_DEVICE_MEM_START: u64 = MMIO32_MEM_START;
 pub const MEM_32BIT_DEVICES_START: u64 = BOOT_DEVICE_MEM_START + MMIO_LEN;
 /// Size of memory region for device MMIO 32-bit accesses
 pub const MEM_32BIT_DEVICES_SIZE: u64 = PCI_MMCONFIG_START - MEM_32BIT_DEVICES_START;
+/// First address past the memory region for device MMIO 32-bit accesses
+pub const MEM_32BIT_DEVICES_END: u64 = MEM_32BIT_DEVICES_START + MEM_32BIT_DEVICES_SIZE;
 
 // 64-bits region for MMIO accesses
 /// The start of the memory area reserved for MMIO 64-bit accesses.
@@ -133,3 +138,5 @@ pub const MEM_64BIT_DEVICES_SIZE: u64 = MMIO64_MEM_SIZE;
 pub const FIRST_ADDR_PAST_64BITS_MMIO: u64 = MMIO64_MEM_START + MMIO64_MEM_SIZE;
 /// Size of the memory past 64-bit MMIO gap
 pub const PAST_64BITS_MMIO_SIZE: u64 = 512 << 30;
+/// First address past the memory region after the 64-bit MMIO gap
+pub const PAST_64BITS_MMIO_END: u64 = FIRST_ADDR_PAST_64BITS_MMIO + PAST_64BITS_MMIO_SIZE;

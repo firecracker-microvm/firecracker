@@ -137,6 +137,32 @@ pub struct DeviceStates<Tr> {
     pub memory_device: Option<VirtioDeviceState<VirtioMemState, Tr>>,
 }
 
+impl<Tr> DeviceStates<Tr> {
+    /// Iterates over the transport states of all devices present.
+    pub fn transport_states(&self) -> impl Iterator<Item = &Tr> {
+        // Destructure so that a new device kind becomes a compile error here.
+        let DeviceStates {
+            block_devices,
+            net_devices,
+            vsock_device,
+            balloon_device,
+            mmds: _,
+            entropy_device,
+            pmem_devices,
+            memory_device,
+        } = self;
+        block_devices
+            .iter()
+            .map(|device| &device.transport_state)
+            .chain(net_devices.iter().map(|device| &device.transport_state))
+            .chain(vsock_device.iter().map(|device| &device.transport_state))
+            .chain(balloon_device.iter().map(|device| &device.transport_state))
+            .chain(entropy_device.iter().map(|device| &device.transport_state))
+            .chain(pmem_devices.iter().map(|device| &device.transport_state))
+            .chain(memory_device.iter().map(|device| &device.transport_state))
+    }
+}
+
 impl<Tr> Default for DeviceStates<Tr> {
     fn default() -> Self {
         Self {
@@ -196,8 +222,10 @@ impl fmt::Debug for MMIODevManagerConstructorArgs<'_> {
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct ACPIDeviceManagerState {
-    vmgenid: VMGenIDState,
-    vmclock: VmClockState,
+    /// State of the VMGenID device.
+    pub vmgenid: VMGenIDState,
+    /// State of the VMClock device.
+    pub vmclock: VmClockState,
 }
 
 /// Holds the states of the non-virtio (platform) devices connected over the MMIO transport.
