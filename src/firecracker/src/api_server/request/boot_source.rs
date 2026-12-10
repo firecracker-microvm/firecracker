@@ -28,12 +28,31 @@ mod tests {
         let body = r#"{
             "kernel_image_path": "/foo/bar",
             "initrd_path": "/bar/foo",
-            "boot_args": "foobar"
+            "boot_args": "foobar",
+            "physical_kaslr": true
         }"#;
         let same_body = BootSourceConfig {
             kernel_image_path: String::from("/foo/bar"),
             initrd_path: Some(String::from("/bar/foo")),
             boot_args: Some(String::from("foobar")),
+            physical_kaslr: true,
+        };
+        let parsed_req = parse_put_boot_source(&Body::new(body)).unwrap();
+
+        assert_eq!(
+            parsed_req,
+            ParsedRequest::new_sync(VmmAction::ConfigureBootSource(same_body))
+        );
+
+        // `physical_kaslr` is optional and defaults to `false`.
+        let body = r#"{
+            "kernel_image_path": "/foo/bar"
+        }"#;
+        let same_body = BootSourceConfig {
+            kernel_image_path: String::from("/foo/bar"),
+            initrd_path: None,
+            boot_args: None,
+            physical_kaslr: false,
         };
         let parsed_req = parse_put_boot_source(&Body::new(body)).unwrap();
 
