@@ -23,8 +23,9 @@ use crate::dumbo::pdu::ipv4::{
 use crate::dumbo::pdu::tcp::TcpError as TcpSegmentError;
 use crate::dumbo::tcp::NextSegmentStatus;
 use crate::dumbo::tcp::handler::{RecvEvent, TcpIPv4Handler, WriteEvent, WriteNextError};
-use crate::logger::{IncMetric, METRICS};
+use crate::logger::IncMetric;
 use crate::mmds::data_store::Mmds;
+use crate::mmds::metrics::MmdsMetrics;
 use crate::utils::net::mac::MacAddr;
 
 const DEFAULT_MAC_ADDR: &str = "06:01:23:45:67:01";
@@ -71,6 +72,8 @@ pub struct MmdsNetworkStack {
     pub(crate) tcp_handler: TcpIPv4Handler,
     // Data store reference shared across all MmdsNetworkStack instances.
     pub mmds: Arc<Mutex<Mmds>>,
+    /// Metrics for this MMDS instance.
+    pub(crate) metrics: Arc<MmdsMetrics>,
 }
 
 impl MmdsNetworkStack {
@@ -80,6 +83,7 @@ impl MmdsNetworkStack {
         tcp_port: u16,
         mmds: Arc<Mutex<Mmds>>,
     ) -> Self {
+        let metrics = Arc::clone(&mmds.lock().expect("Poisoned lock").metrics);
         MmdsNetworkStack {
             remote_mac_addr: mac_addr,
             mac_addr,
@@ -90,8 +94,10 @@ impl MmdsNetworkStack {
                 tcp_port,
                 NonZeroUsize::new(DEFAULT_MAX_CONNECTIONS).unwrap(),
                 NonZeroUsize::new(DEFAULT_MAX_PENDING_RESETS).unwrap(),
+                Arc::clone(&metrics),
             ),
             mmds,
+            metrics,
         }
     }
 
@@ -148,7 +154,7 @@ impl MmdsNetworkStack {
                 _ => (),
             }
         } else {
-            METRICS.mmds.rx_bad_eth.inc();
+            self.metrics.rx_bad_eth.inc();
         }
 
         false
@@ -180,26 +186,26 @@ impl MmdsNetworkStack {
                     super::convert_to_response(mmds_instance, request)
                 }) {
                     Ok(event) => {
-                        METRICS.mmds.rx_count.inc();
+                        self.metrics.rx_count.inc();
                         match event {
                             RecvEvent::NewConnectionSuccessful => {
-                                METRICS.mmds.connections_created.inc()
+                                self.metrics.connections_created.inc()
                             }
                             RecvEvent::NewConnectionReplacing => {
-                                METRICS.mmds.connections_created.inc();
-                                METRICS.mmds.connections_destroyed.inc();
+                                self.metrics.connections_created.inc();
+                                self.metrics.connections_destroyed.inc();
                             }
                             RecvEvent::EndpointDone => {
-                                METRICS.mmds.connections_destroyed.inc();
+                                self.metrics.connections_destroyed.inc();
                             }
                             _ => (),
                         }
                     }
-                    Err(_) => METRICS.mmds.rx_accepted_err.inc(),
+                    Err(_) => self.metrics.rx_accepted_err.inc(),
                 }
             } else {
                 // A non-TCP IPv4 packet heading towards the MMDS; we consider it unusual.
-                METRICS.mmds.rx_accepted_unusual.inc();
+                self.metrics.rx_accepted_unusual.inc();
             }
             return true;
         }
@@ -216,12 +222,12 @@ impl MmdsNetworkStack {
         if self.pending_arp_reply_dest.is_some() {
             return match self.write_arp_reply(buf) {
                 Ok(something) => {
-                    METRICS.mmds.tx_count.inc();
+                    self.metrics.tx_count.inc();
                     self.pending_arp_reply_dest = None;
                     something
                 }
                 Err(_) => {
-                    METRICS.mmds.tx_errors.inc();
+                    self.metrics.tx_errors.inc();
                     None
                 }
             };
@@ -235,11 +241,11 @@ impl MmdsNetworkStack {
             if call_write {
                 return match self.write_packet(buf) {
                     Ok(something) => {
-                        METRICS.mmds.tx_count.inc();
+                        self.metrics.tx_count.inc();
                         something
                     }
                     Err(_) => {
-                        METRICS.mmds.tx_errors.inc();
+                        self.metrics.tx_errors.inc();
                         None
                     }
                 };
@@ -290,7 +296,7 @@ impl MmdsNetworkStack {
             .write_next_packet(eth_unsized.inner_mut().payload_mut())?;
 
         if let WriteEvent::EndpointDone = event {
-            METRICS.mmds.connections_destroyed.inc()
+            self.metrics.connections_destroyed.inc()
         }
 
         if let Some(packet_len) = maybe_len {
@@ -443,9 +449,9 @@ mod tests {
         {
             // Buffer is too small.
             assert!(ns.write_next_frame(bad_buf.as_mut()).is_none());
-            let curr_tx_count = METRICS.mmds.tx_count.count();
+            assert_eq!(ns.metrics.tx_count.count(), 0);
             let len = ns.write_next_frame(buf.as_mut()).unwrap().get();
-            assert_eq!(curr_tx_count + 1, METRICS.mmds.tx_count.count());
+            assert_eq!(ns.metrics.tx_count.count(), 1);
             let eth = EthernetFrame::from_bytes(&buf[..len]).unwrap();
             let arp_reply = EthIPv4ArpFrame::from_bytes_unchecked(eth.payload());
 
@@ -473,9 +479,9 @@ mod tests {
         // Let's send a TCP segment which will cause a RST to come out of the inner TCP handler.
         {
             let len = ns.write_incoming_tcp_segment(buf.as_mut(), mmds_addr, TcpFlags::ACK);
-            let curr_rx_count = METRICS.mmds.rx_count.count();
+            assert_eq!(ns.metrics.rx_count.count(), 0);
             assert!(ns.detour_frame(&buf[..len]));
-            assert_eq!(curr_rx_count + 1, METRICS.mmds.rx_count.count());
+            assert_eq!(ns.metrics.rx_count.count(), 1);
         }
 
         // Let's check we actually get a RST when writing the next frame.

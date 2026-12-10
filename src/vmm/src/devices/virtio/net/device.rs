@@ -36,7 +36,7 @@ use crate::devices::{DeviceError, report_net_event_fail};
 use crate::dumbo::pdu::arp::ETH_IPV4_FRAME_LEN;
 use crate::dumbo::pdu::ethernet::{EthernetFrame, PAYLOAD_OFFSET};
 use crate::impl_device_type;
-use crate::logger::{IncMetric, METRICS, error, warn};
+use crate::logger::{IncMetric, error, warn};
 use crate::mmds::data_store::Mmds;
 use crate::mmds::ns::MmdsNetworkStack;
 use crate::rate_limiter::{BucketUpdate, RateLimiter, TokenType};
@@ -555,7 +555,7 @@ impl Net {
                 .read_exact_volatile_at(&mut frame, vnet_hdr_len())
                 .unwrap();
             let _ = ns.detour_frame(&frame);
-            METRICS.mmds.rx_accepted.inc();
+            ns.metrics.rx_accepted.inc();
 
             // MMDS frames are not accounted by the rate limiter.
             Self::rate_limiter_replenish_op(rate_limiter, u64::from(frame_iovec.len()));
@@ -618,8 +618,8 @@ impl Net {
                 ns.write_next_frame(frame_bytes_from_buf_mut(&mut self.rx_frame_buf)?)
         {
             let len = len.get();
-            METRICS.mmds.tx_frames.inc();
-            METRICS.mmds.tx_bytes.add(len as u64);
+            ns.metrics.tx_frames.inc();
+            ns.metrics.tx_bytes.add(len as u64);
             init_vnet_hdr(&mut self.rx_frame_buf);
             self.rx_buffer.iovec.write_all_volatile_at(
                 mem,
@@ -2228,11 +2228,12 @@ pub mod tests {
             )
             .unwrap()
         );
-        assert_eq!(METRICS.mmds.rx_accepted.count(), 1);
+        let mmds_metrics = net.mmds_ns.as_ref().unwrap().metrics.clone();
+        assert_eq!(mmds_metrics.rx_accepted.count(), 1);
 
         // Validate that MMDS has a response and we can retrieve it.
         net.read_from_mmds_or_tap().unwrap();
-        assert_eq!(METRICS.mmds.tx_frames.count(), 1);
+        assert_eq!(mmds_metrics.tx_frames.count(), 1);
     }
 
     #[test]

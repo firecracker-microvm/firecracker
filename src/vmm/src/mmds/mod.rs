@@ -3,6 +3,8 @@
 
 /// MMDS data store
 pub mod data_store;
+/// MMDS metrics
+pub(crate) mod metrics;
 /// MMDS network stack
 pub mod ns;
 /// Defines the structures needed for saving/restoring MmdsNetworkStack.
@@ -18,7 +20,7 @@ use micro_http::{
 };
 use serde_json::{Map, Value};
 
-use crate::logger::{IncMetric, METRICS};
+use crate::logger::IncMetric;
 use crate::mmds::data_store::{Mmds, MmdsDatastoreError as MmdsError, MmdsVersion, OutputFormat};
 use crate::mmds::token::PATH_TO_TOKEN;
 use crate::mmds::token_headers::{
@@ -145,17 +147,18 @@ pub fn convert_to_response(mmds: Arc<Mutex<Mmds>>, request: Request) -> Response
 }
 
 fn respond_to_get_request_v1(mmds: &Mmds, request: Request) -> Response {
+    let metrics = mmds.metrics.as_ref();
     match get_header_value_pair(
         request.headers.custom_entries(),
         &[X_METADATA_TOKEN_HEADER, X_AWS_EC2_METADATA_TOKEN_HEADER],
     ) {
         Some((_, token)) => {
             if !mmds.is_valid_token(token) {
-                METRICS.mmds.rx_invalid_token.inc();
+                metrics.rx_invalid_token.inc();
             }
         }
         None => {
-            METRICS.mmds.rx_no_token.inc();
+            metrics.rx_no_token.inc();
         }
     }
 
@@ -163,6 +166,7 @@ fn respond_to_get_request_v1(mmds: &Mmds, request: Request) -> Response {
 }
 
 fn respond_to_get_request_v2(mmds: &Mmds, request: Request) -> Response {
+    let metrics = mmds.metrics.as_ref();
     // Check whether a token exists.
     let token = match get_header_value_pair(
         request.headers.custom_entries(),
@@ -170,7 +174,7 @@ fn respond_to_get_request_v2(mmds: &Mmds, request: Request) -> Response {
     ) {
         Some((_, token)) => token,
         None => {
-            METRICS.mmds.rx_no_token.inc();
+            metrics.rx_no_token.inc();
             let error_msg = VmmMmdsError::NoTokenProvided.to_string();
             return build_response(
                 request.http_version(),
@@ -185,7 +189,7 @@ fn respond_to_get_request_v2(mmds: &Mmds, request: Request) -> Response {
     match mmds.is_valid_token(token) {
         true => respond_to_get_request(mmds, request),
         false => {
-            METRICS.mmds.rx_invalid_token.inc();
+            metrics.rx_invalid_token.inc();
             build_response(
                 request.http_version(),
                 StatusCode::Unauthorized,
@@ -341,6 +345,10 @@ mod tests {
 
     use super::*;
     use crate::mmds::token::{MAX_TOKEN_TTL_SECONDS, MIN_TOKEN_TTL_SECONDS};
+
+    fn mmds_metrics(mmds: &Arc<Mutex<Mmds>>) -> std::sync::Arc<crate::mmds::metrics::MmdsMetrics> {
+        Arc::clone(&mmds.lock().expect("Poisoned lock").metrics)
+    }
 
     fn populate_mmds() -> Arc<Mutex<Mmds>> {
         let data = r#"{
@@ -529,12 +537,13 @@ mod tests {
               Accept: application/json\r\n\r\n",
             MediaType::ApplicationJson,
         );
-        let prev_rx_invalid_token = METRICS.mmds.rx_invalid_token.count();
-        let prev_rx_no_token = METRICS.mmds.rx_no_token.count();
+        let metrics = mmds_metrics(&mmds);
+        assert_eq!(metrics.rx_invalid_token.count(), 0);
+        assert_eq!(metrics.rx_no_token.count(), 0);
         let actual_response = convert_to_response(mmds.clone(), request);
         assert_eq!(actual_response, expected_response);
-        assert_eq!(prev_rx_invalid_token, METRICS.mmds.rx_invalid_token.count());
-        assert_eq!(prev_rx_no_token + 1, METRICS.mmds.rx_no_token.count());
+        assert_eq!(metrics.rx_invalid_token.count(), 0);
+        assert_eq!(metrics.rx_no_token.count(), 1);
 
         // Test valid PUT request to generate a valid token.
         let request = Request::try_from(
@@ -559,12 +568,10 @@ mod tests {
             .as_bytes(),
             MediaType::ApplicationJson,
         );
-        let prev_rx_invalid_token = METRICS.mmds.rx_invalid_token.count();
-        let prev_rx_no_token = METRICS.mmds.rx_no_token.count();
         let actual_response = convert_to_response(mmds.clone(), request);
         assert_eq!(actual_response, expected_response);
-        assert_eq!(prev_rx_invalid_token, METRICS.mmds.rx_invalid_token.count());
-        assert_eq!(prev_rx_no_token, METRICS.mmds.rx_no_token.count());
+        assert_eq!(metrics.rx_invalid_token.count(), 0);
+        assert_eq!(metrics.rx_no_token.count(), 1);
 
         // Test GET request with invalid token is accepted when v1 is configured.
         let (request, expected_response) = generate_request_and_expected_response(
@@ -573,15 +580,10 @@ mod tests {
               X-metadata-token: INVALID_TOKEN\r\n\r\n",
             MediaType::ApplicationJson,
         );
-        let prev_rx_invalid_token = METRICS.mmds.rx_invalid_token.count();
-        let prev_rx_no_token = METRICS.mmds.rx_no_token.count();
         let actual_response = convert_to_response(mmds, request);
         assert_eq!(actual_response, expected_response);
-        assert_eq!(
-            prev_rx_invalid_token + 1,
-            METRICS.mmds.rx_invalid_token.count()
-        );
-        assert_eq!(prev_rx_no_token, METRICS.mmds.rx_no_token.count());
+        assert_eq!(metrics.rx_invalid_token.count(), 1);
+        assert_eq!(metrics.rx_no_token.count(), 1);
     }
 
     #[test]
@@ -614,12 +616,11 @@ mod tests {
             .as_bytes(),
             MediaType::ApplicationJson,
         );
-        let prev_rx_invalid_token = METRICS.mmds.rx_invalid_token.count();
-        let prev_rx_no_token = METRICS.mmds.rx_no_token.count();
+        let metrics = mmds_metrics(&mmds);
         let actual_response = convert_to_response(mmds.clone(), request);
         assert_eq!(actual_response, expected_response);
-        assert_eq!(prev_rx_invalid_token, METRICS.mmds.rx_invalid_token.count());
-        assert_eq!(prev_rx_no_token, METRICS.mmds.rx_no_token.count());
+        assert_eq!(metrics.rx_invalid_token.count(), 0);
+        assert_eq!(metrics.rx_no_token.count(), 0);
 
         // Test GET request without token should return Unauthorized status code.
         let request =
@@ -627,10 +628,9 @@ mod tests {
         let mut expected_response = Response::new(Version::Http10, StatusCode::Unauthorized);
         expected_response.set_content_type(MediaType::PlainText);
         expected_response.set_body(Body::new(VmmMmdsError::NoTokenProvided.to_string()));
-        let prev_rx_no_token = METRICS.mmds.rx_no_token.count();
         let actual_response = convert_to_response(mmds.clone(), request);
         assert_eq!(actual_response, expected_response);
-        assert_eq!(prev_rx_no_token + 1, METRICS.mmds.rx_no_token.count());
+        assert_eq!(metrics.rx_no_token.count(), 1);
 
         // Create an expired token.
         let request = Request::try_from(
@@ -661,15 +661,11 @@ mod tests {
             let mut expected_response = Response::new(Version::Http10, StatusCode::Unauthorized);
             expected_response.set_content_type(MediaType::PlainText);
             expected_response.set_body(Body::new(VmmMmdsError::InvalidToken.to_string()));
-            let prev_rx_invalid_token = METRICS.mmds.rx_invalid_token.count();
-            let prev_rx_no_token = METRICS.mmds.rx_no_token.count();
+            let invalid_before = metrics.rx_invalid_token.count();
             let actual_response = convert_to_response(mmds.clone(), request);
             assert_eq!(actual_response, expected_response);
-            assert_eq!(
-                prev_rx_invalid_token + 1,
-                METRICS.mmds.rx_invalid_token.count()
-            );
-            assert_eq!(prev_rx_no_token, METRICS.mmds.rx_no_token.count());
+            assert_eq!(metrics.rx_invalid_token.count(), invalid_before + 1);
+            assert_eq!(metrics.rx_no_token.count(), 1);
         }
     }
 
