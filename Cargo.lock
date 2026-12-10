@@ -998,7 +998,7 @@ dependencies = [
 [[package]]
 name = "micro_http"
 version = "0.1.0"
-source = "git+https://github.com/firecracker-microvm/micro-http#7975fe0e59000e8c41cb1d58fbd39ffa102e5b27"
+source = "git+https://github.com/firecracker-microvm/micro-http#0fa811772ef02d99604c580b8ef4c21072792759"
 dependencies = [
  "libc",
  "vmm-sys-util",
