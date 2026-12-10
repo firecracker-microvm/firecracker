@@ -391,6 +391,21 @@ impl GuestRegionMmap {
                 .ok_or(MemoryError::VmMemoryError)?,
         })
     }
+
+    /// Wraps a mapping the harness owns. Dropping the result unmaps it, so harnesses leak it.
+    #[cfg(kani)]
+    pub(crate) fn from_mmap_region(
+        region: MmapRegion<Option<AtomicBitmap>>,
+        guest_base: GuestAddress,
+    ) -> Self {
+        GuestRegionMmap {
+            _region: RawGuestRegionMmap {
+                mmap_address: region.as_ptr(),
+                mmap_size: region.size(),
+            },
+            proxy: vm_memory::GuestRegionMmap::new(region, guest_base).unwrap(),
+        }
+    }
 }
 
 /// An extension to GuestMemoryRegion that can be split into multiple KVM slots of
@@ -3177,8 +3192,13 @@ mod tests {
 }
 
 #[cfg(kani)]
-mod verification {
+#[allow(dead_code)] // Avoid warning when using stubs
+pub(crate) mod verification {
+    use std::mem::ManuallyDrop;
     use std::num::NonZeroUsize;
+    use std::os::fd::FromRawFd;
+
+    use vm_memory::{AtomicAccess, ReadVolatile, WriteVolatile};
 
     use super::*;
 
@@ -3212,5 +3232,271 @@ mod verification {
         let in_bits = page < len && is_set(&bits, page);
         assert_eq!(bitmap.is_bit_set(page), marked || in_bits);
         kani::cover!(page >= 64 && in_bits);
+    }
+
+    /// Mirrors `vm_memory::MmapRegion`, whose builder calls `libc::sysconf`, which Kani cannot
+    /// run. Kani does not reorder fields, so the two can be transmuted.
+    struct MmapRegionStub<B> {
+        addr: *mut u8,
+        size: usize,
+        bitmap: B,
+        file_offset: Option<FileOffset>,
+        prot: i32,
+        flags: i32,
+        owned: bool,
+        hugetlbfs: Option<bool>,
+    }
+
+    /// A readable and writable mapping of `size` bytes at `addr`, which it does not own, as if
+    /// mapped with `flags` from `file_offset`.
+    pub(crate) fn mmap_region<B: Default>(
+        addr: *mut u8,
+        size: usize,
+        flags: libc::c_int,
+        file_offset: Option<FileOffset>,
+    ) -> MmapRegion<B> {
+        let stub = MmapRegionStub {
+            addr,
+            size,
+            bitmap: B::default(),
+            file_offset,
+            prot: libc::PROT_READ | libc::PROT_WRITE,
+            flags,
+            owned: false,
+            hugetlbfs: Some(flags & libc::MAP_HUGETLB != 0),
+        };
+        // SAFETY: see `MmapRegionStub`. `transmute` rejects generic types whose sizes it cannot
+        // compare; `transmute_copy` does not.
+        unsafe { std::mem::transmute_copy(&ManuallyDrop::new(stub)) }
+    }
+
+    /// Guest memory whose reads yield arbitrary bytes or fail: the guest chooses whatever a
+    /// device reads from its descriptors. Only `read_obj` of objects up to `ANY_OBJ_MAX_SIZE`
+    /// bytes is modelled.
+    pub(crate) struct AnyGuestMemory;
+
+    const ANY_OBJ_MAX_SIZE: usize = 64;
+
+    impl Bytes<GuestAddress> for AnyGuestMemory {
+        type E = GuestMemoryError;
+
+        fn read_slice(&self, buf: &mut [u8], addr: GuestAddress) -> Result<(), GuestMemoryError> {
+            if kani::any() {
+                return Err(GuestMemoryError::InvalidGuestAddress(addr));
+            }
+            let bytes: [u8; ANY_OBJ_MAX_SIZE] = kani::any();
+            buf.copy_from_slice(&bytes[..buf.len()]);
+            Ok(())
+        }
+
+        fn write_slice(&self, _: &[u8], _: GuestAddress) -> Result<(), GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn write(&self, _: &[u8], _: GuestAddress) -> Result<usize, GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn read(&self, _: &mut [u8], _: GuestAddress) -> Result<usize, GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn read_volatile_from<F: ReadVolatile>(
+            &self,
+            _: GuestAddress,
+            _: &mut F,
+            _: usize,
+        ) -> Result<usize, GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn read_exact_volatile_from<F: ReadVolatile>(
+            &self,
+            _: GuestAddress,
+            _: &mut F,
+            _: usize,
+        ) -> Result<(), GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn write_volatile_to<F: WriteVolatile>(
+            &self,
+            _: GuestAddress,
+            _: &mut F,
+            _: usize,
+        ) -> Result<usize, GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn write_all_volatile_to<F: WriteVolatile>(
+            &self,
+            _: GuestAddress,
+            _: &mut F,
+            _: usize,
+        ) -> Result<(), GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn store<T: AtomicAccess>(
+            &self,
+            _: T,
+            _: GuestAddress,
+            _: std::sync::atomic::Ordering,
+        ) -> Result<(), GuestMemoryError> {
+            unreachable!()
+        }
+
+        fn load<T: AtomicAccess>(
+            &self,
+            _: GuestAddress,
+            _: std::sync::atomic::Ordering,
+        ) -> Result<T, GuestMemoryError> {
+            unreachable!()
+        }
+    }
+
+    /// Page sizes scaled down so the region stays small enough to model: `discard_range` only
+    /// relies on them being powers of two with the huge page a multiple of the host page.
+    const HOST_PAGE: usize = 16;
+    const HUGE_PAGE: usize = 64;
+    /// Three huge pages, so a range can start and end inside different ones.
+    const REGION_LEN: usize = 3 * HUGE_PAGE;
+
+    fn host_page_size() -> usize {
+        HOST_PAGE
+    }
+
+    fn backing_page_size(flags: libc::c_int) -> usize {
+        if flags & libc::MAP_HUGETLB != 0 {
+            HUGE_PAGE
+        } else {
+            HOST_PAGE
+        }
+    }
+
+    /// What `discard_range` owes the `madvise(2)` behind `madvise_range`: a non-empty range of
+    /// whole backing pages that is guest memory. The kernel rejects misaligned hugetlb ranges,
+    /// and nothing stops a `MADV_DONTNEED`/`MADV_REMOVE` outside guest memory from dropping
+    /// Firecracker's own pages. Regions are mapped backing-page aligned, so alignment within
+    /// the region is alignment of the host address.
+    fn madvise_range(
+        region: &GuestRegionMmapExt,
+        caddr: MemoryRegionAddress,
+        len: usize,
+        _advice: libc::c_int,
+    ) -> Result<(), GuestMemoryError> {
+        kani::cover!();
+        assert_backing_pages_in_region(region, caddr, len);
+        Ok(())
+    }
+
+    /// What `discard_range` owes the `mmap(2)` with `MAP_FIXED` behind `remap_anonymous_range`,
+    /// which replaces whatever is mapped at the address: the same as for `madvise_range`.
+    fn remap_anonymous_range(
+        region: &GuestRegionMmapExt,
+        caddr: MemoryRegionAddress,
+        len: usize,
+    ) -> Result<(), GuestMemoryError> {
+        kani::cover!();
+        assert_backing_pages_in_region(region, caddr, len);
+        Ok(())
+    }
+
+    /// Stands in for the walk over the region's slots, which is costly to model: any range may
+    /// be reported plugged or unplugged, and `discard_range` leaves unplugged edges alone. The
+    /// real function expects a range within the region.
+    fn check_range_plugged(
+        region: &GuestRegionMmapExt,
+        caddr: MemoryRegionAddress,
+        len: usize,
+    ) -> Result<(), GuestMemoryError> {
+        kani::cover!();
+        assert!(
+            caddr
+                .raw_value()
+                .checked_add(len as u64)
+                .is_some_and(|end| end <= region.len())
+        );
+        if kani::any() {
+            Ok(())
+        } else {
+            Err(GuestMemoryError::HostAddressNotAvailable)
+        }
+    }
+
+    fn assert_backing_pages_in_region(
+        region: &GuestRegionMmapExt,
+        caddr: MemoryRegionAddress,
+        len: usize,
+    ) {
+        let page = backing_page_size(region.inner.flags()) as u64;
+        let start = caddr.raw_value();
+        assert!(len > 0);
+        assert!(start.is_multiple_of(page) && (len as u64).is_multiple_of(page));
+        assert!(
+            start
+                .checked_add(len as u64)
+                .is_some_and(|end| end <= region.len())
+        );
+    }
+
+    /// A DRAM region of `REGION_LEN` zeroed bytes, backed in any way Firecracker backs guest
+    /// memory: anonymous or file-backed, private or shared, with or without 2 MiB huge pages.
+    fn any_region() -> ManuallyDrop<GuestRegionMmapExt> {
+        // SAFETY: the layout is valid and the allocation is leaked with the region.
+        let memory = unsafe {
+            std::alloc::alloc_zeroed(
+                std::alloc::Layout::from_size_align(REGION_LEN, HUGE_PAGE).unwrap(),
+            )
+        };
+        let file_backed: bool = kani::any();
+        let huge_pages: bool = kani::any();
+        let flags = if kani::any() {
+            libc::MAP_PRIVATE
+        } else {
+            libc::MAP_SHARED
+        } | if file_backed { 0 } else { libc::MAP_ANONYMOUS }
+            | if huge_pages {
+                libc::MAP_HUGETLB | libc::MAP_HUGE_2MB
+            } else {
+                0
+            };
+        // SAFETY: the file is never used; the region is leaked, so it is never closed.
+        let file_offset = file_backed.then(|| FileOffset::new(unsafe { File::from_raw_fd(3) }, 0));
+        let region = mmap_region(memory, REGION_LEN, flags, file_offset);
+        ManuallyDrop::new(GuestRegionMmapExt::dram_from_mmap_region(
+            GuestRegionMmap::from_mmap_region(region, GuestAddress(0)),
+            0,
+        ))
+    }
+
+    /// `discard_range` only hands the kernel ranges that are guest memory, whatever range the
+    /// guest asks to discard and however the region is backed. The stubs of the two syscall
+    /// wrappers assert it; the range is accepted exactly when it is page-aligned guest memory.
+    /// Whether a range is plugged is left arbitrary, so `check_range_plugged` itself is not
+    /// under proof here.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    #[kani::solver(cadical)]
+    #[kani::stub(crate::arch::host_page_size, host_page_size)]
+    #[kani::stub(RawGuestRegionMmap::page_size, backing_page_size)]
+    #[kani::stub(GuestRegionMmapExt::madvise_range, madvise_range)]
+    #[kani::stub(GuestRegionMmapExt::remap_anonymous_range, remap_anonymous_range)]
+    #[kani::stub(GuestRegionMmapExt::check_range_plugged, check_range_plugged)]
+    fn verify_discard_range_stays_in_region() {
+        let region = any_region();
+        let caddr = MemoryRegionAddress(kani::any());
+        let len: usize = kani::any();
+        // Never dropped: Kani would otherwise model the drop glue of every error it can hold.
+        let result = ManuallyDrop::new(region.discard_range(caddr, len));
+
+        let aligned =
+            caddr.raw_value().is_multiple_of(HOST_PAGE as u64) && len.is_multiple_of(HOST_PAGE);
+        let in_region = caddr
+            .raw_value()
+            .checked_add(len as u64)
+            .is_some_and(|end| end <= REGION_LEN as u64);
+        assert_eq!(result.is_ok(), aligned && in_region);
+        kani::cover!(result.is_ok() && len > 0);
     }
 }
