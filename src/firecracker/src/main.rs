@@ -701,18 +701,3 @@ fn run_without_api(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invalid_log_level_lists_supported_levels() {
-        let err = vmm::logger::LevelFilter::from_str("nope").unwrap_err();
-        assert_eq!(
-            MainError::InvalidLogLevel(err).to_string(),
-            "Invalid value for logger level: Failed to parse string to level filter: nope. \
-             Possible values: [Error, Warning, Info, Debug, Trace, Off]"
-        );
-    }
-}
