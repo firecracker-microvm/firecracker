@@ -51,6 +51,10 @@
                 "syscall": "fsync"
             },
             {
+                "syscall": "fdatasync",
+                "comment": "Commit direct block writes when the guest declines flushes"
+            },
+            {
                 "syscall": "fallocate",
                 "comment": "Used by the VirtIO block device to punch holes for discard on regular backing files",
                 "args": [
@@ -101,6 +105,26 @@
             {
                 "syscall": "fstat",
                 "comment": "Used for drive patching & rescanning, for reading the local timezone from /etc/localtime"
+            },
+            {
+                "syscall": "statx",
+                "comment": "Used to query direct I/O alignment of an open virtio-block backing file",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4096,
+                        "comment": "AT_EMPTY_PATH"
+                    },
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 8192,
+                        "comment": "STATX_DIOALIGN"
+                    }
+                ]
             },
             {
                 "syscall": "ftruncate",
@@ -2026,6 +2050,10 @@
                 "syscall": "fsync"
             },
             {
+                "syscall": "fdatasync",
+                "comment": "Commit direct block writes when the guest declines flushes"
+            },
+            {
                 "syscall": "fallocate",
                 "comment": "Used by the VirtIO block device to punch holes for discard on regular backing files",
                 "args": [
@@ -2035,6 +2063,19 @@
                         "op": "eq",
                         "val": 3,
                         "comment": "FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used to query the logical sector size when patching a direct I/O virtio-block backing device",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4712,
+                        "comment": "BLKSSZGET"
                     }
                 ]
             },
@@ -2107,6 +2148,26 @@
                         "op": "eq",
                         "val": 1,
                         "comment": "FCNTL_FD_CLOEXEC"
+                    }
+                ]
+            },
+            {
+                "syscall": "statx",
+                "comment": "Used to query direct I/O alignment of an open virtio-block backing file",
+                "args": [
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4096,
+                        "comment": "AT_EMPTY_PATH"
+                    },
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 8192,
+                        "comment": "STATX_DIOALIGN"
                     }
                 ]
             },
