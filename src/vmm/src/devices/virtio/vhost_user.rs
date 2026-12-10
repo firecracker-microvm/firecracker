@@ -8,8 +8,9 @@ use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::time::Instant;
 
-use utils::time::{ClockType, get_time_us};
+use utils::time::elapsed_us;
 use vhost::vhost_user::message::*;
 use vhost::vhost_user::{Frontend, VhostUserFrontend};
 use vhost::{Error as VhostError, VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
@@ -627,7 +628,7 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
             ));
         }
 
-        let start_time = get_time_us(ClockType::Monotonic);
+        let start_time = Instant::now();
 
         let mut vu_handle = VhostUserHandleImpl::<T>::new(&config.socket, config.num_queues)
             .map_err(VhostUserDeviceError::VhostUser)?;
@@ -673,9 +674,7 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
                 .entry(config.metrics_name)
                 .or_insert_with(|| Arc::new(VhostUserDeviceMetrics::default())),
         );
-        metrics
-            .init_time_us
-            .store(get_time_us(ClockType::Monotonic) - start_time);
+        metrics.init_time_us.store(elapsed_us(start_time));
 
         Ok(Self {
             avail_features,
@@ -733,7 +732,7 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
                 .map_err(ActivateError::QueueMemoryError)?;
         }
 
-        let start_time = get_time_us(ClockType::Monotonic);
+        let start_time = Instant::now();
 
         // Set the features again, now they are negotiated with the guest
         // driver as well.
@@ -766,9 +765,7 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
             })?;
 
         self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
-        self.metrics
-            .activate_time_us
-            .store(get_time_us(ClockType::Monotonic) - start_time);
+        self.metrics.activate_time_us.store(elapsed_us(start_time));
         Ok(())
     }
 
@@ -801,7 +798,7 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
     /// changed. Fails if the device is not activated, if the backend did not ack
     /// CONFIG, or if the device has no config space.
     pub fn update_config(&mut self) -> Result<(), VhostUserDeviceError> {
-        let start_time = get_time_us(ClockType::Monotonic);
+        let start_time = Instant::now();
 
         let Some(device_state) = self.device_state.active_state() else {
             return Err(VhostUserDeviceError::DeviceNotActive);
@@ -816,7 +813,7 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
 
         self.metrics
             .config_change_time_us
-            .store(get_time_us(ClockType::Monotonic) - start_time);
+            .store(elapsed_us(start_time));
 
         Ok(())
     }
