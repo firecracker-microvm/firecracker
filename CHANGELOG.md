@@ -168,6 +168,16 @@ and this project adheres to
   `snapshot-editor edit-vmstate remove-regs` now stay out of later snapshots
   too. See
   [Where can I resume my snapshots?](docs/snapshotting/snapshot-support.md#where-can-i-resume-my-snapshots).
+- [#6377](https://github.com/firecracker-microvm/firecracker/pull/6377): The
+  MMDS TCP stack now measures its retransmission timeout (300 ms) and idle
+  connection eviction threshold (10 s) on a monotonic clock. On x86_64 both were
+  counted in TSC cycles and therefore depended on the host CPU frequency; on
+  aarch64 they were 1.2 s and 40 s. As a result, a connection whose segments are
+  never acknowledged is now reset after 4.5 s (15 retransmission timeouts) on
+  both architectures; that was 18 s on aarch64 and roughly 4.5 s to 7.5 s on
+  x86_64.
+- [#6548](https://github.com/firecracker-microvm/firecracker/pull/6548): Guests
+  on AMD hosts no longer have a PMU, so `perf` falls back to software events.
 
 ### Deprecated
 
@@ -178,6 +188,14 @@ and this project adheres to
   template definitions remain available in `tests/data/custom_cpu_templates`.
 
 ### Fixed
+
+- [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
+  `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
+  `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of
+  the argument, so garbage in the upper 32 bits could change the result. Use
+  `qword` for these operators. It also rejects a `dword` `val` or `masked_eq`
+  mask wider than 32 bits, which was silently truncated or compared the upper 32
+  bits. The default seccomp filters are not affected.
 
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
@@ -310,6 +328,32 @@ and this project adheres to
   missing MSRs in snapshots of restored x86_64 microVMs. Firecracker previously
   saved only MSRs from its filtered KVM list, which could drop MSRs set by a CPU
   template or required by the guest CPUID.
+
+- [#6563](https://github.com/firecracker-microvm/firecracker/pull/6563): Fixed
+  device emulation not being stopped in a microVM that `PUT /snapshot/load` left
+  `Paused` (`resume_vm` not set). Firecracker kept handling device events, such
+  as packets arriving on a tap, until the first `PATCH /vm` request, so guest
+  memory could change while the microVM was reported as paused. Such a microVM
+  now behaves as one paused with `PATCH /vm`: until it is resumed, metrics are
+  no longer flushed periodically, and host-initiated vsock connections wait to
+  be accepted.
+
+- [#6563](https://github.com/firecracker-microvm/firecracker/pull/6563): Fixed a
+  rejected `PATCH /vm` pause request stopping device emulation although the
+  microVM kept running. On a Nitro Sandbox, which cannot be paused, this froze
+  console and exit handling until a resume request.
+
+- [#6540](https://github.com/firecracker-microvm/firecracker/pull/6540): Fixed
+  `snapshot-editor info-vmstate vcpu-states` printing wrong register values on
+  aarch64. A byte below `0x10` was printed as one hex digit instead of two, so
+  the digits of a value did not line up. Values are now printed at the full
+  width of the register.
+
+- [#6512](https://github.com/firecracker-microvm/firecracker/pull/6512): Fixed
+  the errors reported for failed block I/O with the `Async` io engine. The
+  io_uring result was turned into an OS error without flipping its sign, so a
+  failure such as `EIO` was logged as `Unknown error -5 (os error -5)` instead
+  of `Input/output error (os error 5)`.
 
 ## [1.18.0]
 

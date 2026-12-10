@@ -355,25 +355,49 @@ def wait_for_balloon_actual(vm, target_mib, timeout_s=10):
 FILLMEM_OUTPUT_PATH = "/tmp/fillmem_output.txt"
 FILLMEM_SUCCESS = "Memory filling was successful"
 OOM_SETTLE_S = 5
+# How long fillmem may go without its resident memory growing
+FILLMEM_STALL_S = 30
 
 
-def wait_for_fillmem(ssh_connection, timeout_s=30):
-    """Poll fillmem's status file until the guest reports the run finished."""
-    status = ""
-    for attempt in Retrying(
-        stop=stop_after_delay(timeout_s),
-        wait=wait_fixed(0.5),
-        retry=retry_if_exception_type(AssertionError),
-        reraise=True,
-    ):
-        with attempt:
-            exit_code, stdout, stderr = ssh_connection.run(f"cat {FILLMEM_OUTPUT_PATH}")
-            # fillmem writes a trailing NUL byte.
-            status = stdout.replace("\x00", "").strip()
-            assert (
-                status
-            ), f"fillmem did not report a result (cat exit {exit_code}: {stderr.strip()})"
-    return status
+def fillmem_rss_kib(ssh_connection):
+    """Resident memory of the running fillmem, or None if there is none."""
+    # fillmem forks: the child fills memory while the parent waits for it.
+    _, stdout, _ = ssh_connection.run(
+        "for pid in $(pidof fillmem); do grep VmRSS /proc/$pid/status; done"
+    )
+    rss = [int(line.split()[1]) for line in stdout.splitlines() if "VmRSS" in line]
+    return max(rss, default=None)
+
+
+def wait_for_fillmem(ssh_connection):
+    """Poll fillmem's status file until the guest reports the run finished.
+
+    How long that takes depends on how busy the host is, so there is no
+    deadline for it: fillmem only has to keep making progress. The test's
+    pytest timeout caps the total wait.
+    """
+    rss, most_rss = None, 0
+    exit_code, stderr = None, ""
+    last_progress = time.monotonic()
+    while time.monotonic() - last_progress < FILLMEM_STALL_S:
+        # Sampled before reading the status, which fillmem writes as it exits.
+        rss = fillmem_rss_kib(ssh_connection)
+        exit_code, stdout, stderr = ssh_connection.run(f"cat {FILLMEM_OUTPUT_PATH}")
+        # fillmem writes a trailing NUL byte.
+        status = stdout.replace("\x00", "").strip()
+        if status:
+            return status
+        if rss is not None and rss > most_rss:
+            most_rss = rss
+            last_progress = time.monotonic()
+        time.sleep(0.5)
+
+    state = "is not running" if rss is None else f"is stuck at {rss} KiB"
+    raise AssertionError(
+        f"fillmem did not report a result and {state}"
+        f" after {FILLMEM_STALL_S} s without progress"
+        f" (cat exit {exit_code}: {stderr.strip()})"
+    )
 
 
 def lower_ssh_oom_chance(ssh_connection):

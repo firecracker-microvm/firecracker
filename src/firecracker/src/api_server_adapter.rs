@@ -14,7 +14,7 @@ use vmm::rpc_interface::{
     RuntimeApiController, VmmAction,
 };
 use vmm::seccomp::BpfThreadMap;
-use vmm::vmm_config::instance_info::InstanceInfo;
+use vmm::vmm_config::instance_info::{InstanceInfo, VmState};
 use vmm::{EventManager, FcExitCode, Vmm};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
@@ -67,13 +67,34 @@ impl ApiServerAdapter {
         }));
         event_manager.add_subscriber(api_adapter.clone());
         loop {
-            event_manager
-                .run()
-                .expect("EventManager events driver fatal error");
-            api_adapter
-                .lock()
-                .expect("Poisoned lock")
-                .handle_request(event_manager);
+            // The microVM is paused after a `Pause` request, and from the start if it was
+            // restored without being resumed.
+            let paused = vmm.lock().expect("Poisoned lock").instance_info.state == VmState::Paused;
+            let request = if paused {
+                // Only wait for an API request. The device emulation is implicitly paused
+                // since `event_manager.run()` is not called: device fds (virtqueue
+                // notifications, tap, rate limiters, timers) are not polled. Things like the
+                // metric flush timerfd handling are frozen as well (an explicit
+                // `FlushMetrics` request still goes through).
+                Some(
+                    api_adapter
+                        .lock()
+                        .expect("Poisoned lock")
+                        .wait_for_request(),
+                )
+            } else {
+                // Run the device emulation, which an API request can interrupt.
+                event_manager
+                    .run()
+                    .expect("EventManager events driver fatal error");
+                api_adapter.lock().expect("Poisoned lock").request.take()
+            };
+            if let Some(request) = request {
+                api_adapter
+                    .lock()
+                    .expect("Poisoned lock")
+                    .handle_request(*request, event_manager);
+            }
 
             let mut locked_vmm = vmm.lock().expect("Poisoned lock");
             locked_vmm.complete_hotplug_removals(event_manager);
@@ -87,11 +108,11 @@ impl ApiServerAdapter {
         Ok(())
     }
 
-    fn _handle_request(&mut self, req_action: VmmAction, event_manager: &mut EventManager) {
-        // This is called in the main event loop, but also needs to be called
-        // here due to the inner loop in handle_request() when the VM is
-        // paused. Without it a CreateSnapshot request might arrive while
-        // removals are still pending corrupting the snapshot state.
+    /// Handles an API request and sends the response.
+    fn handle_request(&mut self, req_action: VmmAction, event_manager: &mut EventManager) {
+        // The main event loop does this after each iteration, but the guest may have
+        // acknowledged a removal since. Complete it before handling the request, so that the
+        // request does not act on a device that is going away.
         self.controller.complete_hotplug_removals(event_manager);
 
         let response = self.controller.handle_request(req_action, event_manager);
@@ -102,31 +123,16 @@ impl ApiServerAdapter {
             .expect("one-shot channel closed");
     }
 
-    fn handle_request(&mut self, event_manager: &mut EventManager) {
-        if let Some(api_request) = self.request.take() {
-            let request_is_pause = *api_request == VmmAction::Pause;
-            self._handle_request(*api_request, event_manager);
-
-            // If the latest req is a pause request, temporarily switch to a mode where we
-            // do blocking `recv`s on the `from_api` receiver in a loop, until we get
-            // unpaused. The device emulation is implicitly paused since we do not
-            // return to `run_microvm` and hence `event_manager.run()` is not called
-            // again: device fds (virtqueue notifications, tap, rate limiters, timers)
-            // are not polled until we break out of this loop on `Resume`.
-            if request_is_pause {
-                // This loop only attempts to process API requests, so things like the
-                // metric flush timerfd handling are frozen as well (an explicit `FlushMetrics`
-                // request still goes through).
-                loop {
-                    let req = self.from_api.recv().expect("Error receiving API request.");
-                    let req_is_resume = *req == VmmAction::Resume;
-                    self._handle_request(*req, event_manager);
-                    if req_is_resume {
-                        break;
-                    }
-                }
-            }
-        }
+    /// Waits for an API request, without running the event loop.
+    fn wait_for_request(&mut self) -> ApiRequest {
+        let request = self.from_api.recv().expect("Error receiving API request.");
+        // The API thread notifies `api_event_fd` for every request. Consume the notification
+        // of this one, or the event loop would see it once it runs again. It is safe to
+        // expect() because this eventfd is blocking and the API thread always writes it.
+        self.api_event_fd
+            .read()
+            .expect("VMM: Failed to read the API event_fd");
+        request
     }
 }
 impl MutEventSubscriber for ApiServerAdapter {

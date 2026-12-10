@@ -6,7 +6,6 @@
 import json
 import os
 import re
-import time
 from typing import NamedTuple
 
 import pytest
@@ -19,6 +18,7 @@ from framework.artifacts import (
     pin_hotplug_ports,
     pin_pci,
 )
+from framework.utils_wait import wait_for_device_unplug
 from framework.vm_backend import VM_BACKEND_KVM, VM_BACKENDS_ENCLAVE, pin_vm_backend
 
 # Flags of /sys/bus/pci/devices/*/resource entries
@@ -31,15 +31,12 @@ NVME_VERSION_REGISTER_OFFSET = 0x8
 # Guest path the devmem tool is copied to
 DEVMEM_PATH = "/tmp/devmem"
 
-# The guest's pciehp driver sleeps for 5 seconds after a hot-unplug (add some buffer)
-UNPLUG_SLEEP = 6
-
 
 def vfio_device_test(test):
     """
     Mark a test which needs a host VFIO device. Skip it if no VFIO device is
-    configured. These tests must run sequentially since we only have 1 device
-    to work with.
+    configured or the device is not in an IOMMU group. These tests must run
+    sequentially since we only have 1 device to work with.
     """
     for mark in [
         pytest.mark.vfio,
@@ -676,7 +673,7 @@ def test_vfio_nvme_hot_unplug(uvm_booted, vfio_nvme, force):
         if not force:
             # The device stays until the guest releases it
             assert vm.api.vm_config.get().json()["device-passthrough"]
-            time.sleep(UNPLUG_SLEEP)
+            wait_for_device_unplug(vm, "nvme0")
         assert vm.api.vm_config.get().json()["device-passthrough"] == []
         vm.ssh.check_output(
             f"timeout 2 sh -c 'while test -e /sys/bus/pci/devices/{nvme_slot}; do sleep 0.1; done'"

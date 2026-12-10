@@ -5,13 +5,19 @@ use std::fmt;
 use std::sync::Arc;
 
 use kvm_bindings::{
-    KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
-    KVM_PIT_SPEAKER_DUMMY, MsrList, kvm_clock_data, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
+    KVM_CAP_PMU_CAPABILITY, KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER,
+    KVM_IRQCHIP_PIC_SLAVE, KVM_PIT_SPEAKER_DUMMY, KVM_PMU_CAP_DISABLE, MsrList, kvm_clock_data,
+    kvm_enable_cap, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
 };
-use kvm_ioctls::Cap;
+use kvm_ioctls::{Cap, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VmFd};
 use serde::{Deserialize, Serialize};
 
+use crate::arch::x86_64::generated::msr_index::{
+    MSR_AMD64_PERF_CNTR_GLOBAL_STATUS, MSR_F15H_PERF_CTL0, MSR_K7_EVNTSEL0,
+};
 use crate::arch::x86_64::msr::MsrError;
+use crate::cpu_config::x86_64::cpuid::VENDOR_ID_AMD;
+use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
 use crate::snapshot::Persist;
 use crate::utils::u64_to_usize;
 use crate::vstate::bus::Bus;
@@ -27,6 +33,10 @@ use crate::vstate::vm::{VmCommon, VmError};
 pub enum KvmVmError {
     /// Failed to check KVM capability (0): {1}
     CheckCapability(Cap, kvm_ioctls::Error),
+    /// Failed to disable the guest PMU: {0}
+    DisablePmu(kvm_ioctls::Error),
+    /// Failed to set the AMD PMU MSR filter: {0}
+    FilterAmdPmuMsrs(kvm_ioctls::Error),
     /// Set PIT2 error: {0}
     SetPit2(kvm_ioctls::Error),
     /// Set clock error: {0}
@@ -73,6 +83,9 @@ impl KvmVm {
     /// Create a new `KvmVm` struct.
     pub fn new(kvm: Kvm) -> Result<KvmVm, VmError> {
         let common = Self::create_common(kvm)?;
+        Self::disable_pmu(&common.fd)?;
+        Self::filter_amd_pmu_msrs(&common.fd)?;
+
         let msrs_to_save = common
             .kvm
             .msrs_to_save()
@@ -111,6 +124,50 @@ impl KvmVm {
             xsave2_size,
             pio_bus,
         })
+    }
+
+    /// Disables the guest PMU.
+    fn disable_pmu(fd: &VmFd) -> Result<(), KvmVmError> {
+        // KVM cannot do this before Linux 5.18, and has no PMU to disable with `enable_pmu=N`.
+        let adjustable = fd.check_extension_raw(u64::from(KVM_CAP_PMU_CAPABILITY));
+        if !u32::try_from(adjustable).is_ok_and(|caps| caps & KVM_PMU_CAP_DISABLE != 0) {
+            return Ok(());
+        }
+
+        let cap = kvm_enable_cap {
+            cap: KVM_CAP_PMU_CAPABILITY,
+            args: [u64::from(KVM_PMU_CAP_DISABLE), 0, 0, 0],
+            ..Default::default()
+        };
+        fd.enable_cap(&cap).map_err(KvmVmError::DisablePmu)
+    }
+
+    /// On AMD hosts, denies the guest access to the PMU MSRs.
+    fn filter_amd_pmu_msrs(fd: &VmFd) -> Result<(), KvmVmError> {
+        if !get_vendor_id_from_host().is_ok_and(|vendor| &vendor == VENDOR_ID_AMD) {
+            return Ok(());
+        }
+
+        // A cleared bit denies the MSR. KVM reads each bitmap in units of `long`.
+        const DENY: [u8; 8] = [0; 8];
+        let deny = |base, msr_count| MsrFilterRange {
+            flags: MsrFilterRangeFlags::READ | MsrFilterRangeFlags::WRITE,
+            base,
+            msr_count,
+            bitmap: &DENY,
+        };
+        fd.set_msr_filter(
+            MsrFilterDefaultAction::ALLOW,
+            &[
+                // Legacy event selects and counters (0xC0010000..=0xC0010007)
+                deny(MSR_K7_EVNTSEL0, 8),
+                // PerfCtrExtCore event selects and counters (0xC0010200..=0xC001020B)
+                deny(MSR_F15H_PERF_CTL0, 12),
+                // PerfMonV2 global control and status (0xC0000300..=0xC0000303)
+                deny(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS, 4),
+            ],
+        )
+        .map_err(KvmVmError::FilterAmdPmuMsrs)
     }
 
     /// Pre-vCPU creation setup.
@@ -268,8 +325,42 @@ mod tests {
     use std::time::SystemTime;
 
     use crate::arch::KvmVmError;
+    use crate::arch::x86_64::vcpu::KvmVcpu;
     use crate::vstate::vm::VmState;
     use crate::vstate::vm::tests::{setup_vm, setup_vm_with_memory};
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_disable_pmu() {
+        use kvm_bindings::{KVM_CAP_PMU_CAPABILITY, KVM_PMU_CAP_DISABLE, Msrs, kvm_msr_entry};
+
+        use crate::arch::x86_64::generated::msr_index::MSR_K7_PERFCTR0;
+
+        // `KvmVm::new()` disables the PMU where KVM can.
+        let vm = setup_vm();
+        let adjustable = vm
+            .fd()
+            .check_extension_raw(u64::from(KVM_CAP_PMU_CAPABILITY));
+        if !u32::try_from(adjustable).is_ok_and(|caps| caps & KVM_PMU_CAP_DISABLE != 0) {
+            return;
+        }
+
+        vm.setup_irqchip().unwrap();
+        let vcpu = KvmVcpu::new(0, &vm).unwrap();
+        vcpu.fd.set_cpuid2(&vm.kvm().supported_cpuid).unwrap();
+
+        // Without a PMU, KVM drops a write to a counter and reads it as 0. Only AMD has this
+        // counter, so on Intel the check always passes.
+        let mut msrs = Msrs::from_entries(&[kvm_msr_entry {
+            index: MSR_K7_PERFCTR0,
+            data: 1,
+            ..Default::default()
+        }])
+        .unwrap();
+        vcpu.fd.set_msrs(&msrs).unwrap();
+        vcpu.fd.get_msrs(&mut msrs).unwrap();
+        assert_eq!(msrs.as_slice()[0].data, 0);
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]

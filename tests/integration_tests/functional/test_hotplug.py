@@ -7,6 +7,7 @@ import time
 from http import HTTPStatus
 
 import pytest
+from tenacity import Retrying, stop_after_delay, wait_fixed
 
 import host_tools.drive as drive_tools
 import host_tools.network as net_tools
@@ -18,6 +19,7 @@ from framework.artifacts import (
     pin_pci,
 )
 from framework.utils_cpu_templates import ALL_CPU_TEMPLATES, pin_cpu_template
+from framework.utils_wait import attached_devices, wait_for_device_unplug
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 from integration_tests.functional.test_max_devices import max_devices
 
@@ -65,11 +67,6 @@ def uvm_booted(uvm_configured):
     return uvm_configured
 
 
-def attached_drives(vm):
-    """Return the IDs of the block devices Firecracker has attached."""
-    return {drive["drive_id"] for drive in vm.api.vm_config.get().json()["drives"]}
-
-
 def plug_block(vm, drive_id, host_file):
     """Hot-plug a block device backed by host_file."""
     vm.api.drive.put(
@@ -79,6 +76,22 @@ def plug_block(vm, drive_id, host_file):
         is_read_only=False,
     )
     vm.disks[drive_id] = host_file.path
+
+
+def wait_for_lspci(vm, expected, timeout=30.0):
+    """Poll the guest's `lspci -n` until it lists exactly `expected`.
+
+    After a forced unplug Firecracker detaches the device as soon as the call
+    returns, but the guest takes a moment to notice it is gone.
+    """
+    for attempt in Retrying(
+        wait=wait_fixed(0.5), stop=stop_after_delay(timeout), reraise=True
+    ):
+        with attempt:
+            # Not using check_output to not trigger the SSH error hook
+            exit_code, lspci, stderr = vm.ssh.run("lspci -n")
+            assert exit_code == 0, f"lspci failed with {exit_code}: {stderr}"
+            assert set(lspci.splitlines()) == expected, f"guest sees:\n{lspci}"
 
 
 @pin_pci(True)
@@ -204,7 +217,7 @@ def test_hotplug_block(uvm_any):
     vm.api.drive.delete("block0")
 
     # Verify the device is gone
-    time.sleep(UNPLUG_SLEEP)
+    wait_for_device_unplug(vm, "block0")
     _, lspci_after_unplug, _ = vm.ssh.check_output("lspci -n")
     assert lspci_after_unplug == lspci_before
 
@@ -306,7 +319,7 @@ def test_hotplug_pmem(uvm_any):
     vm.api.pmem.delete("pmem0")
 
     # Verify the device is gone
-    time.sleep(UNPLUG_SLEEP)
+    wait_for_device_unplug(vm, "pmem0")
     _, lspci_after_unplug, _ = vm.ssh.check_output("lspci -n")
     assert lspci_after_unplug == lspci_before
 
@@ -438,7 +451,7 @@ def test_hotplug_net(uvm_any):
     vm.api.network.delete(iface1.dev_name)
 
     # Verify the device is gone
-    time.sleep(UNPLUG_SLEEP)
+    wait_for_device_unplug(vm, iface1.dev_name)
     _, lspci_after_unplug, _ = vm.ssh.check_output("lspci -n")
     assert lspci_after_unplug == lspci_before
 
@@ -599,18 +612,15 @@ def test_unplug_after_snapshot(uvm_any, microvm_factory):
 
     # Without force the restored guest has to act on the restored slot state
     restored_vm.api.drive.delete("block0")
-    assert "block0" in attached_drives(restored_vm)
+    assert "block0" in attached_devices(restored_vm)
 
-    time.sleep(UNPLUG_SLEEP)
-    assert "block0" not in attached_drives(restored_vm)
+    wait_for_device_unplug(restored_vm, "block0")
 
     # With force the device is gone as soon as the call returns
     restored_vm.api.drive.delete("block1", force=True)
-    assert "block1" not in attached_drives(restored_vm)
+    assert "block1" not in attached_devices(restored_vm)
 
-    time.sleep(1)
-    _, lspci_final, _ = restored_vm.ssh.check_output("lspci -n")
-    assert set(lspci_final.splitlines()) == before
+    wait_for_lspci(restored_vm, before)
 
 
 # KVM-only: snapshotting is not available on enclave VMs.
@@ -637,7 +647,7 @@ def test_pending_plug_completes_after_restore(uvm_any, microvm_factory):
 
     # The restored guest finishes the enumeration
     time.sleep(PLUG_SLEEP)
-    assert "block0" in attached_drives(restored_vm)
+    assert "block0" in attached_devices(restored_vm)
     _, lspci_restored, _ = restored_vm.ssh.check_output("lspci -n")
     new_entries = set(lspci_restored.splitlines()) - before
     assert len(new_entries) == 1
@@ -670,16 +680,15 @@ def test_pending_unplug_completes_after_restore(uvm_any, microvm_factory):
 
     # Snapshot within the window the guest takes to let the device go
     vm.api.drive.delete("block0")
-    assert "block0" in attached_drives(vm)
+    assert "block0" in attached_devices(vm)
 
     snapshot = vm.snapshot_full()
-    assert "block0" in attached_drives(vm)
+    assert "block0" in attached_devices(vm)
 
     restored_vm = microvm_factory.build_from_snapshot(snapshot)
 
     # The restored guest finishes the removal
-    time.sleep(UNPLUG_SLEEP)
-    assert "block0" not in attached_drives(restored_vm)
+    wait_for_device_unplug(restored_vm, "block0")
     _, lspci_restored, _ = restored_vm.ssh.check_output("lspci -n")
     assert set(lspci_restored.splitlines()) == before
 
@@ -742,7 +751,8 @@ def test_hotplug_max_devices(uvm_any):
     # Unplug all hotplugged devices
     for i in range(free_slots):
         vm.api.drive.delete(f"block{i}")
-    time.sleep(10)
+    for i in range(free_slots):
+        wait_for_device_unplug(vm, f"block{i}")
 
     # Verify we're back to the initial number of devices
     _, lspci, _ = vm.ssh.check_output("lspci -n")
@@ -839,9 +849,6 @@ def test_hotplug_force_unplug(uvm_any):
     """
     vm = uvm_any
 
-    def attached():
-        return {drive["drive_id"] for drive in vm.api.vm_config.get().json()["drives"]}
-
     host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
 
     def plug(drive_id):
@@ -863,11 +870,9 @@ def test_hotplug_force_unplug(uvm_any):
     # Without force the device is still there when the call returns, until
     # the guest acts on the notification.
     vm.api.drive.delete("block0")
-    assert "block0" in attached()
+    assert "block0" in attached_devices(vm)
 
-    time.sleep(UNPLUG_SLEEP)
-    # The device should be gone by now
-    assert "block0" not in attached()
+    wait_for_device_unplug(vm, "block0")
     _, lspci_unplugged, _ = vm.ssh.check_output("lspci -n")
     assert set(lspci_unplugged.splitlines()) == before
 
@@ -879,13 +884,11 @@ def test_hotplug_force_unplug(uvm_any):
 
     # With force-detach the device is gone immediately
     vm.api.drive.delete("block1", force=True)
-    assert "block1" not in attached()
+    assert "block1" not in attached_devices(vm)
 
     # Even though Firecracker removes the device immediately it still takes
-    # sometime for the guest to receive the notification and update its view
-    time.sleep(1)
-    _, lspci_forced, _ = vm.ssh.check_output("lspci -n")
-    assert set(lspci_forced.splitlines()) == before
+    # some time for the guest to receive the notification and update its view
+    wait_for_lspci(vm, before)
 
 
 # KVM-only: hot-unplug is not available on enclave VMs.
@@ -911,8 +914,7 @@ def test_double_unplug_request(uvm_any):
     vm.api.drive.delete("block0")
     vm.api.drive.delete("block0")
 
-    time.sleep(UNPLUG_SLEEP)
-    assert "block0" not in attached_drives(vm)
+    wait_for_device_unplug(vm, "block0")
     _, lspci_unplugged, _ = vm.ssh.check_output("lspci -n")
     assert set(lspci_unplugged.splitlines()) == before
 
@@ -951,12 +953,11 @@ def test_hotplug_while_paused(uvm_any):
 
     # A paused guest cannot acknowledge the removal
     time.sleep(UNPLUG_SLEEP)
-    assert "block0" in attached_drives(vm)
+    assert "block0" in attached_devices(vm)
 
     vm.resume()
 
-    time.sleep(UNPLUG_SLEEP)
-    assert "block0" not in attached_drives(vm)
+    wait_for_device_unplug(vm, "block0")
     _, lspci_unplugged, _ = vm.ssh.check_output("lspci -n")
     assert set(lspci_unplugged.splitlines()) == before
 
