@@ -19,6 +19,10 @@ use vmm_sys_util::eventfd::EventFd;
 
 use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::device::{ActiveState, DeviceState};
+use crate::devices::virtio::generated::virtio_config::{
+    VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_ADMIN_VQ, VIRTIO_F_NOTIF_CONFIG_DATA,
+    VIRTIO_F_NOTIFICATION_DATA, VIRTIO_F_RING_PACKED, VIRTIO_F_RING_RESET, VIRTIO_F_SR_IOV,
+};
 use crate::devices::virtio::queue::{Queue, QueueError};
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::devices::virtio::vhost_user_metrics::{METRICS, VhostUserDeviceMetrics};
@@ -494,6 +498,32 @@ const MAX_QUEUES: u64 = 256;
 #[allow(clippy::cast_possible_truncation)] // 4084 fits in a u32.
 const MAX_CONFIG_SPACE_SIZE: u32 = (MAX_MSG_SIZE - std::mem::size_of::<VhostUserConfig>()) as u32;
 
+/// Features the frontend cannot honour, whatever the device type, so
+/// [`VhostUserDevice::new`] never offers them to the backend.
+///
+/// These bits change how the frontend itself has to drive the queues or
+/// translate addresses, so offering them would promise the guest something
+/// Firecracker does not do.
+pub const UNSUPPORTED_FEATURES: u64 = VhostUserVirtioFeatures::LOG_ALL.bits()
+    | (1 << VIRTIO_F_ACCESS_PLATFORM)
+    // The queues are split rings here; there is no packed ring support.
+    | (1 << VIRTIO_F_RING_PACKED)
+    // Notifications are ioeventfds, so the value the guest writes is
+    // discarded and never reaches the backend.
+    | (1 << VIRTIO_F_NOTIFICATION_DATA)
+    | (1 << VIRTIO_F_NOTIF_CONFIG_DATA)
+    // Neither transport implements per-queue reset or an admin queue.
+    | (1 << VIRTIO_F_RING_RESET)
+    | (1 << VIRTIO_F_ADMIN_VQ)
+    | (1 << VIRTIO_F_SR_IOV);
+
+// Protocol features, and with them the config space, are negotiated through
+// this virtio bit, so it can never be one the frontend withholds.
+const _: () = assert!(
+    UNSUPPORTED_FEATURES & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits() == 0,
+    "the vhost-user protocol feature bit must stay available"
+);
+
 /// How a device type configures its vhost-user frontend.
 ///
 /// Everything that varies by virtio device type is supplied here, so that
@@ -506,8 +536,9 @@ pub struct VhostUserDeviceConfig {
     pub num_queues: u64,
     /// Size of each virtqueue.
     pub queue_size: u16,
-    /// Virtio features to offer the backend, device-specific bits included.
-    /// Whatever the backend acks is what the guest driver is then offered.
+    /// Virtio features to offer the backend, device-specific bits included,
+    /// less any in [`UNSUPPORTED_FEATURES`]. Whatever the backend acks is what
+    /// the guest driver is then offered.
     pub avail_features: u64,
     /// Size of the config space to fetch from the backend, which has to return
     /// exactly this many bytes. So this is the device type's config space size
@@ -633,7 +664,10 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
         let mut vu_handle = VhostUserHandleImpl::<T>::new(&config.socket, config.num_queues)
             .map_err(VhostUserDeviceError::VhostUser)?;
         let (backend_acked_features, vu_acked_protocol_features) = vu_handle
-            .negotiate_features(config.avail_features, VhostUserProtocolFeatures::CONFIG)
+            .negotiate_features(
+                config.avail_features & !UNSUPPORTED_FEATURES,
+                VhostUserProtocolFeatures::CONFIG,
+            )
             .map_err(VhostUserDeviceError::VhostUser)?;
 
         let config_acked =
@@ -1197,6 +1231,55 @@ pub(crate) mod tests {
             device.acked_features,
             VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits()
         );
+    }
+
+    /// Backend offering every feature bit, and no CONFIG protocol feature.
+    struct MockAllFeatures;
+
+    impl VhostUserHandleBackend for MockAllFeatures {
+        fn from_stream(_sock: UnixStream, _max_queue_num: u64) -> Self {
+            Self
+        }
+
+        fn set_owner(&self) -> Result<(), vhost::Error> {
+            Ok(())
+        }
+
+        fn set_hdr_flags(&self, _flags: VhostUserHeaderFlag) {}
+
+        fn get_features(&self) -> Result<u64, vhost::Error> {
+            Ok(u64::MAX)
+        }
+
+        fn get_protocol_features(&mut self) -> Result<VhostUserProtocolFeatures, vhost::Error> {
+            Ok(VhostUserProtocolFeatures::empty())
+        }
+
+        fn set_protocol_features(
+            &mut self,
+            _features: VhostUserProtocolFeatures,
+        ) -> Result<(), vhost::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_new_withholds_unsupported_features() {
+        let (_tmp_dir, tmp_socket_path) = create_tmp_socket();
+
+        // Both sides offer everything, so only the frontend's own mask can
+        // keep the unsupported bits from the guest.
+        let device = VhostUserDevice::<MockAllFeatures>::new(VhostUserDeviceConfig {
+            socket: tmp_socket_path,
+            num_queues: 1,
+            queue_size: 128,
+            avail_features: u64::MAX,
+            config_space_size: 0,
+            metrics_name: "test_unsupported_features".to_string(),
+        })
+        .unwrap();
+
+        assert_eq!(device.avail_features, !UNSUPPORTED_FEATURES);
     }
 
     #[test]
