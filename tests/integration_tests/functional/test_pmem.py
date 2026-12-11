@@ -99,6 +99,8 @@ def test_pmem_and_memory_hotplug_large_guest(uvm, huge_pages):
     vm.start()
 
     vm.ssh.check_output("ls /dev/pmem0")
+    _, stdout, _ = vm.ssh.check_output("grep MemTotal /proc/meminfo")
+    assert int(stdout.split()[1]) > 256 * 2**20  # kB
 
 
 def test_pmem_add(uvm, huge_pages, microvm_factory):
