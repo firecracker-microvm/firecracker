@@ -13,7 +13,7 @@ use std::time::Duration;
 use userfaultfd::{Event, FeatureFlags, UffdBuilder};
 use vm_memory::GuestMemoryBackend;
 #[cfg(target_arch = "aarch64")]
-use vmm::arch::aarch64::regs::{Aarch64RegisterVec, TCR_EL1, TTBR1_EL1};
+use vmm::arch::aarch64::regs::{Aarch64RegisterVec, KVM_REG_ARM_TIMER_CNT, TCR_EL1, TTBR1_EL1};
 use vmm::arch::host_page_size;
 #[cfg(target_arch = "x86_64")]
 use vmm::arch::x86_64::generated::msr_index::{MSR_CSTAR, MSR_LSTAR, MSR_STAR};
@@ -576,6 +576,106 @@ fn test_snapshot_keeps_restored_vcpu_register_set() {
         assert_eq!(saved_vcpu_register_ids(&microvm_state), edited_register_ids);
     }
     vmm.lock().unwrap().stop(FcExitCode::Ok);
+}
+
+/// Guest counter saved for the first vCPU: the TSC on x86_64, the virtual counter on aarch64.
+fn saved_guest_counter(microvm_state: &MicrovmState) -> u64 {
+    let vcpu_state = &microvm_state.vcpu_states[0];
+    #[cfg(target_arch = "x86_64")]
+    {
+        vcpu_state.tsc_state().unwrap().tsc
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        vcpu_state
+            .regs
+            .iter()
+            .find(|reg| reg.id == KVM_REG_ARM_TIMER_CNT)
+            .unwrap()
+            .value::<u64, 8>()
+    }
+}
+
+#[test]
+fn test_paused_load_hides_pause_from_guest() {
+    const PAUSE: Duration = Duration::from_secs(2);
+
+    let (vmm, mut event_manager) = default_vmm(Some(NOISY_KERNEL_IMAGE));
+    vmm.lock().unwrap().pause_vm().unwrap();
+    let (microvm_state, memory_file) = snapshot_paused_microvm(&vmm, &mut event_manager);
+    vmm.lock().unwrap().stop(FcExitCode::Ok);
+    let saved = saved_guest_counter(&microvm_state);
+
+    let snapshot_file = TempFile::new().unwrap();
+    Snapshot::new(&microvm_state)
+        .save(&mut snapshot_file.as_file())
+        .unwrap();
+    let mut event_manager = EventManager::new().unwrap();
+    let vmm = load_paused_microvm(&snapshot_file, &memory_file, &mut event_manager);
+    let mut vmm = vmm.lock().unwrap();
+    let guest_counter =
+        |vmm: &mut Vmm| saved_guest_counter(&vmm.save_state(&microvm_state.vm_info).unwrap());
+
+    // A snapshot taken before the first resume keeps the guest time of the loaded one.
+    thread::sleep(PAUSE);
+    assert_eq!(guest_counter(&mut vmm), saved);
+
+    // The first resume takes the guest back to that time.
+    vmm.resume_vm().unwrap();
+    vmm.pause_vm().unwrap();
+    let resumed = guest_counter(&mut vmm);
+
+    // The counter runs on while the vCPUs are paused, so a second pause gives the length of the
+    // first one in guest ticks.
+    thread::sleep(PAUSE);
+    let later = guest_counter(&mut vmm);
+    vmm.stop(FcExitCode::Ok);
+
+    let (hidden, visible) = (resumed - saved, later - resumed);
+    assert!(
+        hidden < visible / 2,
+        "guest counter ran {hidden} ticks across the paused load, {visible} across a later pause"
+    );
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn test_short_paused_load_keeps_guest_clocks_in_step() {
+    // A pause this short is the hard one for hosts that do not expose the TSC offset: KVM takes a
+    // write to the TSC within a second of where it runs as a request to synchronize the vCPUs,
+    // while it always takes one to the kvmclock.
+    const PAUSE: Duration = Duration::from_millis(500);
+    let kvmclock = |vmm: &Vmm| vmm.vm.as_kvm().unwrap().fd().get_clock().unwrap().clock;
+
+    let (vmm, mut event_manager) = default_vmm(Some(NOISY_KERNEL_IMAGE));
+    vmm.lock().unwrap().pause_vm().unwrap();
+    let saved_kvmclock = kvmclock(&vmm.lock().unwrap());
+    let (microvm_state, memory_file) = snapshot_paused_microvm(&vmm, &mut event_manager);
+    vmm.lock().unwrap().stop(FcExitCode::Ok);
+    let saved_tsc = saved_guest_counter(&microvm_state);
+
+    let snapshot_file = TempFile::new().unwrap();
+    Snapshot::new(&microvm_state)
+        .save(&mut snapshot_file.as_file())
+        .unwrap();
+    let mut event_manager = EventManager::new().unwrap();
+    let vmm = load_paused_microvm(&snapshot_file, &memory_file, &mut event_manager);
+    let mut vmm = vmm.lock().unwrap();
+
+    thread::sleep(PAUSE);
+    vmm.resume_vm().unwrap();
+    vmm.pause_vm().unwrap();
+    let resumed = vmm.save_state(&microvm_state.vm_info).unwrap();
+    let kvmclock_ns = kvmclock(&vmm) - saved_kvmclock;
+    vmm.stop(FcExitCode::Ok);
+
+    // Both guest clocks went back to the snapshot, so they ran equally far since.
+    let tsc_khz = u64::from(resumed.vcpu_states[0].tsc_khz.unwrap());
+    let tsc_ns = (saved_guest_counter(&resumed) - saved_tsc) * 1_000_000 / tsc_khz;
+    assert!(
+        Duration::from_nanos(tsc_ns.abs_diff(kvmclock_ns)) < PAUSE / 2,
+        "guest TSC ran {tsc_ns} ns since the snapshot, kvmclock {kvmclock_ns} ns"
+    );
 }
 
 #[test]
