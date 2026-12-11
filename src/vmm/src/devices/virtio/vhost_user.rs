@@ -734,8 +734,9 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
 
         let start_time = Instant::now();
 
-        // Set the features again, now they are negotiated with the guest
-        // driver as well.
+        // Send the features now that the guest driver has acknowledged its
+        // subset. Negotiation only read the backend's, so this is the first
+        // SET_FEATURES the backend sees.
         self.vu_handle
             .set_features(self.acked_features)
             .and_then(|()| self.vu_handle.update_mem_table(&mem))
