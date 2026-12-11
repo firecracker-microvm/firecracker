@@ -989,6 +989,49 @@ class Microvm:
                     cache_type=cache_type,
                 )
 
+    def add_vhost_user_generic_device(
+        self,
+        device_id,
+        path_on_host,
+        device_type,
+        num_queues,
+        is_read_only=False,
+        queue_size=None,
+        backend_type=VhostUserBlkBackendType.CROSVM,
+    ):
+        """Add a generic vhost-user device backed by an external process."""
+
+        prev = self.disks_vhost_user.pop(device_id, None)
+        if prev:
+            prev.kill()
+
+        backend = VhostUserBlkBackend.with_backend(
+            backend_type, path_on_host, self.chroot(), device_id, is_read_only
+        )
+
+        socket = backend.spawn(self.jailer.uid, self.jailer.gid)
+        # Registered before the PUT, so that a failed PUT still kills the backend.
+        self.disks_vhost_user[device_id] = backend
+
+        kwargs = {
+            "id": device_id,
+            "device_type": device_type,
+            "socket": socket,
+            "num_queues": num_queues,
+        }
+        if queue_size is not None:
+            kwargs["queue_size"] = queue_size
+
+        # Same race as for a vhost-user drive: retry until the backend listens.
+        for attempt in Retrying(
+            retry=retry_if_exception_message(match=".*Connection refused.*"),
+            wait=wait_fixed(0.1),
+            stop=stop_after_delay(5),
+            reraise=True,
+        ):
+            with attempt:
+                self.api.vhost_user_device.put(**kwargs)
+
     def patch_drive(self, drive_id, file=None):
         """Modify/patch an existing block device."""
         if file:

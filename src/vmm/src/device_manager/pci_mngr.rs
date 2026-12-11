@@ -753,6 +753,14 @@ impl<'a> Persist<'a> for PciDevices {
                         transport_state,
                     })
                 }
+                VirtioDeviceType::VhostUserGeneric => {
+                    // `Vmm::check_unsnapshottable_devices` rejects these before
+                    // a save can start. Skipping one here instead would hand
+                    // back a snapshot missing a device the guest driver has.
+                    unreachable!(
+                        "generic vhost-user device reached the save path without snapshot support"
+                    )
+                }
             }
         }
 
@@ -1228,6 +1236,7 @@ mod tests {
       "rate_limiter": null
     }}
   ],
+  "vhost-user-devices": [],
   "memory-hotplug": {{
     "total_size_mib": 1024,
     "block_size_mib": 2,
