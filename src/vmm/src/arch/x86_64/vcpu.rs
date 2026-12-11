@@ -1057,6 +1057,21 @@ impl VcpuState {
             deadline: saved(MSR_IA32_TSC_DEADLINE),
         })
     }
+
+    /// Replaces the TSC state saved in this state.
+    pub fn set_tsc_state(&mut self, tsc: TscState) {
+        let saved = self
+            .saved_msrs
+            .iter_mut()
+            .flat_map(|msrs| msrs.as_mut_slice());
+        for msr in saved {
+            match msr.index {
+                MSR_IA32_TSC => msr.data = tsc.tsc,
+                MSR_IA32_TSC_DEADLINE => msr.data = tsc.deadline.unwrap_or(msr.data),
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Debug for VcpuState {
@@ -1164,7 +1179,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_vcpu_state_tsc() {
-        let state = VcpuState {
+        let mut state = VcpuState {
             saved_msrs: vec![
                 msrs_from_entries(&[(MSR_IA32_TSC_DEADLINE, 7)]),
                 msrs_from_entries(&[(MSR_IA32_TSC, 42)]),
@@ -1175,6 +1190,13 @@ pub(crate) mod tests {
             tsc: 42,
             deadline: Some(7),
         };
+        assert_eq!(state.tsc_state(), Some(tsc));
+
+        let tsc = TscState {
+            tsc: 5,
+            deadline: Some(6),
+        };
+        state.set_tsc_state(tsc);
         assert_eq!(state.tsc_state(), Some(tsc));
 
         assert_eq!(VcpuState::default().tsc_state(), None);
@@ -1710,7 +1732,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn msrs_from_entries(msr_entries: &[(u32, u64)]) -> Msrs {
+    pub(crate) fn msrs_from_entries(msr_entries: &[(u32, u64)]) -> Msrs {
         Msrs::from_entries(
             &msr_entries
                 .iter()

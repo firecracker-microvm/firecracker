@@ -280,6 +280,30 @@ impl KvmVm {
         Ok(())
     }
 
+    /// Copies the guest clocks kept by [`KvmVm::defer_clock_restore`], if any, into `state` and
+    /// `vcpu_states`.
+    ///
+    /// A snapshot of a restored microVM that was never resumed then carries the guest clocks of
+    /// the snapshot it was restored from.
+    pub(crate) fn copy_deferred_clocks_to_snapshot(
+        &self,
+        state: &mut VmState,
+        vcpu_states: &mut [VcpuState],
+    ) {
+        let deferred = self.deferred_clocks.lock().expect("Poisoned lock");
+        let Some(clocks) = deferred.as_ref() else {
+            return;
+        };
+        // The guest is still at the saved kvmclock. Keep this host's timestamp and flags so a
+        // realtime restore advances from this snapshot, not its parent.
+        state.clock.clock = clocks.kvmclock_ns;
+        for (vcpu_state, tsc) in vcpu_states.iter_mut().zip(&clocks.tsc) {
+            if let Some(tsc) = *tsc {
+                vcpu_state.set_tsc_state(tsc);
+            }
+        }
+    }
+
     /// Creates the irq chip and an in-kernel device model for the PIT.
     pub fn setup_irqchip(&self) -> Result<(), KvmVmError> {
         self.fd()
@@ -386,7 +410,10 @@ mod tests {
     use std::time::SystemTime;
 
     use crate::arch::KvmVmError;
+    use crate::arch::x86_64::generated::msr_index::MSR_IA32_TSC;
     use crate::arch::x86_64::vcpu::KvmVcpu;
+    use crate::arch::x86_64::vcpu::tests::msrs_from_entries;
+    use crate::vstate::vcpu::VcpuState;
     use crate::vstate::vm::VmState;
     use crate::vstate::vm::tests::{setup_vm, setup_vm_with_memory};
 
@@ -551,5 +578,43 @@ mod tests {
             elapsed < 60_000_000_000,
             "kvmclock is {elapsed} ns past the restored value"
         );
+    }
+
+    #[test]
+    fn test_copy_deferred_clocks_to_snapshot() {
+        let vm = setup_vm();
+        let state_with_tsc = |tsc| VcpuState {
+            saved_msrs: vec![msrs_from_entries(&[(MSR_IA32_TSC, tsc)])],
+            ..Default::default()
+        };
+        let mut vcpu_states = vec![state_with_tsc(1000), state_with_tsc(1001)];
+        // A new snapshot, with its own guest kvmclock, host timestamp and flags.
+        let mut state = VmState::default();
+        state.clock.clock = 2000;
+        state.clock.realtime = 3000;
+        state.clock.flags = KVM_CLOCK_REALTIME;
+
+        // Nothing is deferred yet, so the snapshot keeps its own clocks.
+        vm.copy_deferred_clocks_to_snapshot(&mut state, &mut vcpu_states);
+        assert_eq!(vcpu_states[0].tsc_state().unwrap().tsc, 1000);
+        assert_eq!(state.clock.clock, 2000);
+
+        // While the restore is deferred, the snapshot takes the guest clocks to restore, but
+        // keeps its own host timestamp and flags.
+        let mut restored = VmState::default();
+        restored.clock.clock = 42;
+        vm.defer_clock_restore(&restored, &[state_with_tsc(5), VcpuState::default()]);
+        vm.copy_deferred_clocks_to_snapshot(&mut state, &mut vcpu_states);
+        assert_eq!(vcpu_states[0].tsc_state().unwrap().tsc, 5);
+        assert_eq!(vcpu_states[1].tsc_state().unwrap().tsc, 1001);
+        assert_eq!(state.clock.clock, 42);
+        assert_eq!(state.clock.realtime, 3000);
+        assert_eq!(state.clock.flags, KVM_CLOCK_REALTIME);
+
+        // Once the clocks are written to KVM, a snapshot keeps its own clocks again.
+        vm.write_deferred_clocks_to_kvm().unwrap();
+        vcpu_states[0] = state_with_tsc(1000);
+        vm.copy_deferred_clocks_to_snapshot(&mut state, &mut vcpu_states);
+        assert_eq!(vcpu_states[0].tsc_state().unwrap().tsc, 1000);
     }
 }
