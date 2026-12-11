@@ -18,10 +18,10 @@ use libc::{c_int, c_void, siginfo_t};
 use vmm_sys_util::errno;
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::FcExitCode;
-#[cfg(target_arch = "aarch64")]
-pub use crate::arch::{ClockRestore, ClockRestored};
-pub use crate::arch::{KvmVcpu, KvmVcpuConfigureError, KvmVcpuError, Peripherals, VcpuState};
+pub use crate::arch::{
+    ClockRestore, ClockRestored, KvmVcpu, KvmVcpuConfigureError, KvmVcpuError, Peripherals,
+    VcpuState,
+};
 use crate::cpu_config::templates::{CpuConfiguration, GuestConfigError};
 #[cfg(feature = "gdb")]
 use crate::gdb::target::{GdbTargetError, get_raw_tid};
@@ -30,8 +30,7 @@ use crate::seccomp::{BpfProgram, BpfProgramRef};
 use crate::utils::signal::{Killable, register_signal_handler, sigrtmin};
 use crate::vstate::bus::Bus;
 use crate::vstate::vm::KvmVm;
-#[cfg(target_arch = "aarch64")]
-use crate::{RECV_TIMEOUT_SEC, VmmError};
+use crate::{FcExitCode, RECV_TIMEOUT_SEC, VmmError};
 
 /// Signal number (SIGRTMIN) used to kick Vcpus.
 pub const VCPU_RTSIG_OFFSET: i32 = 0;
@@ -308,7 +307,6 @@ impl Vcpu {
                     .expect("vcpu channel unexpectedly closed");
             }
             // The guest clock is only restored while no vCPU runs.
-            #[cfg(target_arch = "aarch64")]
             Ok(VcpuEvent::RestoreClock(_)) => {
                 self.response_sender
                     .send(VcpuResponse::NotAllowed(String::from(
@@ -386,7 +384,6 @@ impl Vcpu {
 
                 VcpuRunState::Paused
             }
-            #[cfg(target_arch = "aarch64")]
             Ok(VcpuEvent::RestoreClock(restore)) => {
                 let response = match self.kvm_vcpu.restore_clock(&restore) {
                     Ok(restored) => VcpuResponse::RestoredClock(restored),
@@ -563,7 +560,6 @@ pub enum VcpuEvent {
     /// Event to dump CPU configuration of a paused Vcpu.
     DumpCpuConfig,
     /// Event to restore the guest clock of a paused Vcpu.
-    #[cfg(target_arch = "aarch64")]
     RestoreClock(ClockRestore),
 }
 
@@ -584,7 +580,6 @@ pub enum VcpuResponse {
     /// Vcpu is in the state where CPU config is dumped.
     DumpedCpuConfig(Box<CpuConfiguration>),
     /// Guest clock is restored.
-    #[cfg(target_arch = "aarch64")]
     RestoredClock(ClockRestored),
 }
 
@@ -599,7 +594,6 @@ impl fmt::Debug for VcpuResponse {
             Error(err) => write!(f, "VcpuResponse::Error({:?})", err),
             NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
             DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
-            #[cfg(target_arch = "aarch64")]
             RestoredClock(restored) => write!(f, "VcpuResponse::RestoredClock({:?})", restored),
         }
     }
@@ -670,7 +664,6 @@ impl VcpuHandle {
     }
 
     /// Asks the paused vCPU to restore its guest clock and waits for the outcome.
-    #[cfg(target_arch = "aarch64")]
     pub fn restore_clock(&mut self, restore: ClockRestore) -> Result<ClockRestored, VmmError> {
         self.send_event(VcpuEvent::RestoreClock(restore))
             .map_err(|_| VmmError::VcpuMessage)?;
@@ -883,7 +876,6 @@ pub(crate) mod tests {
             match self {
                 Paused | Resumed | Exited(_) => (),
                 Error(_) | NotAllowed(_) | SavedState(_) | DumpedCpuConfig(_) => (),
-                #[cfg(target_arch = "aarch64")]
                 RestoredClock(_) => (),
             };
             match (self, other) {
@@ -891,9 +883,8 @@ pub(crate) mod tests {
                 (Exited(code), Exited(other_code)) => code == other_code,
                 (NotAllowed(_), NotAllowed(_))
                 | (SavedState(_), SavedState(_))
-                | (DumpedCpuConfig(_), DumpedCpuConfig(_)) => true,
-                #[cfg(target_arch = "aarch64")]
-                (RestoredClock(_), RestoredClock(_)) => true,
+                | (DumpedCpuConfig(_), DumpedCpuConfig(_))
+                | (RestoredClock(_), RestoredClock(_)) => true,
                 (Error(err), Error(other_err)) => {
                     format!("{:?}", err) == format!("{:?}", other_err)
                 }
@@ -1227,7 +1218,6 @@ pub(crate) mod tests {
         vcpu_handle.send_event(VcpuEvent::Finish).unwrap();
     }
 
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn test_vcpu_restore_clock_events() {
         let (_vm, mut vcpu_handle, _) = vcpu_configured_for_boot();
@@ -1244,14 +1234,20 @@ pub(crate) mod tests {
             _ => panic!("unexpected response"),
         };
 
+        // A request to restore the guest clock saved in `state`.
+        #[cfg(target_arch = "aarch64")]
+        let restore = || state.counters();
+        #[cfg(target_arch = "x86_64")]
+        let restore = || ClockRestore::Rewind(state.tsc_state().unwrap());
+
         // The guest clock can be restored on a paused vCPU.
-        vcpu_handle.restore_clock(state.counters()).unwrap();
+        vcpu_handle.restore_clock(restore()).unwrap();
 
         // But not on a running one.
         queue_event_expect_response(&mut vcpu_handle, VcpuEvent::Resume, VcpuResponse::Resumed);
         queue_event_expect_response(
             &mut vcpu_handle,
-            VcpuEvent::RestoreClock(state.counters()),
+            VcpuEvent::RestoreClock(restore()),
             VcpuResponse::NotAllowed(String::new()),
         );
 

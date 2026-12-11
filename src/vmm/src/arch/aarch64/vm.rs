@@ -161,7 +161,7 @@ impl KvmVm {
     ///
     /// KVM keeps one offset per counter for the whole VM, so the counters of the first vCPU stand
     /// for those of all vCPUs.
-    pub(crate) fn defer_clock_restore(&self, vcpu_states: &[VcpuState]) {
+    pub(crate) fn defer_clock_restore(&self, _: &VmState, vcpu_states: &[VcpuState]) {
         let vcpu0 = vcpu_states
             .first()
             .expect("a microVM has at least one vCPU");
