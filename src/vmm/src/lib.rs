@@ -601,9 +601,9 @@ impl Vmm {
             .vm
             .as_kvm()
             .ok_or_else(|| MicrovmStateError::NotAllowed("save_state requires KVM".into()))?;
-        let vcpu_states = kvm_vm.save_vcpu_states()?;
+        let mut vcpu_states = kvm_vm.save_vcpu_states()?;
         let kvm_state = kvm_vm.kvm().save_state();
-        let vm_state = {
+        let mut vm_state = {
             #[cfg(target_arch = "x86_64")]
             {
                 kvm_vm
@@ -619,6 +619,7 @@ impl Vmm {
                     .map_err(MicrovmStateError::SaveVmState)?
             }
         };
+        kvm_vm.copy_deferred_clocks_to_snapshot(&mut vm_state, &mut vcpu_states);
 
         Ok(MicrovmState {
             vm_info: vm_info.clone(),
