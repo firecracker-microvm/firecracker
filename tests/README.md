@@ -107,6 +107,11 @@ tools/devtool -y test --vfio-nvme /dev/nvme1n1 -- -m vfio integration_tests/func
 tools/devtool -y test --vfio-nvme 0000:01:00.0 -- -m vfio integration_tests/functional/
 ```
 
+The tests are also skipped if the device is not in an IOMMU group, as on EC2
+instances that are not bare metal or on hosts whose kernel does not enable the
+IOMMU (some kernels only enable it with `intel_iommu=on`). In CI on a bare-metal
+instance they fail instead.
+
 **WARNING: the tests overwrite data on the device.** Only use a spare NVMe
 device which the host does not need. The tests fail if any of its namespaces is
 in use, e.g. mounted.

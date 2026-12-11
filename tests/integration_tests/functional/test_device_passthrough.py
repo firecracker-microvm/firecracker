@@ -35,8 +35,8 @@ DEVMEM_PATH = "/tmp/devmem"
 def vfio_device_test(test):
     """
     Mark a test which needs a host VFIO device. Skip it if no VFIO device is
-    configured. These tests must run sequentially since we only have 1 device
-    to work with.
+    configured or the device is not in an IOMMU group. These tests must run
+    sequentially since we only have 1 device to work with.
     """
     for mark in [
         pytest.mark.vfio,

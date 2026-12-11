@@ -32,7 +32,7 @@ impl<T: Debug> Cqe<T> {
         let res = self.res;
 
         if res < 0 {
-            Err(std::io::Error::from_raw_os_error(res))
+            Err(std::io::Error::from_raw_os_error(-res))
         } else {
             Ok(u32::try_from(self.res).unwrap())
         }
@@ -63,10 +63,7 @@ mod tests {
             let user_data = 10_u8;
             let cqe: Cqe<u8> = Cqe::new(-22, user_data);
 
-            assert_eq!(
-                cqe.result().unwrap_err().kind(),
-                std::io::Error::from_raw_os_error(-22).kind()
-            );
+            assert_eq!(cqe.result().unwrap_err().raw_os_error(), Some(libc::EINVAL));
         }
 
         // Check that `result()` returns Ok() when `res` is positive.

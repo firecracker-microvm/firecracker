@@ -68,7 +68,7 @@ fn msrs_to_modifier(msrs: &BTreeMap<u32, u64>) -> Vec<RegisterModifier> {
 // Fireracker diables some features (e.g., PMU) and doesn't support some features (e.g., Hyper-V),
 // MSRs related to such features are not useful as CPU configuration dump. Excluding such MSRs
 // reduces maintenance cost when KVM makes change their default values.
-const MSR_EXCLUSION_LIST: [MsrRange; 10] = [
+const MSR_EXCLUSION_LIST: [MsrRange; 11] = [
     // - MSR_IA32_TSC (0x10): vary depending on the elapsed time.
     MSR_RANGE!(MSR_IA32_TSC),
     // - MSR_IA32_TSC_DEADLINE (0x6e0): varies depending on the elapsed time.
@@ -94,6 +94,8 @@ const MSR_EXCLUSION_LIST: [MsrRange; 10] = [
     MSR_RANGE!(MSR_K7_EVNTSEL0, 4),
     MSR_RANGE!(MSR_K7_PERFCTR0, 4),
     MSR_RANGE!(MSR_F15H_PERF_CTL0, 12),
+    // - PerfMonV2 global control and status MSRs (0xC0000300..=0xC0000303)
+    MSR_RANGE!(MSR_AMD64_PERF_CNTR_GLOBAL_STATUS, 4),
 ];
 
 fn should_exclude_msr(index: u32) -> bool {

@@ -9,14 +9,68 @@ features we want to build and improvements we want to make. Good first issues
 are labeled accordingly. We're also keen to hearing about your use cases and how
 we can support them, your ideas, and your feedback for what's already here.
 
-If you're just looking for quick feedback for an idea or proposal, open an
-[issue](https://github.com/firecracker-microvm/firecracker/issues) or chat with
-us on the [Firecracker Slack workgroup](https://firecracker-microvm.slack.com).
+If you're just looking for quick feedback for an idea or proposal, chat with us
+on the [Firecracker Slack workspace](README.md#faq--contact) or start a
+[GitHub Discussion](https://github.com/firecracker-microvm/firecracker/discussions)
+rather than opening an issue.
 
 Follow the [contribution workflow](#contribution-workflow) for submitting your
-changes to the Firecracker codebase. If you want to receive high-level but still
-commit-based feedback for a contribution, follow the
+changes to the Firecracker codebase. If you want feedback for a contribution
+proposal before building it, follow the
 [request for comments](#request-for-comments) steps instead.
+
+## Before Opening an Issue or a Pull Request
+
+Maintainer time spent triaging speculative, duplicated, or machine-generated
+submissions is time not spent reviewing real contributions. Every issue and pull
+request must follow the rules below — maintainer workflows such as release
+backports and automated dependency updates excepted. Submissions that don't may
+be closed without detailed feedback, and repeat offenders may be blocked from
+the repository.
+
+- **Only report problems that affect you directly.** Open an issue or a pull
+  request for a problem you actually hit while using Firecracker, or for a
+  feature your use case needs, and describe that real-world impact in the
+  submission. Findings produced by reading the source, by static analysis, or by
+  an AI tool — where you have not observed the problem affecting a real workload
+  — are not actionable for us. A unit test crafted to drive the code into the
+  failing state is not by itself evidence of impact: show that the problem is
+  reachable with a real Firecracker configuration and workload. If you believe
+  such a finding has security impact, follow our [security policy](SECURITY.md)
+  instead of opening a public issue; otherwise, raise it on the
+  [Firecracker Slack workspace](README.md#faq--contact) first.
+
+- **Open an issue _or_ a pull request, not both.** If you have a fix, open a
+  pull request directly and describe the problem it solves in the pull request
+  itself. File an issue only when you are not planning to fix the problem
+  yourself. Do not file an issue and immediately follow it with your own fix —
+  that doubles the triage work. (Fixing an _existing_ issue is fine, subject to
+  the next rule — including your own, if it has been triaged and no one else has
+  picked it up.) For a feature or a larger change you intend to build, seek
+  alignment first — see [request for comments](#request-for-comments) for which
+  channel to use.
+
+- **Don't claim-jump fresh issues.** If someone else just reported an issue,
+  give the reporter and the maintainers time to triage it and decide on a fix.
+  Before working on an issue you didn't report that hasn't been triaged yet,
+  comment on it and wait for a maintainer to confirm it is up for grabs. Issues
+  already labeled `good first issue` or otherwise marked as available are, of
+  course, free to pick up.
+
+- **One problem per pull request, and pace yourself.** Don't bundle unrelated
+  fixes into one pull request, and don't file batches of issues or pull requests
+  in one sitting. Open your strongest one or two, and wait for feedback on those
+  before submitting more.
+
+- **You must understand and have tested what you submit.** Using AI tools to
+  help write a contribution is fine, but you are the author: you must have built
+  and tested the change yourself, you must be able to explain it and respond to
+  review comments without pasting them back into a model, and you must disclose
+  non-trivial AI assistance in the pull request description. Your
+  `Signed-off-by` line certifies the
+  [Developer Certificate of Origin](#developer-certificate-of-origin) for the
+  whole contribution, however it was produced. Submissions that appear
+  machine-generated and whose authors cannot engage with review will be closed.
 
 ## Contribution Workflow
 
@@ -40,8 +94,18 @@ you want to merge your changes to Firecracker:
 
 ## Request for Comments
 
-If you just want to receive feedback for a contribution proposal, open an “RFC”
-(“Request for Comments”) pull request:
+If you want feedback for a contribution proposal before building it, pick the
+channel that fits the proposal. Either way, reach alignment with the maintainers
+on the design before opening a pull request that implements it — implementation
+pull requests for proposals that were never aligned on may be closed.
+
+For design-level feedback — a new feature, an architectural change, anything
+that can be discussed in prose — start a
+[GitHub Discussion](https://github.com/firecracker-microvm/firecracker/discussions).
+
+For a very technical proposal that is best evaluated as concrete changes to the
+codebase — an API draft, a prototype — open an “RFC” (“Request for Comments”)
+pull request:
 
 1. On your fork of
    [Firecracker](https://github.com/firecracker-microvm/firecracker), create a
@@ -49,7 +113,7 @@ If you just want to receive feedback for a contribution proposal, open an “RFC
 1. Create your proposal based on the existing codebase.
 1. [Create a pull request](https://help.github.com/articles/creating-a-pull-request-from-a-fork/)
    against the main branch of the Firecracker repository. Prefix your pull
-   request name with `[RFC]`.
+   request name with `[RFC]`, and link the GitHub Discussion if one exists.
 1. Discuss your proposal with the community on the pull request page (or on any
    other channel). Add the conclusion(s) of this discussion to the pull request
    page.
