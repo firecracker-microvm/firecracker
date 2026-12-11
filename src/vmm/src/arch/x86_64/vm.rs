@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kvm_bindings::{
     KVM_CAP_PMU_CAPABILITY, KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER,
@@ -12,10 +12,12 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VmFd};
 use serde::{Deserialize, Serialize};
 
+use crate::VmmError;
 use crate::arch::x86_64::generated::msr_index::{
     MSR_AMD64_PERF_CNTR_GLOBAL_STATUS, MSR_F15H_PERF_CTL0, MSR_K7_EVNTSEL0,
 };
 use crate::arch::x86_64::msr::MsrError;
+use crate::arch::x86_64::vcpu::{TscRestore, TscState};
 use crate::cpu_config::x86_64::cpuid::VENDOR_ID_AMD;
 use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
 use crate::snapshot::Persist;
@@ -24,6 +26,7 @@ use crate::vstate::bus::Bus;
 use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{GuestMemoryExtension, GuestMemoryState};
 use crate::vstate::resources::{ResourceAllocator, ResourceAllocatorState};
+use crate::vstate::vcpu::VcpuState;
 use crate::vstate::vm::{VmCommon, VmError};
 
 /// Error type for [`KvmVm::restore_state`]
@@ -65,6 +68,15 @@ pub enum KvmVmError {
     ResourceAllocator(#[from] vm_allocator::Error),
 }
 
+/// Guest clocks of a restored snapshot, kept to restore them again when the vCPUs are resumed.
+#[derive(Debug)]
+struct DeferredClocks {
+    /// Guest kvmclock at snapshot time, in nanoseconds.
+    kvmclock_ns: u64,
+    /// The TSC state of each vCPU in the snapshot.
+    tsc: Vec<Option<TscState>>,
+}
+
 /// Structure representing the current architecture's understand of what a "virtual machine" is.
 #[derive(Debug)]
 pub struct KvmVm {
@@ -77,6 +89,8 @@ pub struct KvmVm {
     xsave2_size: Option<usize>,
     /// Port IO bus
     pub pio_bus: Arc<Bus>,
+    /// Guest clocks to restore again on the next resume, see `KvmVm::defer_clock_restore`.
+    deferred_clocks: Mutex<Option<DeferredClocks>>,
 }
 
 impl KvmVm {
@@ -123,6 +137,7 @@ impl KvmVm {
             msrs_to_save,
             xsave2_size,
             pio_bus,
+            deferred_clocks: Mutex::new(None),
         })
     }
 
@@ -216,6 +231,52 @@ impl KvmVm {
             .set_irqchip(&state.ioapic)
             .map_err(KvmVmError::SetIrqChipIoAPIC)?;
         *self.resource_allocator() = ResourceAllocator::restore((), &state.resource_allocator)?;
+        Ok(())
+    }
+
+    /// Keeps the guest clocks of a restored snapshot, to restore them again when the vCPUs are
+    /// next resumed.
+    ///
+    /// KVM runs the kvmclock and the TSC of the guest from the moment they are restored, also
+    /// while the vCPUs are paused. Without restoring them again, a guest resumed some time after
+    /// its snapshot was loaded sees all that time pass at once.
+    pub(crate) fn defer_clock_restore(&self, state: &VmState, vcpu_states: &[VcpuState]) {
+        *self.deferred_clocks.lock().expect("Poisoned lock") = Some(DeferredClocks {
+            kvmclock_ns: state.clock.clock,
+            tsc: vcpu_states.iter().map(VcpuState::tsc_state).collect(),
+        });
+    }
+
+    /// Restores the guest clocks kept by [`KvmVm::defer_clock_restore`], if any.
+    ///
+    /// The vCPUs must be paused. The first vCPU moves its TSC back to the value in the snapshot
+    /// and the other vCPUs take its TSC offset, so that they all keep running on one TSC.
+    pub(crate) fn write_deferred_clocks_to_kvm(&self) -> Result<(), VmmError> {
+        let mut deferred = self.deferred_clocks.lock().expect("Poisoned lock");
+        let Some(clocks) = deferred.as_ref() else {
+            return Ok(());
+        };
+        let mut offset = None;
+        for (handle, tsc) in self.vcpus_handles().iter_mut().zip(&clocks.tsc) {
+            let Some(tsc) = *tsc else {
+                continue;
+            };
+            let restore = match offset {
+                None => TscRestore::Rewind(tsc),
+                Some(offset) => TscRestore::ReuseOffset {
+                    offset,
+                    deadline: tsc.deadline,
+                },
+            };
+            offset = handle.restore_clock(restore)?;
+        }
+        self.fd()
+            .set_clock(&kvm_clock_data {
+                clock: clocks.kvmclock_ns,
+                ..Default::default()
+            })
+            .map_err(|err| VmError::Arch(KvmVmError::SetClock(err)))?;
+        *deferred = None;
         Ok(())
     }
 
@@ -472,5 +533,23 @@ mod tests {
         let restored_state: VmState = bitcode::deserialize(&serialized_data).unwrap();
 
         vm.restore_state(&restored_state, false).unwrap();
+    }
+
+    #[test]
+    fn test_write_deferred_clocks_to_kvm() {
+        let vm = setup_vm();
+        // A snapshot whose kvmclock is far from the one of a VM created a moment ago.
+        let mut snapshot = VmState::default();
+        snapshot.clock.clock = 1 << 50;
+        vm.defer_clock_restore(&snapshot, &[]);
+
+        // This VM has no vCPU threads, so only the kvmclock is restored: it runs on from the
+        // deferred value.
+        vm.write_deferred_clocks_to_kvm().unwrap();
+        let elapsed = vm.fd().get_clock().unwrap().clock - snapshot.clock.clock;
+        assert!(
+            elapsed < 60_000_000_000,
+            "kvmclock is {elapsed} ns past the restored value"
+        );
     }
 }
