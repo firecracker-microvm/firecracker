@@ -546,6 +546,11 @@ TSC-based clock source (for example `tsc`). Otherwise KVM does not save the
 realtime clock in the snapshot, and loading it with `clock_realtime: true` fails
 with `clock_realtime requested but not present in the snapshot state`.
 
+The time a microVM spends paused between `LoadSnapshot` and its first resume is
+hidden from the guest as well: its clocks continue from the snapshot. Loads with
+`clock_realtime: true` are the exception. A snapshot taken before that first
+resume records the guest time of the snapshot that was loaded.
+
 #### Overriding host resources
 
 If a host resource is at a different location when the snapshot is loaded, for
