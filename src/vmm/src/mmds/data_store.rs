@@ -18,6 +18,7 @@ pub struct Mmds {
     is_initialized: bool,
     data_store_limit: usize,
     imds_compat: bool,
+    disable_host_get: bool,
 }
 
 /// MMDS version.
@@ -57,6 +58,8 @@ pub enum MmdsDatastoreError {
     NotFound,
     /// The MMDS data store is not initialized.
     NotInitialized,
+    /// GET /mmds is disabled.
+    GetDisabled,
     /// Token Authority error: {0}
     TokenAuthority(#[from] TokenError),
     /// Cannot retrieve value. The value has an unsupported type.
@@ -80,6 +83,7 @@ impl Mmds {
             is_initialized: false,
             data_store_limit,
             imds_compat: false,
+            disable_host_get: false,
         })
     }
 
@@ -112,6 +116,21 @@ impl Mmds {
     /// Get the compatibility with EC2 IMDS.
     pub fn imds_compat(&self) -> bool {
         self.imds_compat
+    }
+
+    /// Disable GET /mmds.
+    pub fn disable_host_get(&mut self) {
+        self.disable_host_get = true;
+    }
+
+    /// Enable GET /mmds.
+    pub fn enable_host_get(&mut self) {
+        self.disable_host_get = false;
+    }
+
+    /// Get whether GET /mmds is enabled.
+    pub fn is_host_get_enabled(&self) -> bool {
+        !self.disable_host_get
     }
 
     /// Sets the Additional Authenticated Data to be used for encryption and
@@ -168,8 +187,11 @@ impl Mmds {
     /// We do not check size of data_store before returning a result because due
     /// to limit from put/patch the data_store can not be bigger than the limit
     /// imposed by the server.
-    pub fn data_store_value(&self) -> Value {
-        self.data_store.clone()
+    pub fn data_store_value(&self) -> Result<Value, MmdsDatastoreError> {
+        if self.disable_host_get {
+            return Err(MmdsDatastoreError::GetDisabled);
+        }
+        Ok(self.data_store.clone())
     }
 
     /// Returns the serde::Value in IMDS format plaintext.
@@ -329,6 +351,31 @@ mod tests {
             .unwrap();
         mmds_json = "{\"meta-data\":{\"iam\":\"dummy\"},\"user-data\":\"10\"}";
         assert_eq!(mmds.get_data_str(), mmds_json);
+    }
+
+    #[test]
+    fn test_disable_host_get() {
+        for disable_host_get in [false, true] {
+            let mut mmds = Mmds::default();
+            if disable_host_get {
+                mmds.disable_host_get();
+            }
+            mmds.put_data(serde_json::json!({"foo": "bar"})).unwrap();
+            mmds.patch_data(serde_json::json!({"foo": "baz"})).unwrap();
+
+            let value = mmds.data_store_value();
+            if disable_host_get {
+                assert!(matches!(value, Err(MmdsDatastoreError::GetDisabled)));
+            } else {
+                assert_eq!(value.unwrap(), serde_json::json!({"foo": "baz"}));
+            }
+            // The guest can still read the data store.
+            assert_eq!(
+                mmds.get_value("/foo".to_string(), OutputFormat::Json)
+                    .unwrap(),
+                "\"baz\""
+            );
+        }
     }
 
     #[test]

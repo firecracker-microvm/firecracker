@@ -402,6 +402,65 @@ def test_mmds_dummy(uvm, version):
 
 
 @pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_mmds_get_disabled(uvm):
+    """
+    Test that disable_host_get only disables reading the data store from the
+    host.
+    """
+    test_microvm = uvm
+    test_microvm.spawn()
+
+    # Attach network device.
+    test_microvm.add_net_iface()
+    test_microvm.api.mmds_config.put(
+        network_interfaces=["eth0"], version="V2", disable_host_get=True
+    )
+
+    # Populating and updating the data store is still allowed.
+    data_store = {"latest": {"meta-data": {"ami-id": "dummy"}}}
+    test_microvm.api.mmds.put(**data_store)
+    test_microvm.api.mmds.patch(**data_store)
+
+    with pytest.raises(AssertionError, match="GET /mmds is disabled"):
+        test_microvm.api.mmds.get()
+
+    # The guest can still read the data store.
+    test_microvm.basic_config(vcpu_count=1)
+    test_microvm.start()
+    ssh_connection = test_microvm.ssh
+
+    run_guest_cmd(ssh_connection, f"ip route add {DEFAULT_IPV4} dev eth0", "")
+    token = generate_mmds_session_token(ssh_connection, DEFAULT_IPV4, token_ttl=60)
+    cmd = (
+        generate_mmds_get_request(DEFAULT_IPV4, token, app_json=False)
+        + "latest/meta-data/ami-id"
+    )
+    run_guest_cmd(ssh_connection, cmd, "dummy")
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_mmds_get_disabled_snapshot(uvm_configured, microvm_factory):
+    """
+    Test that disable_host_get is preserved across snapshot restore.
+    """
+    basevm = uvm_configured
+    basevm.add_net_iface()
+    basevm.api.mmds_config.put(network_interfaces=["eth0"], disable_host_get=True)
+    basevm.start()
+
+    snapshot = basevm.snapshot_full()
+    basevm.kill()
+    restored_vm = microvm_factory.build()
+    restored_vm.spawn()
+    restored_vm.restore_from_snapshot(snapshot, resume=True)
+
+    assert restored_vm.api.vm_config.get().json()["mmds-config"]["disable_host_get"]
+    with pytest.raises(AssertionError, match="GET /mmds is disabled"):
+        restored_vm.api.mmds.get()
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 def test_guest_mmds_hang(uvm, version):
     """
@@ -659,6 +718,7 @@ def test_mmds_snapshot(uvm_configured, microvm_factory, version, imds_compat):
         "ipv4_address": ipv4_address,
         "network_interfaces": ["eth0"],
         "imds_compat": False if imds_compat is None else imds_compat,
+        "disable_host_get": False,
     }
     response = basevm.api.vm_config.get()
     assert response.json()["mmds-config"] == expected_mmds_config

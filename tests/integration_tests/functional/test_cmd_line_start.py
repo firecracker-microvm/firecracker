@@ -509,6 +509,7 @@ def test_config_start_and_mmds_with_api(uvm, vm_config_file):
     assert response.json()["mmds-config"] == {
         "network_interfaces": ["1"],
         "imds_compat": imds_compat,
+        "disable_host_get": False,
         "ipv4_address": ipv4_address,
         "version": version,
     }

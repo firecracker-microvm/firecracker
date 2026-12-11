@@ -1661,6 +1661,7 @@ def test_get_full_config_after_restoring_snapshot(microvm_factory, uvm_configure
         "ipv4_address": "169.254.169.254",
         "network_interfaces": [net_iface.dev_name],
         "imds_compat": False,
+        "disable_host_get": False,
     }
 
     # We should expect a null entropy device
@@ -1858,6 +1859,7 @@ def test_get_full_config(uvm):
         "ipv4_address": "169.254.169.250",
         "network_interfaces": ["1"],
         "imds_compat": True,
+        "disable_host_get": False,
     }
 
     # We should expect a null entropy device

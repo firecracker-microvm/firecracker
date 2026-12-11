@@ -430,6 +430,7 @@ impl VmResources {
                 network_interfaces: vec![],
                 ipv4_address: None,
                 imds_compat: mmds_guard.imds_compat(),
+                disable_host_get: !mmds_guard.is_host_get_enabled(),
             };
 
             for net_dev in net_devs_with_mmds {
@@ -539,7 +540,12 @@ impl VmResources {
         instance_id: &str,
     ) -> Result<(), MmdsConfigError> {
         self.set_mmds_network_stack_config(&config)?;
-        self.set_mmds_basic_config(config.version, config.imds_compat, instance_id)?;
+        self.set_mmds_basic_config(
+            config.version,
+            config.imds_compat,
+            config.disable_host_get,
+            instance_id,
+        )?;
 
         Ok(())
     }
@@ -549,11 +555,17 @@ impl VmResources {
         &mut self,
         version: MmdsVersion,
         imds_compat: bool,
+        disable_host_get: bool,
         instance_id: &str,
     ) -> Result<(), MmdsConfigError> {
         let mut mmds_guard = self.locked_mmds_or_default()?;
         mmds_guard.set_version(version);
         mmds_guard.set_imds_compat(imds_compat);
+        if disable_host_get {
+            mmds_guard.disable_host_get();
+        } else {
+            mmds_guard.enable_host_get();
+        }
         mmds_guard.set_aad(instance_id);
 
         Ok(())
@@ -1435,7 +1447,13 @@ mod tests {
         let mut map = Map::new();
         map.insert("key".to_string(), Value::String("value".to_string()));
         assert_eq!(
-            resources.mmds.unwrap().lock().unwrap().data_store_value(),
+            resources
+                .mmds
+                .unwrap()
+                .lock()
+                .unwrap()
+                .data_store_value()
+                .unwrap(),
             Value::Object(map)
         );
     }
