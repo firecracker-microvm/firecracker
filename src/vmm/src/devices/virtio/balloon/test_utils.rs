@@ -10,35 +10,14 @@ use crate::devices::virtio::device::VirtioDevice;
 use crate::devices::virtio::test_utils::VirtQueue;
 
 #[cfg(test)]
-/// Max number of virtio queues.
-const BALLOON_MAX_NUM_QUEUES: usize = 5;
-
-#[cfg(test)]
 pub fn invoke_handler_for_queue_event(b: &mut Balloon, queue_index: usize) {
-    use crate::devices::virtio::balloon::{DEFLATE_INDEX, INFLATE_INDEX, STATS_INDEX};
     use crate::devices::virtio::transport::VirtioInterruptType;
 
-    let hinting_idx = b.free_page_hinting_idx();
-    let reporting_idx = b.free_page_reporting_idx();
-
-    assert!(queue_index < BALLOON_MAX_NUM_QUEUES);
+    assert!(queue_index < b.num_negotiated_queues());
     // Trigger the queue event.
     b.queue_evts[queue_index].write(1).unwrap();
-    // Handle event.
-    // Reporting -> hinting -> stats ordering is important as they will change
-    // depending on enabled features
-    match queue_index {
-        INFLATE_INDEX => b.process_inflate_queue_event().unwrap(),
-        DEFLATE_INDEX => b.process_deflate_queue_event().unwrap(),
-        idx if b.free_page_reporting() && idx == reporting_idx => {
-            b.process_free_page_reporting_queue_event().unwrap()
-        }
-        idx if b.free_page_hinting() && idx == hinting_idx => {
-            b.process_free_page_hinting_queue_event().unwrap()
-        }
-        STATS_INDEX => b.process_stats_queue_event().unwrap(),
-        _ => unreachable!(),
-    };
+    // Handle event according to negotiated queue indices.
+    b.process_queue_event(queue_index).unwrap();
     // Validate the queue operation finished successfully.
     let interrupt = b.interrupt_trigger();
     assert!(

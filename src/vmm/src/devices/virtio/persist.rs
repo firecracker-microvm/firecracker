@@ -171,8 +171,13 @@ impl VirtioDeviceState {
             return Err(PersistError::InvalidInput);
         }
 
+        // Block (multi-queue) and Balloon (optional feature queues validated in
+        // `Balloon::restore`) permit unready queues when activated.
         if self.activated
-            && self.device_type != VirtioDeviceType::Block
+            && !matches!(
+                self.device_type,
+                VirtioDeviceType::Block | VirtioDeviceType::Balloon
+            )
             && self.queues.iter().any(|queue| !queue.ready)
         {
             return Err(PersistError::InvalidInput);
@@ -390,6 +395,18 @@ mod tests {
         state
             .build_queues_checked(&mem, VirtioDeviceType::Net, state.queues.len(), max_size)
             .unwrap_err();
+
+        // Balloon allows unready optional queues at the generic layer;
+        // Balloon::restore validates that all negotiated queues are ready.
+        state.device_type = VirtioDeviceType::Balloon;
+        state
+            .build_queues_checked(
+                &mem,
+                VirtioDeviceType::Balloon,
+                state.queues.len(),
+                max_size,
+            )
+            .unwrap();
     }
 
     #[test]

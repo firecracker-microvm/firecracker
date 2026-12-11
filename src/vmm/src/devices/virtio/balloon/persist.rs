@@ -135,6 +135,12 @@ impl Persist<'_> for Balloon {
         constructor_args: Self::ConstructorArgs,
         state: &Self::State,
     ) -> Result<Self, Self::Error> {
+        let stats_offered =
+            state.virtio_state.avail_features & (1u64 << VIRTIO_BALLOON_F_STATS_VQ) != 0;
+        if stats_offered != (state.stats_polling_interval_s > 0) {
+            return Err(Self::Error::QueueRestoreError);
+        }
+
         let free_page_hinting =
             state.virtio_state.avail_features & (1u64 << VIRTIO_BALLOON_F_FREE_PAGE_HINTING) != 0;
 
@@ -177,6 +183,17 @@ impl Persist<'_> for Balloon {
             .map_err(|_| Self::Error::QueueRestoreError)?;
         balloon.avail_features = state.virtio_state.avail_features;
         balloon.acked_features = state.virtio_state.acked_features;
+
+        if state.virtio_state.activated {
+            let negotiated = balloon
+                .queues
+                .get(..balloon.num_negotiated_queues())
+                .ok_or(Self::Error::QueueRestoreError)?;
+            if negotiated.iter().any(|queue| !queue.config.ready) {
+                return Err(Self::Error::QueueRestoreError);
+            }
+        }
+
         balloon.latest_stats = state.latest_stats.create_stats();
         balloon.config_space = ConfigSpace {
             num_pages: state.config_space.num_pages,
@@ -186,7 +203,7 @@ impl Persist<'_> for Balloon {
         };
         balloon.hinting_state = state.hinting_state;
 
-        if state.virtio_state.activated && balloon.stats_enabled() {
+        if state.virtio_state.activated && balloon.stats_negotiated() {
             // Restore the stats descriptor.
             balloon.set_stats_desc_index(state.stats_desc_index);
 
@@ -203,7 +220,9 @@ impl Persist<'_> for Balloon {
 mod tests {
     use super::*;
     use crate::devices::virtio::device::VirtioDevice;
-    use crate::devices::virtio::test_utils::default_mem;
+    use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
+    use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
+    use crate::vstate::memory::GuestAddress;
 
     #[test]
     fn test_persistence() {
@@ -252,5 +271,126 @@ mod tests {
         );
         assert_eq!(restored_balloon.stats_desc_index, balloon.stats_desc_index);
         assert_eq!(restored_balloon.latest_stats, balloon.latest_stats);
+    }
+
+    #[test]
+    fn test_persistence_activated_with_declined_optional_features() {
+        let guest_mem = default_mem();
+        let mut balloon = Balloon::new(0x10, true, 2, true, true).unwrap();
+        // Negotiate only VERSION_1 and free page reporting (decline stats and hinting).
+        let acked = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_BALLOON_F_FREE_PAGE_REPORTING);
+        balloon.set_acked_features(acked);
+
+        let vq = VirtQueue::new(GuestAddress(0), &guest_mem, BALLOON_QUEUE_SIZE);
+        // Only the 3 negotiated queues (inflate=0, deflate=1, reporting=2) are configured.
+        balloon.set_queue(INFLATE_INDEX, vq.create_queue());
+        balloon.set_queue(DEFLATE_INDEX, vq.create_queue());
+        balloon.set_queue(
+            balloon.free_page_reporting_queue_idx().unwrap(),
+            vq.create_queue(),
+        );
+        balloon
+            .activate(guest_mem.clone(), default_interrupt())
+            .unwrap();
+
+        let state = balloon.save();
+        let serialized = bitcode::serialize(&state).unwrap();
+        let restored_state: BalloonState = bitcode::deserialize(&serialized).unwrap();
+        let mut restored = Balloon::restore(
+            BalloonConstructorArgs {
+                mem: guest_mem.clone(),
+            },
+            &restored_state,
+        )
+        .unwrap();
+
+        assert_eq!(restored.acked_features, acked);
+        assert_eq!(restored.num_negotiated_queues(), 3);
+        assert_eq!(restored.free_page_reporting_queue_idx(), Some(2));
+        assert!(!restored.stats_timer.is_armed());
+
+        // Activation after restore must also succeed with unnegotiated queues unready.
+        restored.activate(guest_mem, default_interrupt()).unwrap();
+        assert!(!restored.stats_timer.is_armed());
+    }
+
+    #[test]
+    fn test_restore_rejects_unready_negotiated_queue() {
+        let guest_mem = default_mem();
+        let mut balloon = Balloon::new(0, false, 1, false, true).unwrap();
+        // Activate with only inflate/deflate negotiated.
+        balloon.set_acked_features(1u64 << VIRTIO_F_VERSION_1);
+        let vq = VirtQueue::new(GuestAddress(0), &guest_mem, BALLOON_QUEUE_SIZE);
+        balloon.set_queue(INFLATE_INDEX, vq.create_queue());
+        balloon.set_queue(DEFLATE_INDEX, vq.create_queue());
+        balloon
+            .activate(guest_mem.clone(), default_interrupt())
+            .unwrap();
+
+        // Unmodified saved state must restore cleanly.
+        let state = balloon.save();
+        Balloon::restore(
+            BalloonConstructorArgs {
+                mem: guest_mem.clone(),
+            },
+            &state,
+        )
+        .unwrap();
+
+        // Corrupt the saved state so STATS_VQ appears negotiated while queue 2 is not ready.
+        let mut bad_optional = state.clone();
+        bad_optional.virtio_state.acked_features |= 1u64 << VIRTIO_BALLOON_F_STATS_VQ;
+        let err = Balloon::restore(
+            BalloonConstructorArgs {
+                mem: guest_mem.clone(),
+            },
+            &bad_optional,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BalloonError::QueueRestoreError));
+
+        // Mandatory queues must still be rejected when unready on an activated snapshot.
+        let mut bad_mandatory = state;
+        bad_mandatory.virtio_state.queues[INFLATE_INDEX] =
+            bad_mandatory.virtio_state.queues[STATS_INDEX].clone();
+        let err = Balloon::restore(BalloonConstructorArgs { mem: guest_mem }, &bad_mandatory)
+            .unwrap_err();
+        assert!(matches!(err, BalloonError::QueueRestoreError));
+    }
+
+    #[test]
+    fn test_restore_rejects_inconsistent_stats_feature() {
+        let guest_mem = default_mem();
+
+        // Offered feature set while stats_polling_interval_s == 0.
+        let balloon = Balloon::new(0, false, 0, false, false).unwrap();
+        let mut state = balloon.save();
+        state.virtio_state.avail_features |= 1u64 << VIRTIO_BALLOON_F_STATS_VQ;
+        let err = Balloon::restore(
+            BalloonConstructorArgs {
+                mem: guest_mem.clone(),
+            },
+            &state,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BalloonError::QueueRestoreError));
+
+        // Offered feature cleared while stats_polling_interval_s > 0.
+        let balloon = Balloon::new(0, false, 1, false, false).unwrap();
+        let mut state = balloon.save();
+        state.virtio_state.avail_features &= !(1u64 << VIRTIO_BALLOON_F_STATS_VQ);
+        let err = Balloon::restore(BalloonConstructorArgs { mem: guest_mem }, &state).unwrap_err();
+        assert!(matches!(err, BalloonError::QueueRestoreError));
+    }
+
+    #[test]
+    fn test_restore_rejects_unoffered_acked_features() {
+        let guest_mem = default_mem();
+        let balloon = Balloon::new(0, false, 0, false, false).unwrap();
+        let mut state = balloon.save();
+        state.virtio_state.acked_features |= 1u64 << VIRTIO_BALLOON_F_FREE_PAGE_REPORTING;
+
+        let err = Balloon::restore(BalloonConstructorArgs { mem: guest_mem }, &state).unwrap_err();
+        assert!(matches!(err, BalloonError::QueueRestoreError));
     }
 }
