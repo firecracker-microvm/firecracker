@@ -735,9 +735,12 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
         let start_time = Instant::now();
 
         // Set the features again, now they are negotiated with the guest
-        // driver as well.
+        // driver as well. Keep PROTOCOL_FEATURES when the backend negotiated
+        // it, since guests never negotiate this bit.
+        let features = self.acked_features
+            | (self.avail_features & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits());
         self.vu_handle
-            .set_features(self.acked_features)
+            .set_features(features)
             .and_then(|()| self.vu_handle.update_mem_table(&mem))
             .and_then(|()| {
                 self.queues
@@ -862,6 +865,7 @@ pub(crate) mod tests {
     /// can tell an index-preserving setup from an index-compacting one.
     #[derive(Default)]
     pub(crate) struct VringCalls {
+        pub features: Vec<u64>,
         pub num: Vec<usize>,
         pub addr: Vec<usize>,
         pub base: Vec<usize>,
@@ -902,7 +906,8 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn set_features(&self, _features: u64) -> Result<(), vhost::Error> {
+        fn set_features(&self, features: u64) -> Result<(), vhost::Error> {
+            self.calls.borrow_mut().features.push(features);
             Ok(())
         }
 
@@ -1014,6 +1019,23 @@ pub(crate) mod tests {
 
         let calls = device.vu_handle.vu.calls.borrow();
         assert!(calls.num.is_empty());
+    }
+
+    #[test]
+    fn test_activate_preserves_protocol_features() {
+        let (_tmp_dir, tmp_socket_path) = create_tmp_socket();
+        let mut device = recording_device(tmp_socket_path, 1);
+        let proto_bit = VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+        // Simulate a backend that negotiated PROTOCOL_FEATURES plus feature bit 0,
+        // and a guest that overwrote page 0 with only bit 0.
+        device.avail_features = proto_bit | 1;
+        device.acked_features = 1;
+        ready_queue(&mut device, 0);
+
+        device.activate(test_mem(), default_interrupt()).unwrap();
+
+        let calls = device.vu_handle.vu.calls.borrow();
+        assert_eq!(calls.features.last().copied(), Some(proto_bit | 1));
     }
 
     #[test]

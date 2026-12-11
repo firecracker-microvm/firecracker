@@ -181,14 +181,23 @@ pub trait VirtioDevice: AsAny + MutEventSubscriber + Send {
         }
     }
 
-    /// Acknowledges that this set of features should be enabled.
+    /// Acknowledges that this set of features should be enabled for the given 32-bit page,
+    /// replacing any previously acknowledged bits in that page.
     fn ack_features_by_page(&mut self, page: u32, value: u32) {
-        let mut v = match page {
-            0 => u64::from(value),
-            1 => u64::from(value) << 32,
+        if self.is_activated() {
+            warn!(
+                "[{}] cannot acknowledge features while device is activated",
+                self.label()
+            );
+            return;
+        }
+
+        let (mask, mut v) = match page {
+            0 => (0x0000_0000_FFFF_FFFFu64, u64::from(value)),
+            1 => (0xFFFF_FFFF_0000_0000u64, u64::from(value) << 32),
             _ => {
                 warn!("Cannot acknowledge unknown features page: {}", page);
-                0u64
+                return;
             }
         };
 
@@ -200,7 +209,7 @@ pub trait VirtioDevice: AsAny + MutEventSubscriber + Send {
             // Don't count these features as acked.
             v &= !unrequested_features;
         }
-        self.set_acked_features(self.acked_features() | v);
+        self.set_acked_features((self.acked_features() & !mask) | v);
     }
 
     /// Returns the full device-specific configuration as a byte slice.
@@ -341,6 +350,7 @@ pub(crate) mod tests {
         avail_features: u64,
         acked_features: u64,
         config: Vec<u8>,
+        activated: bool,
     }
 
     impl MutEventSubscriber for MockVirtioDevice {
@@ -404,7 +414,7 @@ pub(crate) mod tests {
         }
 
         fn is_activated(&self) -> bool {
-            todo!()
+            self.activated
         }
 
         fn deactivate(&mut self) {
@@ -430,6 +440,7 @@ pub(crate) mod tests {
             avail_features: 0,
             acked_features: 0,
             config: vec![],
+            activated: false,
         };
         assert_eq!(device.label().to_string(), "Net:mock");
     }
@@ -440,6 +451,7 @@ pub(crate) mod tests {
             avail_features: 0,
             acked_features: 0,
             config: vec![],
+            activated: false,
         };
 
         let mock_feature_1 = 1u64;
@@ -462,6 +474,7 @@ pub(crate) mod tests {
             avail_features: features,
             acked_features: 0,
             config: vec![],
+            activated: false,
         };
 
         assert_eq!(
@@ -481,11 +494,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_ack_features_by_page_overwrites_page() {
+        let avail: u64 = 0x1122_3344_5566_7788;
+        let mut device = MockVirtioDevice {
+            avail_features: avail,
+            acked_features: 0,
+            config: vec![],
+            activated: false,
+        };
+
+        // First pass: acknowledge all available features on both pages.
+        device.ack_features_by_page(0, 0x5566_7788);
+        device.ack_features_by_page(1, 0x1122_3344);
+        assert_eq!(device.acked_features, avail);
+
+        // Second pass (as Linux does after drv->validate() clears bits):
+        // rewriting page 0 replaces page 0 bits while preserving page 1.
+        device.ack_features_by_page(0, 0x5500_0088);
+        assert_eq!(device.acked_features, 0x1122_3344_5500_0088);
+
+        // Rewriting page 1 replaces page 1 bits while preserving page 0.
+        device.ack_features_by_page(1, 0x0022_0000);
+        assert_eq!(device.acked_features, 0x0022_0000_5500_0088);
+
+        // Unknown pages are ignored without modifying pages 0 or 1.
+        device.ack_features_by_page(2, u32::MAX);
+        assert_eq!(device.acked_features, 0x0022_0000_5500_0088);
+
+        // Unoffered bits are masked out while clearing previously acked bits.
+        device.ack_features_by_page(0, !0x5566_7788);
+        assert_eq!(device.acked_features, 0x0022_0000_0000_0000);
+
+        // Once activated, feature writes must be ignored.
+        device.activated = true;
+        device.ack_features_by_page(0, 0x5566_7788);
+        device.ack_features_by_page(1, 0x1122_3344);
+        assert_eq!(device.acked_features, 0x0022_0000_0000_0000);
+    }
+
+    #[test]
     fn test_read_config_default() {
         let device = MockVirtioDevice {
             avail_features: 0,
             acked_features: 0,
             config: vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22],
+            activated: false,
         };
 
         // Exact read within bounds.
@@ -518,6 +571,7 @@ pub(crate) mod tests {
             avail_features: 0,
             acked_features: 0,
             config: vec![],
+            activated: false,
         };
         let mut buf = [0xFF; 4];
         empty_device.read_config(0, &mut buf);

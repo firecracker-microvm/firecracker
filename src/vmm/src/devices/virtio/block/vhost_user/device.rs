@@ -321,7 +321,10 @@ where
     }
 
     fn set_acked_features(&mut self, acked_features: u64) {
-        self.acked_features = acked_features;
+        // Always retain PROTOCOL_FEATURES when negotiated with the backend,
+        // since guest drivers never negotiate it in page 0.
+        self.acked_features = acked_features
+            | (self.avail_features & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits());
     }
 
     fn num_queues(&self) -> usize {
@@ -372,9 +375,12 @@ where
 
         let start_time = Instant::now();
         // Setting features again, because now we negotiated them
-        // with guest driver as well.
+        // with guest driver as well. Keep PROTOCOL_FEATURES when the backend
+        // negotiated it, since guests never negotiate this bit.
+        let features = self.acked_features
+            | (self.avail_features & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits());
         self.vu_handle
-            .set_features(self.acked_features)
+            .set_features(features)
             .and_then(|()| self.vu_handle.update_mem_table(&mem))
             .and_then(|()| {
                 self.vu_handle.setup_queue(
@@ -916,5 +922,137 @@ mod tests {
         assert!(unsafe { *vhost_block.vu_handle.vu.memory_is_set.get() });
         assert!(unsafe { *vhost_block.vu_handle.vu.vring_enabled.get() });
         assert!(vhost_block.is_activated());
+    }
+
+    #[test]
+    fn test_ack_features_by_page_preserves_protocol_features() {
+        use std::cell::Cell;
+
+        struct ProtocolFeatureMaster {
+            last_features: Cell<u64>,
+        }
+
+        impl VhostUserHandleBackend for ProtocolFeatureMaster {
+            fn from_stream(_sock: UnixStream, _max_queue_num: u64) -> Self {
+                Self {
+                    last_features: Cell::new(0),
+                }
+            }
+
+            fn set_owner(&self) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn set_hdr_flags(&self, _flags: VhostUserHeaderFlag) {}
+
+            fn get_features(&self) -> Result<u64, vhost::Error> {
+                Ok(VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits() | (1 << VIRTIO_BLK_F_RO))
+            }
+
+            fn get_protocol_features(&mut self) -> Result<VhostUserProtocolFeatures, vhost::Error> {
+                Ok(VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::REPLY_ACK)
+            }
+
+            fn set_protocol_features(
+                &mut self,
+                _features: VhostUserProtocolFeatures,
+            ) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn get_config(
+                &mut self,
+                _offset: u32,
+                _size: u32,
+                _flags: VhostUserConfigFlags,
+                _buf: &[u8],
+            ) -> Result<(VhostUserConfig, VhostUserConfigPayload), vhost::Error> {
+                Ok((VhostUserConfig::default(), vec![]))
+            }
+
+            fn set_features(&self, features: u64) -> Result<(), vhost::Error> {
+                self.last_features.set(features);
+                Ok(())
+            }
+
+            fn set_mem_table(
+                &self,
+                _regions: &[VhostUserMemoryRegionInfo],
+            ) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn set_vring_num(&self, _queue_index: usize, _num: u16) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn set_vring_addr(
+                &self,
+                _queue_index: usize,
+                _config_data: &VringConfigData,
+            ) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn set_vring_base(&self, _queue_index: usize, _base: u16) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn set_vring_call(
+                &self,
+                _queue_index: usize,
+                _fd: &EventFd,
+            ) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn set_vring_kick(
+                &self,
+                _queue_index: usize,
+                _fd: &EventFd,
+            ) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+
+            fn set_vring_enable(
+                &mut self,
+                _queue_index: usize,
+                _enable: bool,
+            ) -> Result<(), vhost::Error> {
+                Ok(())
+            }
+        }
+
+        impl MutEventSubscriber for VhostUserBlockImpl<ProtocolFeatureMaster> {
+            fn process(&mut self, _: Events, _: &mut EventOps) {}
+            fn init(&mut self, _: &mut EventOps) {}
+        }
+
+        let (_tmp_dir, tmp_socket_path) = create_tmp_socket();
+        let config = VhostUserBlockConfig {
+            drive_id: "test_proto_features".to_string(),
+            partuuid: None,
+            is_root_device: false,
+            cache_type: CacheType::Writeback,
+            socket: tmp_socket_path,
+        };
+        let mut vhost_block = VhostUserBlockImpl::<ProtocolFeatureMaster>::new(config).unwrap();
+
+        // Guest writes page 0 without VHOST_USER_F_PROTOCOL_FEATURES (bit 30).
+        vhost_block.ack_features_by_page(0, 1u32 << VIRTIO_BLK_F_RO);
+        let expected = VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits() | (1 << VIRTIO_BLK_F_RO);
+        assert_eq!(vhost_block.acked_features(), expected);
+
+        let region_size = 0x10000;
+        let file = TempFile::new().unwrap().into_file();
+        file.set_len(region_size as u64).unwrap();
+        let guest_memory = create_mem(file, &[(GuestAddress(0x0), region_size)], libc::MAP_SHARED);
+        let q = VirtQueue::new(GuestAddress(0), &guest_memory, 16);
+        vhost_block.queues[0] = q.create_queue();
+
+        vhost_block
+            .activate(guest_memory, default_interrupt())
+            .unwrap();
+        assert_eq!(vhost_block.vu_handle.vu.last_features.get(), expected);
     }
 }
