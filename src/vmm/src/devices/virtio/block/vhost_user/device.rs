@@ -497,6 +497,10 @@ mod tests {
                 Ok(())
             }
 
+            fn get_queue_num(&mut self) -> Result<u64, vhost::Error> {
+                Ok(NUM_QUEUES)
+            }
+
             fn get_config(
                 &mut self,
                 _offset: u32,
@@ -557,7 +561,7 @@ mod tests {
         );
         assert_eq!(
             vhost_block.vu_device.vu_acked_protocol_features,
-            VhostUserProtocolFeatures::CONFIG.bits()
+            (VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::MQ).bits()
         );
         assert_eq!(
             unsafe { &*vhost_block.vu_device.vu_handle.vu.hdr_flags.get() }.bits(),

@@ -45,14 +45,16 @@ impl From<VhostUserDeviceError> for VhostUserBlockError {
             VhostUserDeviceError::Interrupt(err) => Self::Interrupt(err),
             VhostUserDeviceError::DeviceNotActive => Self::DeviceNotActive,
             // Block builds its config from constants, so the only ones of these
-            // it can actually hit come from the backend: not acking CONFIG, or
-            // under-filling the config space. They are listed rather
+            // it can actually hit come from the backend: not acking CONFIG,
+            // under-filling the config space, or a queue maximum of 0. They are
+            // listed rather
             // than caught by a wildcard so that a new variant on the generic
             // error does not compile until it has been considered here.
             err @ (VhostUserDeviceError::InvalidNumQueues(_)
             | VhostUserDeviceError::InvalidConfigSpaceSize(_)
             | VhostUserDeviceError::InvalidQueueSize(_)
             | VhostUserDeviceError::TooManyQueues(..)
+            | VhostUserDeviceError::BackendQueueLimit(..)
             | VhostUserDeviceError::ShortConfigSpace(..)
             | VhostUserDeviceError::ConfigFeatureNotNegotiated) => Self::VhostUserDevice(err),
         }
