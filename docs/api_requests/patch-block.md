@@ -19,9 +19,13 @@ guest driver which will update the size of the raw block device. With that being
 said, a sequence which performs resizing/altering of the block underlying host
 file followed by a PATCH /drives API call is not an atomic operation as the
 guest can also modify the block file via emulation during the sequence, if the
-raw block device is mounted or accessible. Multiqueue follows the same update
-path, but Firecracker updates each queue separately, so in-flight I/O can
-observe a partially updated device.
+raw block device is mounted or accessible.
+
+On a drive with `num_queues` set, Firecracker switches every queue or none: if
+any queue cannot open the new file, all of them stay on the old one and the
+request fails. Before switching an active drive, Firecracker stops each queue,
+waits for its requests in flight to complete and flushes the old file. Requests
+a queue has not picked up by then are processed after the update.
 
 ### Supported use case
 
