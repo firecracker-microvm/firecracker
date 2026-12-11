@@ -24,7 +24,7 @@ Firecracker calls a sandbox an *enclave* in its API, configuration and error
 messages, for example `PUT /enclave` and the `enclave` key of the configuration
 file. For more about the naming, see [Enclave](#glossary) in the glossary.
 
-![Nitro Sandbox architecture](../images/enclave-architecture.png?raw=true "Nitro Sandbox architecture")
+![Nitro Sandbox architecture](../images/enclave-architecture.png "Nitro Sandbox architecture")
 
 The guest inside the sandbox runs a standard Linux kernel with virtio-pci
 drivers, plus the DMB (Device Memory Buffer) virtio patches in confidential
