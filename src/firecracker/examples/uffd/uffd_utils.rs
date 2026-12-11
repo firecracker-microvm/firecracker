@@ -312,7 +312,7 @@ impl Runtime {
         // Poll the stream for Firecracker's handshake
         pollfds.push(libc::pollfd {
             fd: self.stream.as_raw_fd(),
-            events: libc::POLLIN,
+            events: libc::POLLIN | libc::POLLRDHUP,
             revents: 0,
         });
 
@@ -332,6 +332,17 @@ impl Runtime {
                 if nready == 0 {
                     break;
                 }
+
+                // Firecracker keeps the control socket open for its lifetime.
+                // A closed peer can report POLLIN together with POLLHUP or
+                // POLLRDHUP. Reading it would interpret EOF as a new handshake.
+                if pollfds[i].fd == self.stream.as_raw_fd()
+                    && pollfds[i].revents & (libc::POLLRDHUP | libc::POLLHUP) != 0
+                {
+                    println!("INFO: Firecracker disconnected; stopping UFFD handler");
+                    return;
+                }
+
                 if pollfds[i].revents & libc::POLLIN != 0 {
                     nready -= 1;
                     if pollfds[i].fd == self.stream.as_raw_fd() {
@@ -368,7 +379,7 @@ impl Runtime {
                     }
                 }
             }
-            // If connection is closed, we can skip the socket from being polled.
+            // Stop polling closed UFFD descriptors.
             pollfds.retain(|pollfd| pollfd.revents & (libc::POLLRDHUP | libc::POLLHUP) == 0);
         }
     }
@@ -377,7 +388,9 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use std::mem::MaybeUninit;
+    use std::net::Shutdown;
     use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
 
     use vmm_sys_util::eventfd::EventFd;
     use vmm_sys_util::tempdir::TempDir;
@@ -386,6 +399,71 @@ mod tests {
     use super::*;
 
     unsafe impl Send for Runtime {}
+
+    #[test]
+    fn test_runtime_peer_closed_before_handshake() {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+
+        let backing = TempFile::new().unwrap();
+        backing.as_file().set_len(0x1000).unwrap();
+        let file = backing.as_file().try_clone().unwrap();
+        let mut runtime = Runtime::new(stream, Some(file));
+        runtime.run(|_| panic!("No UFFD was transferred"));
+        assert!(runtime.uffds.is_empty());
+    }
+
+    #[test]
+    fn test_runtime_peer_write_shutdown_before_handshake() {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        // EOF does not require a full close: keep the peer's read side open.
+        peer.shutdown(Shutdown::Write).unwrap();
+
+        let backing = TempFile::new().unwrap();
+        backing.as_file().set_len(0x1000).unwrap();
+        let file = backing.as_file().try_clone().unwrap();
+        let mut runtime = Runtime::new(stream, Some(file));
+        runtime.run(|_| panic!("No UFFD was transferred"));
+        assert!(runtime.uffds.is_empty());
+    }
+
+    #[test]
+    fn test_runtime_peer_closed_after_handshake() {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let backing = TempFile::new().unwrap();
+            backing.as_file().set_len(0x1000).unwrap();
+            let file = backing.as_file().try_clone().unwrap();
+            let mut runtime = Runtime::new(stream, Some(file));
+            runtime.run(|handler| {
+                assert_eq!(handler.mem_regions.len(), 1);
+                // A signalled eventfd stays readable. Signal once the runtime
+                // has received its descriptor, without accessing real UFFD.
+                let _ = ready_tx.try_send(());
+            });
+            assert_eq!(runtime.uffds.len(), 1);
+            done_tx.send(()).unwrap();
+        });
+
+        let mappings = vec![GuestRegionMapping {
+            base_host_virt_addr: 0,
+            size: 0x1000,
+            offset: 0,
+            page_size: 4096,
+        }];
+        let message = serde_json::to_vec(&mappings).unwrap();
+        let dummy_uffd = EventFd::new(0).unwrap();
+        dummy_uffd.write(1).unwrap();
+        peer.send_with_fd(message.as_slice(), dummy_uffd.as_raw_fd())
+            .unwrap();
+
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(peer);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+    }
 
     #[test]
     fn test_runtime() {
@@ -449,9 +527,8 @@ mod tests {
             assert_eq!((*runtime_ptr).uffds.len(), 2);
         }
 
-        // there is no way to properly stop runtime, so
-        // we send a message with an incorrect memory region
-        // to cause runtime thread to panic
+        // Malformed mappings must still cause the runtime to panic rather
+        // than being mistaken for an orderly peer disconnect.
         let error_memory_region = vec![GuestRegionMapping {
             base_host_virt_addr: 0,
             size: 0,
@@ -507,8 +584,8 @@ mod tests {
             assert_eq!(received.metadata().unwrap().len(), 0x2000);
         }
 
-        // Closing the connection makes the runtime give up on the handshake and panic.
+        // Closing the connection stops the runtime cleanly.
         drop(stream);
-        runtime_thread.join().unwrap_err();
+        runtime_thread.join().unwrap();
     }
 }

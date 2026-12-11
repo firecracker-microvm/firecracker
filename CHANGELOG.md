@@ -197,6 +197,12 @@ and this project adheres to
   mask wider than 32 bits, which was silently truncated or compared the upper 32
   bits. The default seccomp filters are not affected.
 
+- Fixed the UFFD handshake advertising a 4096 byte `page_size` (and
+  `page_size_kib`) on hosts with a larger base page size, such as 64K aarch64
+  hosts. The value is now the host base page size, or 2 MiB with hugetlbfs, so
+  external page fault handlers align fault addresses and size memory operations
+  correctly.
+
 - [#6490](https://github.com/firecracker-microvm/firecracker/issues/6490): Fixed
   the jailer not creating `/dev/nitro_enclaves` and `/dev/userfaultfd` in the
   jail when their minor number is below 100. The kernel pads such minors with
