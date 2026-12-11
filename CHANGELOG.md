@@ -193,6 +193,10 @@ and this project adheres to
   virtio-pmem and memory hotplug failing to start for guests with more than 256
   GiB of memory.
 
+- [#6580](https://github.com/firecracker-microvm/firecracker/pull/6580): ARM
+  guests can now use more than 254 GiB of memory. Before, memory above that was
+  not visible to the guest.
+
 - [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
   `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
   `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of
