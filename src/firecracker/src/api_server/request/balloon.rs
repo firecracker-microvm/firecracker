@@ -94,9 +94,13 @@ where
             )))
         }
         (Some("hinting"), body) => parse_patch_hinting(body, path_tokens),
-        (_, Some(body)) => Ok(ParsedRequest::new_sync(VmmAction::UpdateBalloon(
+        (None, Some(body)) => Ok(ParsedRequest::new_sync(VmmAction::UpdateBalloon(
             serde_json::from_slice::<BalloonUpdateConfig>(body.raw())?,
         ))),
+        (Some(path), Some(_)) => Err(RequestError::Generic(
+            StatusCode::BadRequest,
+            format!("Unrecognized PATCH request path `{path}`."),
+        )),
         (_, None) => method_to_error(Method::Patch),
     }
 }
@@ -177,6 +181,11 @@ mod tests {
         // PATCH on unrecognized path.
         let body = r#"{
             "fields": "dummy_field"
+        }"#;
+        parse_patch_balloon(Some(&Body::new(body)), ["config"].into_iter()).unwrap_err();
+
+        let body = r#"{
+            "amount_mib": 100
         }"#;
         parse_patch_balloon(Some(&Body::new(body)), ["config"].into_iter()).unwrap_err();
 
