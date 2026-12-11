@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test VMclock device emulation"""
 
+import platform
+
 import pytest
 from tenacity import Retrying, stop_after_delay, wait_fixed
 
@@ -66,7 +68,8 @@ def test_vmclock_read_fields(uvm_booted, use_mmap):
     assert vmclock["VMCLOCK_FLAG_VM_GEN_COUNTER_PRESENT"] == "true"
     assert vmclock["VMCLOCK_FLAG_NOTIFICATION_PRESENT"] == "true"
     assert vmclock["VMCLOCK_MAGIC"] == "0x4b4c4356"
-    assert vmclock["VMCLOCK_SIZE"] == "0x1000"
+    expected_size = 65536 if platform.machine() == "aarch64" else 4096
+    assert int(vmclock["VMCLOCK_SIZE"], 16) == expected_size
     assert vmclock["VMCLOCK_VERSION"] == "1"
     assert vmclock["VMCLOCK_CLOCK_STATUS"] == "0"
     assert vmclock["VMCLOCK_COUNTER_ID"] == "255"

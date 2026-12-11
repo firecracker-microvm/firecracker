@@ -24,7 +24,12 @@ use crate::vstate::resources::ResourceAllocator;
 // SAFETY: `vmclock_abi` is a POD
 unsafe impl ByteValued for vmclock_abi {}
 
-// We are reserving a physical page to expose the [`VmClock`] data
+// Linux exposes `/dev/vmclock0` only when this region covers a guest page.
+// Reserve and align to the largest supported Arm guest page, regardless of
+// the host page size. The same region also supports 4 KiB and 16 KiB guests.
+#[cfg(target_arch = "aarch64")]
+pub const VMCLOCK_SIZE: u32 = 0x1_0000;
+#[cfg(target_arch = "x86_64")]
 pub const VMCLOCK_SIZE: u32 = 0x1000;
 
 // Write a value in `vmclock_abi` both in the Firecracker-managed state
@@ -111,6 +116,14 @@ impl VmClock {
         })
     }
 
+    /// Size in bytes of the guest memory region of this device.
+    ///
+    /// This is the size stored in the device state, so a device restored from an older
+    /// snapshot keeps its original (smaller) region.
+    pub fn region_size(&self) -> u64 {
+        u64::from(self.inner.size)
+    }
+
     /// Activate [`VmClock`] device
     pub fn activate(&self, mem: &GuestMemoryMmap) -> Result<(), VmClockError> {
         mem.check_range_plugged(self.guest_address, self.inner.as_slice().len())?;
@@ -194,6 +207,16 @@ impl<'a> Persist<'a> for VmClock {
 
 impl Aml for VmClock {
     fn append_aml_bytes(&self, v: &mut Vec<u8>) -> Result<(), aml::AmlError> {
+        let last_offset = self
+            .region_size()
+            .checked_sub(1)
+            .ok_or(aml::AmlError::AddressRange)?;
+        let end = self
+            .guest_address
+            .0
+            .checked_add(last_offset)
+            .ok_or(aml::AmlError::AddressRange)?;
+
         aml::Device::new(
             "_SB_.VCLK".try_into()?,
             vec![
@@ -212,7 +235,7 @@ impl Aml for VmClock {
                         aml::AddressSpaceCacheable::Cacheable,
                         false,
                         self.guest_address.0,
-                        self.guest_address.0 + VMCLOCK_SIZE as u64 - 1,
+                        end,
                     )?]),
                 )?,
             ],
@@ -223,13 +246,15 @@ impl Aml for VmClock {
 
 #[cfg(test)]
 mod tests {
+    use acpi_tables::Aml;
+    use vm_allocator::AllocPolicy;
     use vm_memory::{Bytes, GuestAddress};
 
     use crate::arch;
     use crate::devices::acpi::generated::vmclock_abi::vmclock_abi;
     use crate::devices::acpi::vmclock::{VMCLOCK_SIZE, VmClock};
     use crate::snapshot::Persist;
-    use crate::test_utils::single_region_mem;
+    use crate::test_utils::{single_region_mem, single_region_mem_at};
     use crate::utils::u64_to_usize;
     use crate::vstate::resources::ResourceAllocator;
 
@@ -240,6 +265,93 @@ mod tests {
     fn default_vmclock() -> VmClock {
         let mut resource_allocator = ResourceAllocator::new();
         VmClock::new(&mut resource_allocator).unwrap()
+    }
+
+    /// Check that neighbouring allocations cannot share the VMClock region.
+    #[test]
+    fn test_region_allocation() {
+        let mut allocator = ResourceAllocator::new();
+        let neighbour = allocator
+            .system_memory
+            .allocate(16, 16, AllocPolicy::LastMatch)
+            .unwrap();
+        let vmclock = VmClock::new(&mut allocator).unwrap();
+        let size = u64::from(vmclock.inner.size);
+
+        assert_eq!(vmclock.inner.size, VMCLOCK_SIZE);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(size, 65536);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(size, 4096);
+        assert_eq!(vmclock.guest_address.0 % size, 0);
+        assert!(vmclock.guest_address.0 >= arch::SYSTEM_MEM_START);
+        assert!(vmclock.guest_address.0 + size <= neighbour.start());
+        allocator
+            .system_memory
+            .allocate(
+                1,
+                1,
+                AllocPolicy::ExactMatch(vmclock.guest_address.0 + size - 1),
+            )
+            .unwrap_err();
+    }
+
+    /// Keep the original address and ABI size when restoring a 4 KiB device.
+    #[test]
+    fn test_restore_legacy_region() {
+        let mut state = default_vmclock().save();
+        state.inner.size = 0x1000;
+        state.guest_address = arch::SYSTEM_MEM_START + arch::SYSTEM_MEM_SIZE - 0x2000;
+        let mem = single_region_mem_at(state.guest_address, 0x1000);
+        let mut vmclock = VmClock::restore((), &state).unwrap();
+
+        vmclock.activate(&mem).unwrap();
+        vmclock.do_post_restore(&mem).unwrap();
+
+        let guest_data: vmclock_abi = mem.read_obj(vmclock.guest_address).unwrap();
+        assert_eq!(guest_data.size, state.inner.size);
+        assert_eq!(vmclock.save().guest_address, state.guest_address);
+        assert_eq!(guest_data.vm_generation_counter, 1);
+        assert_eq!(guest_data.disruption_marker, 1);
+    }
+
+    /// Match the ACPI memory descriptor to the saved region, including legacy sizes.
+    #[test]
+    fn test_region_aml() {
+        for size in [0x1000, VMCLOCK_SIZE] {
+            let mut state = default_vmclock().save();
+            state.inner.size = size;
+            let vmclock = VmClock::restore((), &state).unwrap();
+            let mut bytes = Vec::new();
+            vmclock.append_aml_bytes(&mut bytes).unwrap();
+
+            // QWord memory descriptors start with tag 0x8a and length 43.
+            let offset = bytes.windows(3).position(|b| b == [0x8a, 43, 0]).unwrap();
+            let descriptor = &bytes[offset..offset + 46];
+            let start = u64::from_le_bytes(descriptor[14..22].try_into().unwrap());
+            let end = u64::from_le_bytes(descriptor[22..30].try_into().unwrap());
+            let length = u64::from_le_bytes(descriptor[38..46].try_into().unwrap());
+
+            assert_eq!(start, state.guest_address);
+            assert_eq!(end, start + u64::from(size) - 1);
+            assert_eq!(length, u64::from(size));
+        }
+    }
+
+    /// Reject empty or overflowing regions instead of emitting invalid ACPI resources.
+    #[test]
+    fn test_invalid_region_aml() {
+        for (address, size) in [(0, 0), (u64::MAX, 2)] {
+            let mut state = default_vmclock().save();
+            state.guest_address = address;
+            state.inner.size = size;
+            let vmclock = VmClock::restore((), &state).unwrap();
+
+            assert!(matches!(
+                vmclock.append_aml_bytes(&mut Vec::new()),
+                Err(acpi_tables::aml::AmlError::AddressRange)
+            ));
+        }
     }
 
     #[test]

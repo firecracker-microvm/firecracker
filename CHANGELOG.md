@@ -189,6 +189,15 @@ and this project adheres to
 
 ### Fixed
 
+- [#6511](https://github.com/firecracker-microvm/firecracker/issues/6511): Fixed
+  VMClock on AArch64 guests that use 64 KiB pages, which could not expose
+  `/dev/vmclock0` because the 4 KiB region was smaller than a guest page. New
+  AArch64 microVMs now reserve a 64 KiB-aligned, 64 KiB region, which also works
+  for 4 KiB and 16 KiB pages. Snapshots keep their original region address and
+  size. x86_64 regions remain 4 KiB. Guests booted through the device tree need
+  a VMClock driver with `amazon,vmclock` support. See the
+  [snapshot docs](docs/snapshotting/snapshot-support.md#userspace-notifications-of-loading-snapshots).
+
 - [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
   `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
   `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of
