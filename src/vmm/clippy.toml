@@ -6,8 +6,9 @@ disallowed-macros = [
 ]
 
 # Reading from a file descriptor into a `VolatileSlice` through vm-memory marks the whole slice
-# dirty if the read fails, pages it never wrote to included. Read into a copy of the slice that
-# carries no bitmap and mark exactly the bytes read instead; see `SyncFileEngine::read`.
+# dirty if the read fails, pages it never wrote to included. Either read into a copy of the slice
+# that carries no bitmap and mark exactly the bytes read (see `IoVecBufferMut`), or read through a
+# type whose own `ReadVolatile` marks only what it read (see `FileAt` in the block Sync engine).
 # Marking non-written/non-populated pages as dirty can lead to corruption for snapshots created
 # by an external process while UFFD is still registered.
 disallowed-methods = [

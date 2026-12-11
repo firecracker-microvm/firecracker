@@ -178,6 +178,10 @@ and this project adheres to
   x86_64.
 - [#6548](https://github.com/firecracker-microvm/firecracker/pull/6548): Guests
   on AMD hosts no longer have a PMU, so `perf` falls back to software events.
+- [#6289](https://github.com/firecracker-microvm/firecracker/pull/6289): The
+  `Sync` block IO engine now reads and writes with `pread`/`pwrite`. Custom
+  seccomp filters must allow the `pread64` and `pwrite64` syscalls on the VMM
+  and block worker threads.
 
 ### Deprecated
 
