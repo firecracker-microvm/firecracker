@@ -80,6 +80,10 @@ and this project adheres to
 
 ### Changed
 
+- [#6146](https://github.com/firecracker-microvm/firecracker/pull/6146): A
+  vhost-user block device now fails to attach when the backend doesn't support
+  the CONFIG protocol feature, where before it was attached with an empty config
+  space that the guest read as a zero-capacity disk.
 - [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228): Device
   hotplug now requires `pcie_hotplug_ports` to be set in the machine
   configuration, and only devices behind a PCIe root port can be hot-unplugged.
