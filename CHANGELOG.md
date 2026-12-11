@@ -203,6 +203,14 @@ and this project adheres to
   spaces in `/proc/misc`, which the parser did not handle. On 5.10 hosts this
   affected `/dev/nitro_enclaves` every time.
 
+- [#6562](https://github.com/firecracker-microvm/firecracker/pull/6562): Fixed
+  the guest clock jumping on first resume after a snapshot load with
+  `resume_vm: false`. The jump could expire guest timers and trigger RCU stall
+  reports on aarch64. Firecracker now restores the virtual counter and, if
+  saved, the physical counter on aarch64, or kvmclock and the TSC on x86_64. On
+  hosts without KVM TSC-offset support, guests using `tsc` may still see
+  subsecond pauses. Loads with `clock_realtime: true` skip this second restore.
+
 - [#6302](https://github.com/firecracker-microvm/firecracker/issues/6302): Fixed
   AMX tile state being lost after a snapshot restore. The IA32_XFD and
   IA32_XFD_ERR MSRs are now saved in snapshots. Without them a restored guest

@@ -97,6 +97,8 @@ pub enum KvmVcpuError {
     ApplyCpuTemplate(VcpuArchError),
     /// Failed to restore the state of the vcpu: {0}
     RestoreState(VcpuArchError),
+    /// Failed to restore the guest counters: {0}
+    RestoreCounters(VcpuArchError),
     /// Failed to save the state of the vcpu: {0}
     SaveState(VcpuArchError),
     /// Found unsupported KVM_ARM_VCPU_PMU_V3 bit set in vcpu features.
@@ -338,6 +340,18 @@ impl KvmVcpu {
         }
 
         self.pin_saved_registers(state);
+        Ok(())
+    }
+
+    /// Restores the guest clock by writing the guest counter registers in `counters`.
+    ///
+    /// KVM keeps one offset per counter for the whole VM, so writing them on one vCPU moves the
+    /// counters of all vCPUs. No vCPU may be running.
+    pub fn restore_clock(&self, counters: &Aarch64RegisterVec) -> Result<(), KvmVcpuError> {
+        for reg in counters.iter() {
+            self.set_register(reg)
+                .map_err(KvmVcpuError::RestoreCounters)?;
+        }
         Ok(())
     }
 
@@ -593,6 +607,26 @@ pub struct VcpuState {
     /// ipa for steal_time region
     pub pvtime_ipa: Option<u64>,
 }
+
+impl VcpuState {
+    /// Returns the guest counter registers saved in this state.
+    pub fn counters(&self) -> Aarch64RegisterVec {
+        let mut counters = Aarch64RegisterVec::default();
+        for reg in self.regs.iter() {
+            if matches!(reg.id, KVM_REG_ARM_TIMER_CNT | KVM_REG_ARM_PTIMER_CNT) {
+                counters.push(reg);
+            }
+        }
+        counters
+    }
+}
+
+/// What a paused vCPU needs to restore its guest clock, see [`KvmVcpu::restore_clock`]: the guest
+/// counter registers to write.
+pub type ClockRestore = Aarch64RegisterVec;
+
+/// What a vCPU reports once its guest clock is restored.
+pub type ClockRestored = ();
 
 impl Debug for VcpuState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -931,6 +965,46 @@ pub(crate) mod tests {
         assert_ne!(
             value(&pinned_state, TCR_EL1),
             value(&snapshot_state, TCR_EL1)
+        );
+    }
+
+    #[test]
+    fn test_restore_clock() {
+        let (_vm, vcpu) = setup_vcpu(0x10000);
+        let counters = vcpu.save_state().unwrap().counters();
+        // The virtual counter is always saved, the physical one only by hosts that expose it.
+        assert!(counters.iter().any(|reg| reg.id == KVM_REG_ARM_TIMER_CNT));
+        assert!(
+            counters
+                .iter()
+                .all(|reg| matches!(reg.id, KVM_REG_ARM_TIMER_CNT | KVM_REG_ARM_PTIMER_CNT))
+        );
+        let saved = counters
+            .iter()
+            .find(|reg| reg.id == KVM_REG_ARM_TIMER_CNT)
+            .unwrap()
+            .value::<u64, 8>();
+        let read_virtual_counter = || {
+            let mut bytes = [0; 8];
+            vcpu.fd
+                .get_one_reg(KVM_REG_ARM_TIMER_CNT, &mut bytes)
+                .unwrap();
+            u64::from_le_bytes(bytes)
+        };
+
+        // Move the virtual counter far past the saved value, as a long pause would.
+        let ahead = saved + (1 << 50);
+        vcpu.fd
+            .set_one_reg(KVM_REG_ARM_TIMER_CNT, &ahead.to_le_bytes())
+            .unwrap();
+        assert!(read_virtual_counter() >= ahead);
+
+        vcpu.restore_clock(&counters).unwrap();
+        let elapsed = read_virtual_counter() - saved;
+        // Only the time spent in this test separates the two values, far less than 2^32 ticks.
+        assert!(
+            elapsed < 1 << 32,
+            "counter is {elapsed} ticks past the saved value"
         );
     }
 

@@ -266,6 +266,8 @@ pub enum VmmError {
     VcpuResume,
     /// Failed to message the vCPUs.
     VcpuMessage,
+    /// Failed to restore the guest clock: {0}
+    RestoreGuestClock(vstate::vcpu::VcpuError),
     /// Operation not supported on {0} VMs.
     NotSupportedOnVmType(&'static str),
     /// Cannot spawn Vcpu thread: {0}
@@ -526,6 +528,7 @@ impl Vmm {
             .vm
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
+        kvm_vm.write_deferred_clocks_to_kvm()?;
         self.device_manager.kick_virtio_devices();
         kvm_vm.resume_vcpus()?;
         self.instance_info.state = VmState::Running;
@@ -598,9 +601,9 @@ impl Vmm {
             .vm
             .as_kvm()
             .ok_or_else(|| MicrovmStateError::NotAllowed("save_state requires KVM".into()))?;
-        let vcpu_states = kvm_vm.save_vcpu_states()?;
+        let mut vcpu_states = kvm_vm.save_vcpu_states()?;
         let kvm_state = kvm_vm.kvm().save_state();
-        let vm_state = {
+        let mut vm_state = {
             #[cfg(target_arch = "x86_64")]
             {
                 kvm_vm
@@ -616,6 +619,7 @@ impl Vmm {
                     .map_err(MicrovmStateError::SaveVmState)?
             }
         };
+        kvm_vm.copy_deferred_clocks_to_snapshot(&mut vm_state, &mut vcpu_states);
 
         Ok(MicrovmState {
             vm_info: vm_info.clone(),

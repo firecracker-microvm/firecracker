@@ -18,8 +18,10 @@ use libc::{c_int, c_void, siginfo_t};
 use vmm_sys_util::errno;
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::FcExitCode;
-pub use crate::arch::{KvmVcpu, KvmVcpuConfigureError, KvmVcpuError, Peripherals, VcpuState};
+pub use crate::arch::{
+    ClockRestore, ClockRestored, KvmVcpu, KvmVcpuConfigureError, KvmVcpuError, Peripherals,
+    VcpuState,
+};
 use crate::cpu_config::templates::{CpuConfiguration, GuestConfigError};
 #[cfg(feature = "gdb")]
 use crate::gdb::target::{GdbTargetError, get_raw_tid};
@@ -28,6 +30,7 @@ use crate::seccomp::{BpfProgram, BpfProgramRef};
 use crate::utils::signal::{Killable, register_signal_handler, sigrtmin};
 use crate::vstate::bus::Bus;
 use crate::vstate::vm::KvmVm;
+use crate::{FcExitCode, RECV_TIMEOUT_SEC, VmmError};
 
 /// Signal number (SIGRTMIN) used to kick Vcpus.
 pub const VCPU_RTSIG_OFFSET: i32 = 0;
@@ -303,6 +306,14 @@ impl Vcpu {
                     )))
                     .expect("vcpu channel unexpectedly closed");
             }
+            // The guest clock is only restored while no vCPU runs.
+            Ok(VcpuEvent::RestoreClock(_)) => {
+                self.response_sender
+                    .send(VcpuResponse::NotAllowed(String::from(
+                        "guest clock can only be restored while paused",
+                    )))
+                    .expect("vcpu channel unexpectedly closed");
+            }
             Ok(VcpuEvent::Finish) => return VcpuRunState::Finished,
             // Unhandled exit of the other end.
             Err(TryRecvError::Disconnected) => {
@@ -371,6 +382,16 @@ impl Vcpu {
                             .expect("vcpu channel unexpectedly closed");
                     });
 
+                VcpuRunState::Paused
+            }
+            Ok(VcpuEvent::RestoreClock(restore)) => {
+                let response = match self.kvm_vcpu.restore_clock(&restore) {
+                    Ok(restored) => VcpuResponse::RestoredClock(restored),
+                    Err(err) => VcpuResponse::Error(VcpuError::VcpuResponse(err)),
+                };
+                self.response_sender
+                    .send(response)
+                    .expect("vcpu channel unexpectedly closed");
                 VcpuRunState::Paused
             }
             Ok(VcpuEvent::Finish) => VcpuRunState::Finished,
@@ -538,6 +559,8 @@ pub enum VcpuEvent {
     SaveState,
     /// Event to dump CPU configuration of a paused Vcpu.
     DumpCpuConfig,
+    /// Event to restore the guest clock of a paused Vcpu.
+    RestoreClock(ClockRestore),
 }
 
 /// List of responses that the Vcpu reports.
@@ -556,6 +579,8 @@ pub enum VcpuResponse {
     SavedState(Box<VcpuState>),
     /// Vcpu is in the state where CPU config is dumped.
     DumpedCpuConfig(Box<CpuConfiguration>),
+    /// Guest clock is restored.
+    RestoredClock(ClockRestored),
 }
 
 impl fmt::Debug for VcpuResponse {
@@ -569,6 +594,7 @@ impl fmt::Debug for VcpuResponse {
             Error(err) => write!(f, "VcpuResponse::Error({:?})", err),
             NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
             DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
+            RestoredClock(restored) => write!(f, "VcpuResponse::RestoredClock({:?})", restored),
         }
     }
 }
@@ -635,6 +661,17 @@ impl VcpuHandle {
     /// Returns a reference to the [`Received`] from which the vcpu's responses can be read.
     pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
         &self.response_receiver
+    }
+
+    /// Asks the paused vCPU to restore its guest clock and waits for the outcome.
+    pub fn restore_clock(&mut self, restore: ClockRestore) -> Result<ClockRestored, VmmError> {
+        self.send_event(VcpuEvent::RestoreClock(restore))
+            .map_err(|_| VmmError::VcpuMessage)?;
+        match self.response_receiver.recv_timeout(RECV_TIMEOUT_SEC) {
+            Ok(VcpuResponse::RestoredClock(restored)) => Ok(restored),
+            Ok(VcpuResponse::Error(err)) => Err(VmmError::RestoreGuestClock(err)),
+            _ => Err(VmmError::VcpuMessage),
+        }
     }
 }
 
@@ -839,13 +876,15 @@ pub(crate) mod tests {
             match self {
                 Paused | Resumed | Exited(_) => (),
                 Error(_) | NotAllowed(_) | SavedState(_) | DumpedCpuConfig(_) => (),
+                RestoredClock(_) => (),
             };
             match (self, other) {
                 (Paused, Paused) | (Resumed, Resumed) => true,
                 (Exited(code), Exited(other_code)) => code == other_code,
                 (NotAllowed(_), NotAllowed(_))
                 | (SavedState(_), SavedState(_))
-                | (DumpedCpuConfig(_), DumpedCpuConfig(_)) => true,
+                | (DumpedCpuConfig(_), DumpedCpuConfig(_))
+                | (RestoredClock(_), RestoredClock(_)) => true,
                 (Error(err), Error(other_err)) => {
                     format!("{:?}", err) == format!("{:?}", other_err)
                 }
@@ -1173,6 +1212,42 @@ pub(crate) mod tests {
         queue_event_expect_response(
             &mut vcpu_handle,
             VcpuEvent::DumpCpuConfig,
+            VcpuResponse::NotAllowed(String::new()),
+        );
+
+        vcpu_handle.send_event(VcpuEvent::Finish).unwrap();
+    }
+
+    #[test]
+    fn test_vcpu_restore_clock_events() {
+        let (_vm, mut vcpu_handle, _) = vcpu_configured_for_boot();
+
+        vcpu_handle
+            .send_event(VcpuEvent::SaveState)
+            .expect("failed to send event to vcpu");
+        let state = match vcpu_handle
+            .response_receiver()
+            .recv_timeout(RECV_TIMEOUT_SEC)
+            .expect("did not receive event response from vcpu")
+        {
+            VcpuResponse::SavedState(state) => state,
+            _ => panic!("unexpected response"),
+        };
+
+        // A request to restore the guest clock saved in `state`.
+        #[cfg(target_arch = "aarch64")]
+        let restore = || state.counters();
+        #[cfg(target_arch = "x86_64")]
+        let restore = || ClockRestore::Rewind(state.tsc_state().unwrap());
+
+        // The guest clock can be restored on a paused vCPU.
+        vcpu_handle.restore_clock(restore()).unwrap();
+
+        // But not on a running one.
+        queue_event_expect_response(&mut vcpu_handle, VcpuEvent::Resume, VcpuResponse::Resumed);
+        queue_event_expect_response(
+            &mut vcpu_handle,
+            VcpuEvent::RestoreClock(restore()),
             VcpuResponse::NotAllowed(String::new()),
         );
 
