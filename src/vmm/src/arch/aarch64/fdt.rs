@@ -241,27 +241,35 @@ fn create_memory_node(fdt: &mut FdtWriter, guest_mem: &GuestMemoryMmap) -> Resul
     // remap, kernel drivers cannot get virtual addresses to read data from device memory. Leaving
     // this memory region out allows Linux kernel modules to remap and thus read this region.
 
-    // Pick the first (and only) memory region
-    let dram_region = guest_mem
+    // DRAM may be split in two regions around the 64-bit MMIO gap. Only the
+    // first one starts with the system memory region.
+    let mut mem_reg_prop = Vec::new();
+    for (i, dram_region) in guest_mem
         .iter()
-        .find(|region| region.region_type == GuestRegionType::Dram)
-        .unwrap();
-    // Find the start of memory after the system memory region
-    let start_addr = dram_region
-        .start_addr()
-        .unchecked_add(super::layout::SYSTEM_MEM_SIZE);
-    // Size of the memory is the region size minus the system memory size
-    let mem_size = dram_region
-        .len()
-        .checked_sub(super::layout::SYSTEM_MEM_SIZE)
-        .ok_or_else(|| {
-            FdtError::GuestMemoryTooSmall(dram_region.len(), super::layout::SYSTEM_MEM_SIZE)
-        })?;
+        .filter(|region| region.region_type == GuestRegionType::Dram)
+        .enumerate()
+    {
+        let carve_out = if i == 0 {
+            super::layout::SYSTEM_MEM_SIZE
+        } else {
+            0
+        };
+        let mem_size = dram_region
+            .len()
+            .checked_sub(carve_out)
+            .ok_or_else(|| FdtError::GuestMemoryTooSmall(dram_region.len(), carve_out))?;
+        mem_reg_prop.push(
+            dram_region
+                .start_addr()
+                .unchecked_add(carve_out)
+                .raw_value(),
+        );
+        mem_reg_prop.push(mem_size);
+    }
 
-    let mem_reg_prop = &[start_addr.raw_value(), mem_size];
     let mem = fdt.begin_node("memory@ram")?;
     fdt.property_string("device_type", "memory")?;
-    fdt.property_array_u64("reg", mem_reg_prop)?;
+    fdt.property_array_u64("reg", &mem_reg_prop)?;
     fdt.end_node(mem)?;
 
     Ok(())
@@ -634,8 +642,8 @@ mod tests {
     use crate::arch::{FDT_MAX_SIZE, KvmVm};
     use crate::device_manager::mmio::tests::DummyDevice;
     use crate::device_manager::tests::{default_device_manager, mmio_devices_mut};
-    use crate::test_utils::arch_mem;
-    use crate::utils::u64_to_usize;
+    use crate::test_utils::{arch_mem, multi_region_mem};
+    use crate::utils::{u64_to_usize, usize_to_u64};
     use crate::vstate::memory::GuestAddress;
     use crate::{EventManager, Kvm};
 
@@ -647,6 +655,51 @@ mod tests {
             create_memory_node(&mut fdt, &mem),
             Err(FdtError::GuestMemoryTooSmall(..))
         ));
+    }
+
+    #[test]
+    fn test_memory_node_multiple_dram_regions() {
+        use crate::arch::aarch64::layout::{
+            DRAM_MEM_START, FIRST_ADDR_PAST_64BITS_MMIO, PAST_64BITS_MMIO_SIZE, SYSTEM_MEM_SIZE,
+        };
+
+        let high_start = FIRST_ADDR_PAST_64BITS_MMIO + PAST_64BITS_MMIO_SIZE;
+        let low_size = 2 * u64_to_usize(SYSTEM_MEM_SIZE);
+        let high_size = crate::arch::GUEST_PAGE_SIZE;
+        let mem = multi_region_mem(&[
+            (GuestAddress(DRAM_MEM_START), low_size),
+            (GuestAddress(high_start), high_size),
+        ]);
+        let mut fdt = FdtWriter::new().unwrap();
+        let root = fdt.begin_node("").unwrap();
+        create_memory_node(&mut fdt, &mem).unwrap();
+        fdt.end_node(root).unwrap();
+        let dtb = fdt.finish().unwrap();
+
+        let tree = device_tree::DeviceTree::load(&dtb).unwrap();
+        let memory = tree
+            .root
+            .children
+            .iter()
+            .find(|node| node.name == "memory@ram")
+            .unwrap();
+        let reg: Vec<u64> = memory
+            .prop_raw("reg")
+            .unwrap()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_be_bytes(*b))
+            .collect();
+        assert_eq!(
+            reg,
+            [
+                DRAM_MEM_START + SYSTEM_MEM_SIZE,
+                usize_to_u64(low_size) - SYSTEM_MEM_SIZE,
+                high_start,
+                usize_to_u64(high_size),
+            ]
+        );
     }
 
     #[test]
