@@ -283,8 +283,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::undocumented_unsafe_blocks)]
-
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::Ordering;
 
@@ -453,10 +451,10 @@ mod tests {
         struct MockMaster {
             sock: UnixStream,
             max_queue_num: u64,
-            is_owner: std::cell::UnsafeCell<bool>,
+            is_owner: std::cell::RefCell<bool>,
             features: u64,
             protocol_features: VhostUserProtocolFeatures,
-            hdr_flags: std::cell::UnsafeCell<VhostUserHeaderFlag>,
+            hdr_flags: std::cell::RefCell<VhostUserHeaderFlag>,
         }
 
         impl VhostUserHandleBackend for MockMaster {
@@ -464,21 +462,21 @@ mod tests {
                 Self {
                     sock,
                     max_queue_num,
-                    is_owner: std::cell::UnsafeCell::new(false),
+                    is_owner: std::cell::RefCell::new(false),
                     features: AVAILABLE_FEATURES | (1 << VIRTIO_BLK_F_FLUSH),
 
                     protocol_features: VhostUserProtocolFeatures::all(),
-                    hdr_flags: std::cell::UnsafeCell::new(VhostUserHeaderFlag::empty()),
+                    hdr_flags: std::cell::RefCell::new(VhostUserHeaderFlag::empty()),
                 }
             }
 
             fn set_owner(&self) -> Result<(), vhost::Error> {
-                unsafe { *self.is_owner.get() = true };
+                *self.is_owner.borrow_mut() = true;
                 Ok(())
             }
 
             fn set_hdr_flags(&self, flags: VhostUserHeaderFlag) {
-                unsafe { *self.hdr_flags.get() = flags };
+                *self.hdr_flags.borrow_mut() = flags;
             }
 
             fn get_features(&self) -> Result<u64, vhost::Error> {
@@ -549,7 +547,7 @@ mod tests {
             &tmp_socket_path,
         );
         assert_eq!(vhost_block.vu_device.vu_handle.vu.max_queue_num, NUM_QUEUES);
-        assert!(unsafe { *vhost_block.vu_device.vu_handle.vu.is_owner.get() });
+        assert!(*vhost_block.vu_device.vu_handle.vu.is_owner.borrow());
 
         assert_eq!(
             vhost_block.vu_device.avail_features,
@@ -564,7 +562,7 @@ mod tests {
             (VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::MQ).bits()
         );
         assert_eq!(
-            unsafe { &*vhost_block.vu_device.vu_handle.vu.hdr_flags.get() }.bits(),
+            vhost_block.vu_device.vu_handle.vu.hdr_flags.borrow().bits(),
             VhostUserHeaderFlag::empty().bits()
         );
         assert!(!vhost_block.root_device);
@@ -636,17 +634,17 @@ mod tests {
     #[test]
     fn test_activate() {
         struct MockMaster {
-            features_are_set: std::cell::UnsafeCell<bool>,
-            memory_is_set: std::cell::UnsafeCell<bool>,
-            vring_enabled: std::cell::UnsafeCell<bool>,
+            features_are_set: std::cell::RefCell<bool>,
+            memory_is_set: std::cell::RefCell<bool>,
+            vring_enabled: std::cell::RefCell<bool>,
         }
 
         impl VhostUserHandleBackend for MockMaster {
             fn from_stream(_sock: UnixStream, _max_queue_num: u64) -> Self {
                 Self {
-                    features_are_set: std::cell::UnsafeCell::new(false),
-                    memory_is_set: std::cell::UnsafeCell::new(false),
-                    vring_enabled: std::cell::UnsafeCell::new(false),
+                    features_are_set: std::cell::RefCell::new(false),
+                    memory_is_set: std::cell::RefCell::new(false),
+                    vring_enabled: std::cell::RefCell::new(false),
                 }
             }
 
@@ -682,7 +680,7 @@ mod tests {
             }
 
             fn set_features(&self, _features: u64) -> Result<(), vhost::Error> {
-                unsafe { (*self.features_are_set.get()) = true };
+                *self.features_are_set.borrow_mut() = true;
                 Ok(())
             }
 
@@ -690,7 +688,7 @@ mod tests {
                 &self,
                 _regions: &[VhostUserMemoryRegionInfo],
             ) -> Result<(), vhost::Error> {
-                unsafe { (*self.memory_is_set.get()) = true };
+                *self.memory_is_set.borrow_mut() = true;
                 Ok(())
             }
 
@@ -731,7 +729,7 @@ mod tests {
                 _queue_index: usize,
                 _enable: bool,
             ) -> Result<(), vhost::Error> {
-                unsafe { (*self.vring_enabled.get()) = true };
+                *self.vring_enabled.borrow_mut() = true;
                 Ok(())
             }
         }
@@ -764,9 +762,9 @@ mod tests {
 
         // During actiavion of the device features, memory and queues should be set and activated.
         vhost_block.activate(guest_memory, interrupt).unwrap();
-        assert!(unsafe { *vhost_block.vu_device.vu_handle.vu.features_are_set.get() });
-        assert!(unsafe { *vhost_block.vu_device.vu_handle.vu.memory_is_set.get() });
-        assert!(unsafe { *vhost_block.vu_device.vu_handle.vu.vring_enabled.get() });
+        assert!(*vhost_block.vu_device.vu_handle.vu.features_are_set.borrow());
+        assert!(*vhost_block.vu_device.vu_handle.vu.memory_is_set.borrow());
+        assert!(*vhost_block.vu_device.vu_handle.vu.vring_enabled.borrow());
         assert!(vhost_block.is_activated());
     }
 }
