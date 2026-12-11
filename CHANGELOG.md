@@ -77,6 +77,12 @@ and this project adheres to
   [#6537](https://github.com/firecracker-microvm/firecracker/pull/6537): Added
   support for PCI device passthrough with VFIO. See
   [Device Passthrough](docs/device-passthrough.md) for details.
+- [#6590](https://github.com/firecracker-microvm/firecracker/pull/6590): Added
+  an optional `physical_kaslr` field to the `PUT /boot-source` API. When set on
+  x86_64, Firecracker loads a `vmlinux` kernel at a random guest physical
+  address on every boot. The kernel must have a relocatable PVH entry point
+  (Linux 6.12 or later, built with `CONFIG_PVH=y`). See
+  [PVH boot mode](docs/pvh.md).
 
 ### Changed
 

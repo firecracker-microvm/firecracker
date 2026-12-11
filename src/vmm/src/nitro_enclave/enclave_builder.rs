@@ -216,6 +216,16 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
     Ok(())
 }
 
+/// Rejects boot source options that an enclave cannot honor. The enclave
+/// image format decides where the kernel is loaded, so physical KASLR is not
+/// available.
+fn validate_supported_boot_config(boot_config: &BootConfig) -> Result<(), EnclaveBuilderError> {
+    if boot_config.physical_kaslr {
+        return Err(EnclaveBuilderError::UnsupportedFeature("physical_kaslr"));
+    }
+    Ok(())
+}
+
 /// Reject devices the enclave cannot serve.
 ///
 /// Balloon, pmem and memory hotplug have no Nitro Enclave transport, so they
@@ -274,6 +284,7 @@ pub fn build_and_boot_enclave(
     }
 
     validate_supported_features(&vm_resources.machine_config)?;
+    validate_supported_boot_config(boot_config)?;
 
     validate_supported_devices(vm_resources)?;
 
@@ -766,6 +777,25 @@ mod tests {
                 EnclaveBuilderError::UnsupportedFeature(name) if name == expected
             ));
         }
+    }
+
+    #[test]
+    fn test_validate_supported_boot_config() {
+        let kernel_file = vmm_sys_util::tempfile::TempFile::new().unwrap();
+        let mut boot_config = BootConfig {
+            cmdline: None,
+            kernel_file: kernel_file.into_file(),
+            initrd_file: None,
+            physical_kaslr: false,
+        };
+        validate_supported_boot_config(&boot_config).unwrap();
+
+        boot_config.physical_kaslr = true;
+        let err = validate_supported_boot_config(&boot_config).unwrap_err();
+        assert!(matches!(
+            err,
+            EnclaveBuilderError::UnsupportedFeature("physical_kaslr")
+        ));
     }
 
     #[test]

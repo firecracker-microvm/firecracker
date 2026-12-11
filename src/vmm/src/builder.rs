@@ -261,7 +261,7 @@ pub fn build_microvm_for_boot(
     )?;
 
     let guest_memory = kvm_vm.guest_memory();
-    let entry_point = load_kernel(&boot_config.kernel_file, guest_memory)?;
+    let entry_point = load_kernel(boot_config, guest_memory)?;
     let initrd = InitrdConfig::from_config(boot_config, guest_memory)?;
 
     if !vm_resources.pci_enabled {

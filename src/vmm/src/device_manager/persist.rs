@@ -1011,7 +1011,8 @@ mod tests {
   "boot-source": {{
     "kernel_image_path": "",
     "initrd_path": null,
-    "boot_args": null
+    "boot_args": null,
+    "physical_kaslr": false
   }},
   "cpu-config": null,
   "logger": null,
