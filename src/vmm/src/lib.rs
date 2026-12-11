@@ -266,6 +266,9 @@ pub enum VmmError {
     VcpuResume,
     /// Failed to message the vCPUs.
     VcpuMessage,
+    /// Failed to restore the guest clock: {0}
+    #[cfg(target_arch = "aarch64")]
+    RestoreGuestClock(vstate::vcpu::VcpuError),
     /// Operation not supported on {0} VMs.
     NotSupportedOnVmType(&'static str),
     /// Cannot spawn Vcpu thread: {0}
@@ -526,6 +529,8 @@ impl Vmm {
             .vm
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
+        #[cfg(target_arch = "aarch64")]
+        kvm_vm.write_deferred_clocks_to_kvm()?;
         self.device_manager.kick_virtio_devices();
         kvm_vm.resume_vcpus()?;
         self.instance_info.state = VmState::Running;
