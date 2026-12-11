@@ -44,6 +44,8 @@ pub enum VhostUserError {
     VhostUserGetFeatures(VhostError),
     /// Get protocol features failed: {0}
     VhostUserGetProtocolFeatures(VhostError),
+    /// Get queue num failed: {0}
+    VhostUserGetQueueNum(VhostError),
     /// Set owner failed: {0}
     VhostUserSetOwner(VhostError),
     /// Set features failed: {0}
@@ -141,6 +143,11 @@ pub trait VhostUserHandleBackend: Sized {
     }
 
     fn get_protocol_features(&mut self) -> Result<VhostUserProtocolFeatures, vhost::Error> {
+        unimplemented!()
+    }
+
+    /// Get the largest number of queues the backend supports. Needs MQ.
+    fn get_queue_num(&mut self) -> Result<u64, vhost::Error> {
         unimplemented!()
     }
 
@@ -247,6 +254,10 @@ impl VhostUserHandleBackend for Frontend {
 
     fn get_protocol_features(&mut self) -> Result<VhostUserProtocolFeatures, vhost::Error> {
         <Frontend as VhostUserFrontend>::get_protocol_features(self)
+    }
+
+    fn get_queue_num(&mut self) -> Result<u64, vhost::Error> {
+        <Frontend as VhostUserFrontend>::get_queue_num(self)
     }
 
     fn set_protocol_features(
@@ -560,6 +571,8 @@ pub enum VhostUserDeviceError {
     InvalidConfigSpaceSize(u32),
     /// A vhost-user device supports at most {1} queues, got {0}
     TooManyQueues(u64, u64),
+    /// The backend supports at most {1} queues, got {0}
+    BackendQueueLimit(u64, u64),
     /// Queue size must be a power of two, got {0}
     InvalidQueueSize(u16),
     /// Backend returned {0} bytes of config space, expected {1}
@@ -666,9 +679,24 @@ impl<T: VhostUserHandleBackend> VhostUserDevice<T> {
         let (backend_acked_features, vu_acked_protocol_features) = vu_handle
             .negotiate_features(
                 config.avail_features & !UNSUPPORTED_FEATURES,
-                VhostUserProtocolFeatures::CONFIG,
+                VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::MQ,
             )
             .map_err(VhostUserDeviceError::VhostUser)?;
+
+        // MQ is optional, as a backend with a fixed set of queues needn't
+        // support it. When it is there, a device with more queues than the
+        // backend can serve is rejected here rather than failing at activation.
+        if vu_acked_protocol_features & VhostUserProtocolFeatures::MQ.bits() != 0 {
+            let max_queues = vu_handle.vu.get_queue_num().map_err(|err| {
+                VhostUserDeviceError::VhostUser(VhostUserError::VhostUserGetQueueNum(err))
+            })?;
+            if config.num_queues > max_queues {
+                return Err(VhostUserDeviceError::BackendQueueLimit(
+                    config.num_queues,
+                    max_queues,
+                ));
+            }
+        }
 
         let config_acked =
             vu_acked_protocol_features & VhostUserProtocolFeatures::CONFIG.bits() != 0;
@@ -1280,6 +1308,66 @@ pub(crate) mod tests {
         .unwrap();
 
         assert_eq!(device.avail_features, !UNSUPPORTED_FEATURES);
+    }
+
+    /// Backend acking MQ, with a maximum of two queues.
+    struct MockQueueNum;
+
+    impl VhostUserHandleBackend for MockQueueNum {
+        fn from_stream(_sock: UnixStream, _max_queue_num: u64) -> Self {
+            Self
+        }
+
+        fn set_owner(&self) -> Result<(), vhost::Error> {
+            Ok(())
+        }
+
+        fn set_hdr_flags(&self, _flags: VhostUserHeaderFlag) {}
+
+        fn get_features(&self) -> Result<u64, vhost::Error> {
+            Ok(VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits())
+        }
+
+        fn get_protocol_features(&mut self) -> Result<VhostUserProtocolFeatures, vhost::Error> {
+            Ok(VhostUserProtocolFeatures::MQ)
+        }
+
+        fn set_protocol_features(
+            &mut self,
+            _features: VhostUserProtocolFeatures,
+        ) -> Result<(), vhost::Error> {
+            Ok(())
+        }
+
+        fn get_queue_num(&mut self) -> Result<u64, vhost::Error> {
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn test_new_checks_queues_against_backend_maximum() {
+        let config = |socket: String, num_queues| VhostUserDeviceConfig {
+            socket,
+            num_queues,
+            queue_size: 128,
+            avail_features: VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits(),
+            config_space_size: 0,
+            metrics_name: "test_queue_num".to_string(),
+        };
+
+        let (_tmp_dir, tmp_socket_path) = create_tmp_socket();
+        VhostUserDevice::<MockQueueNum>::new(config(tmp_socket_path, 2)).unwrap();
+
+        let (_tmp_dir, tmp_socket_path) = create_tmp_socket();
+        assert!(matches!(
+            VhostUserDevice::<MockQueueNum>::new(config(tmp_socket_path, 3)),
+            Err(VhostUserDeviceError::BackendQueueLimit(3, 2))
+        ));
+
+        // Without MQ there is no maximum to ask for: MockFeatures doesn't
+        // implement get_queue_num, so calling it would panic.
+        let (_tmp_dir, tmp_socket_path) = create_tmp_socket();
+        VhostUserDevice::<MockFeatures>::new(config(tmp_socket_path, MAX_QUEUES)).unwrap();
     }
 
     #[test]
