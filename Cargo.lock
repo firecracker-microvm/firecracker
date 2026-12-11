@@ -755,6 +755,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "iommufd-bindings"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccb1839dadf7e92244d8ae02a6b60f8d120c5674341dc18d401b715809641667"
+
+[[package]]
+name = "iommufd-ioctls"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "848d491b399f8551129347bb949870eb3eee2b390e435dc29570a902e166f353"
+dependencies = [
+ "iommufd-bindings",
+ "libc",
+ "log",
+ "thiserror 2.0.21",
+ "vmm-sys-util",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1682,6 +1701,8 @@ checksum = "eaeeedbd6dd200213f7a809ed87715c46386590b6035d5f28c7bf72728f446cc"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",
+ "iommufd-bindings",
+ "iommufd-ioctls",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
@@ -1761,6 +1782,8 @@ dependencies = [
  "gdbstub",
  "gdbstub_arch",
  "imago",
+ "iommufd-bindings",
+ "iommufd-ioctls",
  "itertools 0.15.0",
  "kvm-bindings",
  "kvm-ioctls",

@@ -40,6 +40,9 @@ pub struct DevicePassthroughConfig {
         deserialize_with = "deserialize_sbdf_from_str"
     )]
     pub sbdf: PciSBDF,
+    /// Export the device's prefetchable 64-bit BARs for peer DMA.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peer_dma: bool,
 }
 
 /// Configs for device passthrough
@@ -64,7 +67,7 @@ impl DevicePassthroughConfigs {
             return Err(DevicePassthroughConfigError::DuplicateSBDF(config.sbdf));
         }
         if let Some(old_config) = self.configs.iter_mut().find(|b| b.id == config.id) {
-            old_config.sbdf = config.sbdf;
+            *old_config = config;
         } else {
             self.configs.push(config);
         }
@@ -87,6 +90,7 @@ mod tests {
             .add(DevicePassthroughConfig {
                 id: "dev0".to_string(),
                 sbdf: id1,
+                peer_dma: false,
             })
             .unwrap();
         assert_eq!(configs.configs.len(), 1);
@@ -96,15 +100,18 @@ mod tests {
             .add(DevicePassthroughConfig {
                 id: "dev0".to_string(),
                 sbdf: id2,
+                peer_dma: true,
             })
             .unwrap();
         assert_eq!(configs.configs.len(), 1);
         assert_eq!(configs.configs[0].sbdf, id2);
+        assert!(configs.configs[0].peer_dma);
 
         configs
             .add(DevicePassthroughConfig {
                 id: "dev1".to_string(),
                 sbdf: id1,
+                peer_dma: false,
             })
             .unwrap();
         assert_eq!(configs.configs.len(), 2);
@@ -115,6 +122,7 @@ mod tests {
             .add(DevicePassthroughConfig {
                 id: "dev1".to_string(),
                 sbdf: id2,
+                peer_dma: false,
             })
             .unwrap_err();
         assert_eq!(configs.configs.len(), 2);

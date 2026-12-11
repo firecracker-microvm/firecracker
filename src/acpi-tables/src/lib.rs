@@ -131,6 +131,43 @@ pub trait Sdt {
     fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()>;
 }
 
+/// ACPI table whose body is composed from architecture-specific records.
+#[derive(Debug)]
+pub struct ByteTable {
+    header: SdtHeader,
+    body: Vec<u8>,
+}
+
+impl ByteTable {
+    /// Create a table with a checked header and a pre-encoded body.
+    pub fn new(
+        signature: [u8; 4],
+        revision: u8,
+        body: Vec<u8>,
+    ) -> std::result::Result<Self, std::num::TryFromIntError> {
+        let length = u32::try_from(size_of::<SdtHeader>() + body.len())?;
+        let mut header = SdtHeader::new(signature, length, revision, *b"AMAZON", *b"FIRECRKR", 1);
+        header.checksum = checksum(&[header.as_bytes(), &body]);
+        Ok(Self { header, body })
+    }
+}
+
+impl Sdt for ByteTable {
+    fn len(&self) -> usize {
+        size_of::<SdtHeader>() + self.body.len()
+    }
+
+    fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()> {
+        use vm_memory::{Address, Bytes};
+        let body_address = address
+            .checked_add(size_of::<SdtHeader>() as u64)
+            .ok_or(AcpiError::InvalidGuestAddress)?;
+        mem.write_slice(self.header.as_bytes(), address)?;
+        mem.write_slice(&self.body, body_address)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::checksum;

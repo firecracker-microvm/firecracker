@@ -468,6 +468,17 @@ impl PciConfiguration {
         *(self.registers.get(reg_idx as usize).unwrap_or(&0xffff_ffff))
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn set_nested_dma_routing(&mut self, pcie_cap_offset: u16) {
+        const ACS_REDIRECT_AND_FORWARD: u32 = (1 << 2) | (1 << 4);
+        const DEVICE_CAPABILITIES_2: u16 = 0x24;
+        const END_TO_END_TLP_PREFIX: u32 = 1 << 21;
+        self.registers[0x100 / 4] = 0x0001_000d;
+        self.registers[0x104 / 4] = ACS_REDIRECT_AND_FORWARD | (ACS_REDIRECT_AND_FORWARD << 16);
+        let device_capabilities_2 = usize::from((pcie_cap_offset + DEVICE_CAPABILITIES_2) / 4);
+        self.registers[device_capabilities_2] |= END_TO_END_TLP_PREFIX;
+    }
+
     /// Writes a 32bit register to `reg_idx` in the register map.
     pub fn write_reg(&mut self, reg_idx: u16, value: u32) {
         let mut mask = self.writable_bits[reg_idx as usize];
