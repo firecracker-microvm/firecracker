@@ -122,7 +122,18 @@ command in the GDB session which will terminate both.
 - Currently we support a limited subset of cpu registers for get and set
   operations, if more are required feel free to contribute.
 
-- On ARM the guest virtual address translation will only work on guests with 4kb
-  pages and not all physical address sizes are supported. If the current
-  translation implementation doesn't cover a specific setup, feel free to
-  contribute.
+- On AArch64, the kernel address walker handles 4 KiB and 64 KiB translation
+  granules through `TTBR1_EL1`, with 25-48-bit virtual addresses and active
+  physical address widths up to 48 bits. Only canonical, untagged kernel
+  addresses and little-endian, conventional 64-bit descriptors are handled.
+  Userspace addresses, 16 KiB granules, larger address formats and 128-bit
+  descriptors are unsupported. Before the MMU is enabled, debugger addresses
+  are treated as physical addresses.
+
+- AArch64 debugging requires a bootable kernel Image and its matching
+  unstripped ELF `vmlinux` for GDB symbols. An artefact named `vmlinux-*` may
+  contain an Image rather than an ELF file; check its format. Use symbols
+  from the same kernel build, and disable KASLR with `nokaslr` unless symbol
+  relocation is handled separately. The translation and memory-access unit
+  tests exercise both granules, but the existing functional GDB test remains
+  x86_64-only; native AArch64 end-to-end coverage is still required.
