@@ -92,6 +92,9 @@ pub mod logger;
 pub mod mem_backend;
 /// microVM Metadata Service MMDS
 pub mod mmds;
+/// Executable models of Firecracker's state, with Kani proofs of their properties.
+#[cfg(any(test, kani))]
+pub(crate) mod model;
 /// PCI specific emulation code.
 pub mod pci;
 /// Save/restore utilities.

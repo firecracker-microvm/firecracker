@@ -325,8 +325,10 @@ specific changes in the other features when using memory hotplugging.
 ### Snapshots
 
 Full and diff snapshots will include the unplugged areas as sparse "holes" in
-the memory snapshot file. Sparse file support is recommended to efficiently
-handle the memory snapshot files.
+the memory snapshot file, except that a diff snapshot writes zeros for the
+memory unplugged since the previous snapshot, so that its old contents do not
+survive a merge onto that snapshot. Sparse file support is recommended to
+efficiently handle the memory snapshot files.
 
 ### Userfaultfd
 

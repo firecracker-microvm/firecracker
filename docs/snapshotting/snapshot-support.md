@@ -341,7 +341,15 @@ which pages to include in the snapshot. As such, this mode of snapshot taking
 will only work _if swap is disabled_, as mincore does not consider pages written
 to swap to be "in core". This potentially results in bigger memory files
 (although they are still sparse), but avoids the runtime overhead of dirty page
-logging.
+logging. In both flavors, a diff snapshot writes zeros for the pages that the
+balloon device or virtio-mem freed since the previous snapshot and that the
+guest did not write again. A hole in a diff snapshot means that the page did not
+change, so these zeros are stored as data and the diff snapshot grows by the
+size of the freed memory. With `track_dirty_pages`, a page that the guest wrote
+and then freed is not read either. Firecracker checks which of the pages that
+are both dirty and freed still have memory behind them, and writes zeros for the
+others. On a host with swap it reads them all instead, which is slower and, for
+memory backed by a memfd or by huge pages, allocates the freed pages again.
 
 > [!NOTE]
 >

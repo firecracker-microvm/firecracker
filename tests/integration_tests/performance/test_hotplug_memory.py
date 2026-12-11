@@ -8,6 +8,8 @@ This file also contains functional tests for virtio-mem because they need to be
 run on an ag=1 host due to the use of HugePages.
 """
 
+import filecmp
+
 import pytest
 from tenacity import Retrying, retry_if_exception_type, stop_after_delay, wait_fixed
 
@@ -356,6 +358,61 @@ def test_virtio_mem_configs(uvm, memhp_config):
         -memhp_config["block_size_mib"],
     ):
         check_hotunplug(uvm, size, base_mib)
+
+    validate_metrics(uvm)
+
+
+@pin_vm_backend(VM_BACKEND_KVM)
+@pytest.mark.parametrize("track_dirty_pages", [True, False])
+def test_diff_snapshot_after_unplug(uvm, track_dirty_pages):
+    """
+    Check that a diff snapshot stores the memory that an unplug discarded.
+
+    A diff snapshot merged onto its base must give the same memory file as a
+    full snapshot taken at the same moment, after an unplug that leaves its
+    slots plugged, after whole slots were unplugged, and after they were
+    plugged again.
+    """
+    if not uvm.pci_enabled:
+        pytest.skip(
+            "Skip tests on MMIO transport to save time as we don't expect any difference."
+        )
+    uvm.spawn()
+    uvm.memory_monitor = None
+    uvm.basic_config(
+        boot_args=MEMHP_BOOTARGS, mem_size_mib=512, track_dirty_pages=track_dirty_pages
+    )
+    uvm.api.memory_hotplug.put(total_size_mib=256, slot_size_mib=128, block_size_mib=2)
+    uvm.add_net_iface()
+    uvm.start()
+
+    uvm.hotplug_memory(256)
+    check_memory_usable(uvm)
+    base = uvm.snapshot_full(mem_path="mem_base", vmstate_path="vmstate_base")
+    uvm.resume()
+
+    # 64 MiB is less than a slot, so both slots stay plugged.
+    uvm.hotplug_memory(192)
+    diff = uvm.snapshot_diff(mem_path="mem_diff", vmstate_path="vmstate_diff")
+    full = uvm.snapshot_full(mem_path="mem_full", vmstate_path="vmstate_full")
+    merged = diff.rebase_snapshot(base, use_snapshot_editor=True)
+    assert filecmp.cmp(merged.mem, full.mem, shallow=False)
+    uvm.resume()
+
+    # A full snapshot leaves a hole for an unplugged slot, so the diff snapshot
+    # has to write zeros for the memory that the unplug discarded.
+    uvm.hotplug_memory(0)
+    diff = uvm.snapshot_diff(mem_path="mem_diff2", vmstate_path="vmstate_diff2")
+    full = uvm.snapshot_full(mem_path="mem_full2", vmstate_path="vmstate_full2")
+    merged = diff.rebase_snapshot(merged, use_snapshot_editor=True)
+    assert filecmp.cmp(merged.mem, full.mem, shallow=False)
+    uvm.resume()
+
+    uvm.hotplug_memory(256)
+    diff = uvm.snapshot_diff(mem_path="mem_diff3", vmstate_path="vmstate_diff3")
+    full = uvm.snapshot_full(mem_path="mem_full3", vmstate_path="vmstate_full3")
+    merged = diff.rebase_snapshot(merged, use_snapshot_editor=True)
+    assert filecmp.cmp(merged.mem, full.mem, shallow=False)
 
     validate_metrics(uvm)
 

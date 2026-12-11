@@ -52,11 +52,14 @@ class MemoryMonitor(Thread):
     # about 95 KiB per vCPU (9.6 MiB with 64 vCPUs on m7i, 3.8 MiB with 1).
     # Like the snapshot threshold, it stays in effect after the first snapshot.
     VCPU_OVERHEAD_SNAPSHOT = 128 << 10
+    # A booted microVM with every device configured was sampled at up to 5.1 MiB
+    # with 2 vCPUs, 1.3 MiB of it pages of its virtio-pmem backing file.
+    THRESHOLD_BOOTED = (5 << 20) + (128 << 10)
 
     def __init__(
         self,
         vm,
-        threshold_booted=5 << 20,
+        threshold_booted=THRESHOLD_BOOTED,
         threshold_snapshot=7 << 20,
         threshold_restored=5 << 20,
         period_s=0.01,

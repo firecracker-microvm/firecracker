@@ -26,7 +26,8 @@ from the guest, such as the TCP/IP stack powering our microVM Metadata Service
 (MMDS) integration, or which are difficult to test traditionally, such as our
 I/O Rate Limiter. Our Kani harnesses live in `verification` modules that are
 tagged with `#[cfg(kani)]`, similar to how unit tests in Rust are usually
-structured.
+structured. The exception is `src/vmm/src/model`, which holds executable models
+of parts of Firecracker together with the proofs of their properties.
 
 Note that for some harnesses, Kani uses a “bounded” approach, where the inputs
 are restricted based on some assumptions (e.g. the size of an Ethernet frame

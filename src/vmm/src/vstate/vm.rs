@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
@@ -33,6 +34,7 @@ use crate::nitro_enclave::enclave_vm::EnclaveVm;
 use crate::pci::PciSBDF;
 use crate::pci::msix::MsixTableEntry;
 use crate::persist::CreateSnapshotError;
+use crate::utils::u64_to_usize;
 use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
@@ -126,6 +128,8 @@ pub enum VmError {
     InsertRegion(#[from] vm_memory::GuestRegionCollectionError),
     /// Error calling mincore: {0}
     Mincore(vmm_sys_util::errno::Error),
+    /// Error looking up the data of the guest memory file: {0}
+    SeekData(std::io::Error),
     /// ResourceAllocator error: {0}
     ResourceAllocator(#[from] vm_allocator::Error),
     /// MemoryError error: {0}
@@ -642,24 +646,98 @@ impl KvmVm {
         tracked != 0
     }
 
-    /// The pages resident in memory, one bitmap per region.
-    fn resident_pages(&self) -> Result<DirtyBitmap, VmError> {
+    /// The pages resident in memory, one bitmap per region. With `only`, residency is looked up
+    /// for the runs of backing pages, or of 64-page words if those are larger, that have a page
+    /// in both of its bitmaps, and the other pages are left out.
+    fn resident_pages(
+        &self,
+        only: Option<(&DirtyBitmap, &DirtyBitmap)>,
+    ) -> Result<DirtyBitmap, VmError> {
         let page_size = host_page_size();
         self.guest_memory()
             .iter()
-            .map(|region| {
+            .enumerate()
+            .map(|(r, region)| {
                 let mut bitmap = vec![0; (region.size() / page_size).div_ceil(64)];
+                let backing_page_size = region.backing_page_size();
+                let unit = (backing_page_size / page_size).div_ceil(64);
                 for (i, (mem_slot, plugged)) in region.slots().enumerate() {
-                    if plugged {
-                        bitmap[region.slot_words(i)].copy_from_slice(&mincore_bitmap(
-                            mem_slot.slice.ptr_guard_mut().as_ptr(),
-                            mem_slot.slice.len(),
-                        )?);
+                    if !plugged {
+                        continue;
+                    }
+                    let words = region.slot_words(i);
+                    let slot_pages = mem_slot.slice.len() / page_size;
+                    let wanted = |word: usize| {
+                        only.is_none_or(|(dirty, discarded)| {
+                            let unit_end = (word + unit).min(words.end);
+                            let dirty = &dirty[r][word..unit_end];
+                            let discarded = &discarded[r][word..unit_end];
+                            dirty
+                                .iter()
+                                .zip(discarded)
+                                .any(|(dirty, discarded)| dirty & discarded != 0)
+                        })
+                    };
+                    let mut word = words.start;
+                    while word < words.end {
+                        let units = (word..words.end)
+                            .step_by(unit)
+                            .take_while(|&word| wanted(word))
+                            .count();
+                        if units == 0 {
+                            word += unit;
+                            continue;
+                        }
+                        let run = (units * unit).min(words.end - word);
+                        let first_page = (word - words.start) * 64;
+                        let pages = (run * 64).min(slot_pages - first_page);
+                        let slice = mem_slot
+                            .slice
+                            .subslice(first_page * page_size, pages * page_size)
+                            .expect("run should be inside the slot");
+                        // The pages asked about with `only` were discarded, so most of them are
+                        // holes, which `data_bitmap` skips without visiting them.
+                        let resident = match only.and_then(|_| region.shmem_file_offset()) {
+                            Some(file_offset) => data_bitmap(
+                                file_offset.file(),
+                                file_offset.start() + mem_slot.guest_addr.0 - region.start_addr().0
+                                    + (first_page * page_size) as u64,
+                                slice.ptr_guard_mut().as_ptr(),
+                                slice.len(),
+                            )?,
+                            None => mincore_bitmap(
+                                slice.ptr_guard_mut().as_ptr(),
+                                slice.len(),
+                                backing_page_size,
+                            )?,
+                        };
+                        bitmap[word..word + run].copy_from_slice(&resident);
+                        word += run;
                     }
                 }
                 Ok(bitmap)
             })
             .collect()
+    }
+
+    /// Removes from `dirty` the pages that a diff snapshot does not copy. A page that is also in
+    /// `discarded` was written before the discard or after it. One that is not resident was
+    /// written before, so it reads as zero and is removed. With swap on the host a written page
+    /// can also not be resident, so every dirty page is kept.
+    fn drop_freed_pages(
+        &self,
+        dirty: &mut DirtyBitmap,
+        discarded: &DirtyBitmap,
+    ) -> Result<(), VmError> {
+        if host_has_swap() {
+            return Ok(());
+        }
+        let resident = self.resident_pages(Some((dirty, discarded)))?;
+        let pages = dirty.iter_mut().flatten().zip(discarded.iter().flatten());
+        for ((dirty, discarded), resident) in pages.zip(resident.iter().flatten()) {
+            *dirty &= !(discarded & !resident);
+        }
+        Ok(())
     }
 
     /// Takes a snapshot of the virtual machine running inside the given [`Vmm`] and saves it to
@@ -716,9 +794,9 @@ impl KvmVm {
         self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
     }
 
-    /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty pages it
-    /// covers, then flushes it and, if asked, syncs it. If any of that fails, the pages taken are
-    /// marked dirty again.
+    /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty and
+    /// discarded pages it covers, then flushes it and, if asked, syncs it. If any of that fails,
+    /// the pages taken are marked dirty and discarded again.
     fn snapshot_memory_to_file<F: MemoryFile>(
         &self,
         file: &mut F,
@@ -728,15 +806,30 @@ impl KvmVm {
         use self::CreateSnapshotError::{Memory, MemoryBackingFile};
 
         let guest_memory = self.guest_memory();
-        let dirty_bitmap = match (snapshot_type, self.tracks_dirty_pages()) {
+        let mut dirty_bitmap = match (snapshot_type, self.tracks_dirty_pages()) {
             (_, true) => self.take_dirty_bitmap()?,
-            (SnapshotType::Diff, false) => self.resident_pages()?,
+            (SnapshotType::Diff, false) => self.resident_pages(None)?,
             (SnapshotType::Full, false) => DirtyBitmap::new(),
         };
-        let put_back = |_: &CreateSnapshotError| guest_memory.store_dirty_bitmap(&dirty_bitmap);
+        let discarded = guest_memory.take_discarded();
+        let lookup = match snapshot_type {
+            SnapshotType::Diff if self.tracks_dirty_pages() => {
+                self.drop_freed_pages(&mut dirty_bitmap, &discarded)
+            }
+            _ => Ok(()),
+        };
+        // A page that the lookup removed from `dirty_bitmap` is still in `discarded`, so the
+        // snapshot that follows a failed one writes zeros for it.
+        let put_back = |_: &CreateSnapshotError| {
+            guest_memory.store_dirty_bitmap(&dirty_bitmap);
+            guest_memory.store_discarded(&discarded);
+        };
+        lookup
+            .map_err(CreateSnapshotError::from)
+            .inspect_err(put_back)?;
 
         match snapshot_type {
-            SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap),
+            SnapshotType::Diff => guest_memory.dump_dirty(file, &dirty_bitmap, &discarded),
             SnapshotType::Full => guest_memory.dump(file),
         }
         .map_err(Memory)
@@ -865,9 +958,98 @@ impl MemoryFile for File {
     }
 }
 
-/// Use `mincore(2)` to overapproximate the dirty bitmap for the given memslot. To be used
-/// if a diff snapshot is requested, but dirty page tracking wasn't enabled.
-fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
+/// Whether the host has swap space. If that cannot be read, it is assumed to have some.
+fn host_has_swap() -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::sysinfo>::zeroed();
+    // SAFETY: `info` is valid for a write of a `sysinfo` struct.
+    let r = unsafe { libc::sysinfo(info.as_mut_ptr()) };
+    // SAFETY: the struct was zero initialized, which is a valid value, and the call wrote it.
+    r != 0 || unsafe { info.assume_init() }.totalswap != 0
+}
+
+/// Number of pages one `mincore(2)` call asks about, which bounds the buffer for its answer.
+const MINCORE_MAX_PAGES: usize = 1 << 16;
+
+/// Find the pages that are not holes in the `len` bytes of `file` at `offset`, which are mapped
+/// at `addr`. Unlike [`mincore_bitmap`], this counts the pages swapped out.
+///
+/// `lseek(2)` skips a hole without visiting its pages, but it cannot be told where to stop.
+/// From data it walks to the next hole of the file, so it is only asked where data starts, and
+/// `mincore(2)` tells how far the data goes, since a page it reports cannot be a hole. It moves
+/// the position of `file`, which Firecracker never uses, since it only accesses guest memory
+/// through its mappings. A process that was sent the memfd shares that position, and must not
+/// rely on it either.
+fn data_bitmap(file: &File, offset: u64, addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
+    let page_size = host_page_size();
+    let page_count = len / page_size;
+    let mut bitmap = vec![0u64; page_count.div_ceil(64)];
+    let mut markers = vec![0u8; page_count.min(MINCORE_MAX_PAGES)];
+    let start = libc::off_t::try_from(offset).expect("a file offset should fit in off_t");
+
+    let mut page = 0;
+    while page < page_count {
+        let pos = start
+            + libc::off_t::try_from(page * page_size).expect("a slot size should fit in off_t");
+        // SAFETY: lseek only takes a file descriptor, which `file` keeps open, and integers.
+        let data = match unsafe { libc::lseek(file.as_raw_fd(), pos, libc::SEEK_DATA) } {
+            -1 => {
+                let err = std::io::Error::last_os_error();
+                // There is no data from `pos` to the end of the file.
+                if err.raw_os_error() == Some(libc::ENXIO) {
+                    break;
+                }
+                return Err(VmError::SeekData(err));
+            }
+            data => u64_to_usize((data - start).unsigned_abs()) / page_size,
+        };
+        if data >= page_count {
+            break;
+        }
+        bitmap[data / 64] |= 1 << (data % 64);
+        page = data + 1;
+
+        let mut ask = 1;
+        while page < page_count {
+            let asked = &mut markers[..ask.min(page_count - page)];
+            // SAFETY: The caller maps `len` bytes at `addr`, which the pages asked about are
+            // inside, and the buffer has one byte for each of them.
+            let r = unsafe {
+                libc::mincore(
+                    addr.add(page * page_size).cast(),
+                    asked.len() * page_size,
+                    asked.as_mut_ptr(),
+                )
+            };
+            if r != 0 {
+                return Err(VmError::Mincore(vmm_sys_util::errno::Error::last()));
+            }
+            let resident = asked
+                .iter()
+                .take_while(|&&marker| marker & 0x1 != 0)
+                .count();
+            for page in page..page + resident {
+                bitmap[page / 64] |= 1 << (page % 64);
+            }
+            page += resident;
+            if resident < asked.len() {
+                break;
+            }
+            ask = (ask * 2).min(MINCORE_MAX_PAGES);
+        }
+    }
+
+    Ok(bitmap)
+}
+
+/// Use `mincore(2)` to find the resident pages of the `len` bytes mapped at `addr`.
+///
+/// `addr` and `len` must be multiples of `backing_page_size`, the size of the pages behind the
+/// mapping.
+fn mincore_bitmap(
+    addr: *mut u8,
+    len: usize,
+    backing_page_size: usize,
+) -> Result<Vec<u64>, VmError> {
     // TODO: Once Host 5.10 goes out of support, we can make this more robust and work on
     // swap-enabled systems, by doing mlock2(MLOCK_ONFAULT)/munlock() in this function (to
     // force swapped-out pages to get paged in, so that mincore will consider them incore).
@@ -876,25 +1058,47 @@ fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
 
     // Mincore always works at PAGE_SIZE granularity, even if the VMA we are dealing with
     // is a hugetlbfs VMA (e.g. to report a single hugepage as "present", mincore will
-    // give us 512 4k markers with the lowest bit set).
+    // give us 512 4k markers with the lowest bit set). Before Linux 6.7 only the first of
+    // them can be trusted. Where the mapping has no page table yet, the marker at index i
+    // tells whether the hugepage i places further is present. So only the first 4k page of
+    // each hugepage is asked about, and its marker stands for the whole hugepage.
     let page_size = host_page_size();
-    let mut mincore_bitmap = vec![0u8; len / page_size];
-    let mut bitmap = vec![0u64; (len / page_size).div_ceil(64)];
+    let page_count = len / page_size;
+    let pages_per_marker = backing_page_size / page_size;
+    let markers_per_call = if pages_per_marker == 1 {
+        MINCORE_MAX_PAGES
+    } else {
+        1
+    };
+    let mut mincore_bitmap = vec![0u8; page_count.min(markers_per_call)];
+    let mut bitmap = vec![0u64; page_count.div_ceil(64)];
 
-    // SAFETY: The safety invariants of GuestRegionMmap ensure that region.as_ptr() is a valid
-    // userspace mapping of size region.len() bytes. The bitmap has exactly one byte for each
-    // page in this userspace mapping. Note that mincore does not operate on bitmaps like
-    // KVM_MEM_LOG_DIRTY_PAGES, but rather it uses 8 bits per page (e.g. 1 byte), setting the
-    // least significant bit to 1 if the page corresponding to a byte is in core (available in
-    // the page cache and resolvable via just a minor page fault).
-    let r = unsafe { libc::mincore(addr.cast(), len, mincore_bitmap.as_mut_ptr()) };
+    for first_page in (0..page_count).step_by(markers_per_call * pages_per_marker) {
+        let markers = &mut mincore_bitmap[..(page_count - first_page).min(markers_per_call)];
+        // SAFETY: The safety invariants of GuestRegionMmap ensure that region.as_ptr() is a valid
+        // userspace mapping of size region.len() bytes, which the pages queried here are inside.
+        // The buffer has exactly one byte for each of them. Note that mincore does not operate on
+        // bitmaps like KVM_MEM_LOG_DIRTY_PAGES, but rather it uses 8 bits per page (e.g. 1 byte),
+        // setting the least significant bit to 1 if the page corresponding to a byte is in core
+        // (available in the page cache and resolvable via just a minor page fault).
+        let r = unsafe {
+            libc::mincore(
+                addr.add(first_page * page_size).cast(),
+                markers.len() * page_size,
+                markers.as_mut_ptr(),
+            )
+        };
 
-    if r != 0 {
-        return Err(VmError::Mincore(vmm_sys_util::errno::Error::last()));
-    }
+        if r != 0 {
+            return Err(VmError::Mincore(vmm_sys_util::errno::Error::last()));
+        }
 
-    for (page_idx, b) in mincore_bitmap.iter().enumerate() {
-        bitmap[page_idx / 64] |= (*b as u64 & 0x1) << (page_idx as u64 % 64);
+        for (marker_idx, _) in markers.iter().enumerate().filter(|(_, b)| **b & 0x1 != 0) {
+            let first_page = first_page + marker_idx * pages_per_marker;
+            for page_idx in first_page..(first_page + pages_per_marker).min(page_count) {
+                bitmap[page_idx / 64] |= 1 << (page_idx % 64);
+            }
+        }
     }
 
     Ok(bitmap)
@@ -1037,6 +1241,403 @@ pub(crate) mod tests {
             vm.snapshot_memory_to_file(&mut file, snapshot_type, true)
                 .unwrap();
             assert!(!is_dirty(), "{snapshot_type:?} succeeded");
+        }
+    }
+
+    #[test]
+    fn test_diff_memory_snapshot_zeroes_discarded_pages() {
+        use std::os::unix::fs::FileExt;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::Bytes;
+
+        let page_size = host_page_size();
+        for track_dirty_pages in [true, false] {
+            let mut vm = setup_vm();
+            let regions = anonymous(
+                &[(GuestAddress(0), 4 * page_size)],
+                track_dirty_pages,
+                HugePageConfig::None,
+            );
+            vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+            vm.guest_memory()
+                .write(&vec![1; 4 * page_size], GuestAddress(0))
+                .unwrap();
+            let mut file = TempFile::new().unwrap().into_file();
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Full, false)
+                .unwrap();
+
+            vm.guest_memory()
+                .discard_range(GuestAddress(page_size as u64), page_size)
+                .unwrap();
+            let mut failing_file = TestMemoryFile {
+                file: TempFile::new().unwrap().into_file(),
+                state: TestMemoryFileState::Fails("write"),
+            };
+            vm.snapshot_memory_to_file(&mut failing_file, SnapshotType::Diff, false)
+                .unwrap_err();
+            file.rewind().unwrap();
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, false)
+                .unwrap();
+
+            let mut memory = vec![0; 4 * page_size];
+            file.read_exact_at(&mut memory, 0).unwrap();
+            let mut expected = vec![1; 4 * page_size];
+            expected[page_size..2 * page_size].fill(0);
+            assert_eq!(memory, expected, "track_dirty_pages: {track_dirty_pages}");
+        }
+    }
+
+    #[test]
+    fn test_diff_memory_snapshot_copies_pages_written_after_discard() {
+        use std::os::unix::fs::FileExt;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::Bytes;
+
+        let page_size = host_page_size();
+        for track_dirty_pages in [true, false] {
+            let mut vm = setup_vm();
+            let regions = anonymous(
+                &[(GuestAddress(0), 4 * page_size)],
+                track_dirty_pages,
+                HugePageConfig::None,
+            );
+            vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+            vm.guest_memory()
+                .write(&vec![1; 4 * page_size], GuestAddress(0))
+                .unwrap();
+            let mut file = TempFile::new().unwrap().into_file();
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Full, false)
+                .unwrap();
+
+            vm.guest_memory()
+                .discard_range(GuestAddress(page_size as u64), 2 * page_size)
+                .unwrap();
+            vm.guest_memory()
+                .write(&vec![2; page_size], GuestAddress(2 * page_size as u64))
+                .unwrap();
+            file.rewind().unwrap();
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, false)
+                .unwrap();
+
+            let mut memory = vec![0; 4 * page_size];
+            file.read_exact_at(&mut memory, 0).unwrap();
+            let mut expected = vec![1; 4 * page_size];
+            expected[page_size..2 * page_size].fill(0);
+            expected[2 * page_size..3 * page_size].fill(2);
+            assert_eq!(memory, expected, "track_dirty_pages: {track_dirty_pages}");
+        }
+    }
+
+    #[test]
+    fn test_diff_memory_snapshot_does_not_read_discarded_pages() {
+        use std::os::unix::fs::FileExt;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::{Bytes, MemfdBacking};
+
+        let page_size = host_page_size();
+        let layout = [(GuestAddress(0), 4 * page_size)];
+        for (memfd, track_dirty_pages) in
+            [(false, true), (true, true), (false, false), (true, false)]
+        {
+            let mut vm = setup_vm();
+            let regions = if memfd {
+                MemfdBacking::new(4 * page_size as u64, HugePageConfig::None)
+                    .unwrap()
+                    .allocate(&layout, track_dirty_pages, HugePageConfig::None)
+            } else {
+                anonymous(&layout, track_dirty_pages, HugePageConfig::None)
+            };
+            vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+            vm.guest_memory()
+                .write(&vec![1; 4 * page_size], GuestAddress(0))
+                .unwrap();
+            vm.guest_memory()
+                .discard_range(GuestAddress(page_size as u64), 2 * page_size)
+                .unwrap();
+            vm.guest_memory()
+                .write(&vec![2; page_size], GuestAddress(2 * page_size as u64))
+                .unwrap();
+
+            let mut failing = TestMemoryFile {
+                file: TempFile::new().unwrap().into_file(),
+                state: TestMemoryFileState::Fails("flush"),
+            };
+            vm.snapshot_memory_to_file(&mut failing, SnapshotType::Diff, false)
+                .unwrap_err();
+
+            let mut file = TempFile::new().unwrap().into_file();
+            file.write_all_at(&vec![3; 4 * page_size], 0).unwrap();
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, false)
+                .unwrap();
+
+            let mut memory = vec![0; 4 * page_size];
+            file.read_exact_at(&mut memory, 0).unwrap();
+            let mut expected = vec![1; 4 * page_size];
+            expected[page_size..2 * page_size].fill(0);
+            expected[2 * page_size..3 * page_size].fill(2);
+            let case = format!("memfd: {memfd}, track_dirty_pages: {track_dirty_pages}");
+            assert_eq!(memory, expected, "{case}");
+            // Reading the page that stayed free would have made it resident. With dirty tracking
+            // and swap on the host every dirty page is read.
+            let resident = if track_dirty_pages && host_has_swap() {
+                0b1111
+            } else {
+                0b1101
+            };
+            assert_eq!(
+                vm.resident_pages(None).unwrap(),
+                vec![vec![resident]],
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_full_memory_snapshot_takes_discarded_pages() {
+        use std::os::unix::fs::FileExt;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vstate::memory::Bytes;
+
+        let page_size = host_page_size();
+        for track_dirty_pages in [true, false] {
+            let mut vm = setup_vm();
+            let regions = anonymous(
+                &[(GuestAddress(0), 4 * page_size)],
+                track_dirty_pages,
+                HugePageConfig::None,
+            );
+            vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+            vm.guest_memory()
+                .write(&vec![1; 4 * page_size], GuestAddress(0))
+                .unwrap();
+            let discard = || {
+                vm.guest_memory()
+                    .discard_range(GuestAddress(page_size as u64), page_size)
+                    .unwrap()
+            };
+
+            discard();
+            let mut failing_file = TestMemoryFile {
+                file: TempFile::new().unwrap().into_file(),
+                state: TestMemoryFileState::Fails("write"),
+            };
+            vm.snapshot_memory_to_file(&mut failing_file, SnapshotType::Full, false)
+                .unwrap_err();
+            let mut file = TempFile::new().unwrap().into_file();
+            file.write_all_at(&vec![3; 4 * page_size], 0).unwrap();
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, false)
+                .unwrap();
+            let mut discarded_page = vec![3; page_size];
+            file.read_exact_at(&mut discarded_page, page_size as u64)
+                .unwrap();
+            assert_eq!(
+                discarded_page,
+                vec![0; page_size],
+                "track_dirty_pages: {track_dirty_pages}"
+            );
+
+            discard();
+            file.rewind().unwrap();
+            vm.snapshot_memory_to_file(&mut file, SnapshotType::Full, false)
+                .unwrap();
+            assert_eq!(
+                vm.guest_memory().take_discarded(),
+                vec![vec![0]],
+                "track_dirty_pages: {track_dirty_pages}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mincore_bitmap_on_hugetlbfs_without_page_table() {
+        use std::os::fd::AsRawFd;
+
+        use crate::vstate::memory::tests::free_hugepages_2m;
+
+        if free_hugepages_2m() < 1 {
+            println!("Skipping: no free 2 MiB hugepages available");
+            return;
+        }
+        const GIB: usize = 1 << 30;
+        let huge_page_size = HugePageConfig::Hugetlbfs2M.page_size();
+        let pages = huge_page_size / host_page_size();
+        let memfd = memfd::MemfdOptions::default()
+            .hugetlb(Some(memfd::HugetlbSize::Huge2MB))
+            .create("test_mincore_bitmap")
+            .unwrap();
+        memfd.as_file().set_len(3 * GIB as u64).unwrap();
+        // SAFETY: A new mapping, which does not replace any, of a file that is as large.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                3 * GIB,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_NORESERVE,
+                memfd.as_file().as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(addr, libc::MAP_FAILED);
+        // The first huge page after a whole GiB of the mapping that stays without a page table.
+        let written = (addr as usize).next_multiple_of(GIB) + GIB;
+        // SAFETY: The huge page is inside the mapping, which is writable.
+        unsafe { std::ptr::write_volatile(written as *mut u8, 1) };
+
+        for (huge_page, resident) in [(written - huge_page_size, 0), (written, u64::MAX)] {
+            assert_eq!(
+                mincore_bitmap(huge_page as *mut u8, huge_page_size, huge_page_size).unwrap(),
+                vec![resident; pages / 64]
+            );
+        }
+
+        // SAFETY: The mapping was made above and nothing else refers to it.
+        unsafe { libc::munmap(addr, 3 * GIB) };
+    }
+
+    #[test]
+    fn test_data_bitmap() {
+        use std::os::unix::fs::FileExt;
+
+        let page_size = host_page_size();
+        let file = memfd::MemfdOptions::default()
+            .create("test_data_bitmap")
+            .unwrap()
+            .into_file();
+        file.set_len(200 * page_size as u64).unwrap();
+        for page in [1, 2, 66, 199] {
+            file.write_all_at(&[1], (page * page_size) as u64).unwrap();
+        }
+        // SAFETY: A new shared mapping of an open file does not touch any existing memory.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                200 * page_size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(addr, libc::MAP_FAILED);
+        let addr = addr.cast::<u8>();
+        // SAFETY: The offsets used below are inside the mapping.
+        let at = |page: usize| unsafe { addr.add(page * page_size) };
+
+        assert_eq!(
+            data_bitmap(&file, 0, addr, 200 * page_size).unwrap(),
+            vec![0b110, 0b100, 0, 1 << 7]
+        );
+        assert_eq!(
+            data_bitmap(&file, 2 * page_size as u64, at(2), 65 * page_size).unwrap(),
+            vec![1, 1]
+        );
+        assert_eq!(
+            data_bitmap(&file, 3 * page_size as u64, at(3), 60 * page_size).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            data_bitmap(&file, 199 * page_size as u64, at(199), page_size).unwrap(),
+            vec![1]
+        );
+
+        // SAFETY: The mapping was made above and nothing else refers to it.
+        unsafe { libc::munmap(addr.cast(), 200 * page_size) };
+    }
+
+    #[test]
+    fn test_diff_memory_snapshot_conforms_to_model() {
+        use std::os::unix::fs::FileExt;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::model::guest_memory::{Backing, GuestMemory};
+        use crate::model::memory_snapshot::{Design, Model, Op};
+        use crate::vstate::memory::Bytes;
+
+        const PAGES: u8 = 2;
+        const STEPS: usize = 3;
+
+        let page_size = host_page_size();
+        let mut ops = vec![Op::Snapshot { fails: false }];
+        for page in 0..PAGES {
+            ops.extend([
+                Op::Write { page, value: 1 },
+                Op::Write { page, value: 2 },
+                Op::Discard { page },
+                Op::Read { page },
+            ]);
+        }
+
+        // Each sequence gets its own pages of a microVM shared with the sequences next to it.
+        const SEQUENCES_PER_VM: usize = 81;
+        let vm_size = SEQUENCES_PER_VM * usize::from(PAGES) * page_size;
+        let sequence_count = ops.len().pow(u32::try_from(STEPS).unwrap());
+
+        for track_dirty_pages in [true, false] {
+            let mut vm = setup_vm();
+            let mut file = TempFile::new().unwrap().into_file();
+            for n in 0..sequence_count {
+                let first_page = (n % SEQUENCES_PER_VM) * usize::from(PAGES);
+                if first_page == 0 {
+                    vm = setup_vm();
+                    let regions = anonymous(
+                        &[(GuestAddress(0), vm_size)],
+                        track_dirty_pages,
+                        HugePageConfig::None,
+                    );
+                    vm.register_dram_memory_regions(regions.unwrap()).unwrap();
+                    file = TempFile::new().unwrap().into_file();
+                    file.set_len(vm_size as u64).unwrap();
+                }
+                let sequence: Vec<_> = (0..STEPS)
+                    .map(|step| ops[n / ops.len().pow(u32::try_from(step).unwrap()) % ops.len()])
+                    .collect();
+                let memory = GuestMemory::booted(Backing::SmallPages, host_has_swap());
+                let mut model = Model::new(memory, track_dirty_pages, Design::CHOSEN);
+                let offset = |page: u8| ((first_page + usize::from(page)) * page_size) as u64;
+
+                for &op in sequence.iter().chain(&[Op::Snapshot { fails: false }]) {
+                    model.step(op);
+                    match op {
+                        Op::Write { page, value } => vm
+                            .guest_memory()
+                            .write_slice(&vec![value; page_size], GuestAddress(offset(page)))
+                            .unwrap(),
+                        Op::Discard { page } => vm
+                            .guest_memory()
+                            .discard_range(GuestAddress(offset(page)), page_size)
+                            .unwrap(),
+                        Op::Read { page } => vm
+                            .guest_memory()
+                            .read_slice(&mut vec![0; page_size], GuestAddress(offset(page)))
+                            .unwrap(),
+                        Op::Snapshot { .. } => {
+                            file.rewind().unwrap();
+                            vm.snapshot_memory_to_file(&mut file, SnapshotType::Diff, false)
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+
+                for page in 0..PAGES {
+                    let mut content = vec![0; page_size];
+                    file.read_exact_at(&mut content, offset(page)).unwrap();
+                    assert_eq!(
+                        content,
+                        vec![model.file[usize::from(page)]; page_size],
+                        "track_dirty_pages: {track_dirty_pages}, page {page} after {sequence:?}"
+                    );
+                }
+            }
         }
     }
 

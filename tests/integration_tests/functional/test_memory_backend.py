@@ -10,15 +10,22 @@ import base64
 import json
 import os
 import re
+import signal
 import time
 from http import HTTPStatus
 from pathlib import Path
 
+import psutil
 import pytest
 
 from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
-from framework.utils import make_guest_dirty_memory
+from framework.utils import (
+    make_guest_dirty_memory,
+    start_fast_page_fault_helper,
+    wait_for_balloon_actual,
+)
 from framework.utils_hugepages import HugePagesConfig
+from framework.utils_wait import wait_for_guest_cmd
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 pytestmark = [
@@ -32,6 +39,8 @@ MEM_SIZE_BYTES = MEM_SIZE_MIB * 2**20
 PAGE_CONFIGS = [HugePagesConfig.NONE, HugePagesConfig.HUGETLBFS_2MB]
 # How the memfd shows up in /proc; the name comes from src/vmm/src/vstate/memory.rs.
 MEMFD_NAME = "memfd:guest_mem"
+# What the device sets when a hinting run ends; from src/vmm/src/devices/virtio/balloon/mod.rs.
+FREE_PAGE_HINT_DONE = 1
 
 
 def boot_with_mem_backend(vm, huge_pages=HugePagesConfig.NONE, handler="on_demand"):
@@ -353,3 +362,65 @@ def test_negative_api(uvm):
     vm.add_net_iface()
     vm.start()
     vm.ssh.check_output("true")
+
+
+@pytest.mark.parametrize("huge_pages", PAGE_CONFIGS)
+def test_diff_snapshot_keeps_discarded_memory_free(uvm, huge_pages):
+    """
+    A diff snapshot does not allocate again the memory that the guest wrote and
+    then freed. Firecracker writes zeros for it without reading it from the memfd.
+    """
+    if psutil.swap_memory().total:
+        pytest.skip("on a host with swap a diff snapshot reads every dirty page")
+    vm = uvm
+    vm.spawn()
+    if huge_pages != HugePagesConfig.NONE:
+        # The memory monitor does not understand huge page mappings.
+        vm.memory_monitor = None
+    vm.basic_config(
+        vcpu_count=2,
+        mem_size_mib=MEM_SIZE_MIB,
+        track_dirty_pages=True,
+        huge_pages=huge_pages,
+        mem_backend="on_demand",
+    )
+    vm.add_net_iface()
+    # Inflation frees no huge page, so those are freed through free page hinting.
+    free_page_hinting = huge_pages != HugePagesConfig.NONE
+    vm.api.balloon.put(
+        amount_mib=0,
+        deflate_on_oom=True,
+        stats_polling_interval_s=1,
+        free_page_hinting=free_page_hinting,
+    )
+    vm.start()
+    vm.snapshot_diff(mem_path="mem_base", vmstate_path="vmstate_base")
+    vm.resume()
+
+    memfd = handler_memfd(vm.uffd_handler)
+    pid = start_fast_page_fault_helper(vm.ssh)
+    allocated_written = os.stat(memfd).st_blocks * 512
+    vm.ssh.check_output(f"kill -s {signal.SIGKILL} {pid}")
+    if free_page_hinting:
+        # A hinting run frees what is free in the guest when it starts, so the
+        # helper's memory has to be free by then.
+        wait_for_guest_cmd(vm, f"! test -e /proc/{pid}")
+        vm.api.balloon_hinting_start.patch()
+        deadline = time.monotonic() + 30
+        while (
+            vm.api.balloon_hinting_status.get().json()["host_cmd"]
+            != FREE_PAGE_HINT_DONE
+        ):
+            assert time.monotonic() < deadline, "the hinting run did not end"
+            time.sleep(0.1)
+    else:
+        vm.api.balloon.patch(amount_mib=128)
+        wait_for_balloon_actual(vm, 128)
+
+    allocated_before = os.stat(memfd).st_blocks * 512
+    freed = allocated_written - allocated_before
+    assert freed > 64 * 2**20
+    vm.snapshot_diff(mem_path="mem_diff", vmstate_path="vmstate_diff")
+    allocated_after = os.stat(memfd).st_blocks * 512
+    # Reading the freed memory back would allocate all of it.
+    assert allocated_after - allocated_before < freed // 4
