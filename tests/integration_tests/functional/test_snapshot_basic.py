@@ -521,11 +521,9 @@ def test_create_large_diff_snapshot(uvm):
     vm.basic_config(mem_size_mib=16 * 1024, track_dirty_pages=True)
     vm.start()
 
-    vm.api.vm.patch(state="Paused")
-
-    vm.api.snapshot_create.put(
-        mem_file_path="memfile", snapshot_path="statefile", snapshot_type="Diff"
-    )
+    # Through make_snapshot, so the memory monitor switches to the snapshot
+    # threshold: serializing the state of a 16 GiB VM exceeds the booted one.
+    vm.snapshot_diff()
 
     # If the regression was not fixed, this would have failed. The Firecracker
     # process would have been taken down.
