@@ -521,11 +521,9 @@ def test_create_large_diff_snapshot(uvm):
     vm.basic_config(mem_size_mib=16 * 1024, track_dirty_pages=True)
     vm.start()
 
-    vm.api.vm.patch(state="Paused")
-
-    vm.api.snapshot_create.put(
-        mem_file_path="memfile", snapshot_path="statefile", snapshot_type="Diff"
-    )
+    # Through make_snapshot, so the memory monitor switches to the snapshot
+    # threshold: serializing the state of a 16 GiB VM exceeds the booted one.
+    vm.snapshot_diff()
 
     # If the regression was not fixed, this would have failed. The Firecracker
     # process would have been taken down.
@@ -739,11 +737,10 @@ def test_physical_counter_reset_aarch64(uvm_configured):
     max_ticks = 100_000_000_000
     # The snapshot saves the counters one register read at a time, in an order
     # that is not fixed across kernel versions. If the virtual one is read
-    # first, the physical one is ahead by the gap between the two reads minus
-    # the boot-time reset gap. A second at a 1 GHz counter covers that, while
-    # an unreset physical counter is ahead by the host's uptime, which is far
-    # more.
-    read_gap_ticks = 1_000_000_000
+    # first, the physical one is ahead by the gap between the two reads: CI
+    # preemption has stretched that past 1.6e9 ticks, so allow 5e9, still far
+    # below the host uptime an unreset physical counter is ahead by.
+    read_gap_ticks = 5_000_000_000
 
     cmd = [
         str(snap_editor),

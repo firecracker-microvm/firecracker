@@ -43,11 +43,10 @@ def count_vmm_virtio_devices(vm):
     Not the same as counting `lspci` lines: those also include host and PCI
     bridges, and an enclave guest has dozens of PCIe root ports.
     """
-    _, lspci, _ = vm.ssh.check_output("lspci -n")
     return sum(
         f"{VIRTIO_PCI_VENDOR_ID:04x}:" in line
         and f"{VIRTIO_PCI_DEVICE_ID_NSM:04x}" not in line
-        for line in lspci.splitlines()
+        for line in lspci_lines(vm)
     )
 
 
@@ -78,12 +77,15 @@ def plug_block(vm, drive_id, host_file):
     vm.disks[drive_id] = host_file.path
 
 
-def wait_for_lspci(vm, expected, timeout=30.0):
-    """Poll the guest's `lspci -n` until it lists exactly `expected`.
+def lspci_lines(vm):
+    """Return the guest's `lspci -n` output as a set of lines."""
+    _, lspci, _ = vm.ssh.check_output("lspci -n")
+    return set(lspci.splitlines())
 
-    After a forced unplug Firecracker detaches the device as soon as the call
-    returns, but the guest takes a moment to notice it is gone.
-    """
+
+def _wait_for_lspci(vm, check, timeout):
+    """Poll the guest's `lspci -n` until `check` passes on its line set."""
+    lines = None
     for attempt in Retrying(
         wait=wait_fixed(0.5), stop=stop_after_delay(timeout), reraise=True
     ):
@@ -91,7 +93,35 @@ def wait_for_lspci(vm, expected, timeout=30.0):
             # Not using check_output to not trigger the SSH error hook
             exit_code, lspci, stderr = vm.ssh.run("lspci -n")
             assert exit_code == 0, f"lspci failed with {exit_code}: {stderr}"
-            assert set(lspci.splitlines()) == expected, f"guest sees:\n{lspci}"
+            lines = set(lspci.splitlines())
+            check(lines, lspci)
+    return lines
+
+
+def wait_for_lspci(vm, expected, timeout=30.0):
+    """Poll the guest's `lspci -n` until it lists exactly `expected`.
+
+    After a forced unplug Firecracker detaches the device as soon as the call
+    returns, but the guest takes a moment to notice it is gone.
+    """
+
+    def check(lines, lspci):
+        assert lines == expected, f"guest sees:\n{lspci}"
+
+    _wait_for_lspci(vm, check, timeout)
+
+
+def wait_for_hotplugged_count(vm, initial, count, timeout=30.0):
+    """Poll the guest's `lspci -n` until `count` devices appear on top of `initial`.
+
+    The guest enumerates hotplugged devices asynchronously: on a loaded host
+    they lag behind the plug requests. Returns the new entries.
+    """
+
+    def check(lines, lspci):
+        assert len(lines - initial) == count, f"guest sees:\n{lspci}"
+
+    return _wait_for_lspci(vm, check, timeout) - initial
 
 
 @pin_pci(True)
@@ -108,7 +138,7 @@ def test_hotplug_block(uvm_any):
     vm = uvm_any
 
     # Snapshot lspci output before hotplug
-    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
+    before = lspci_lines(vm)
 
     # Hotplug a block device
     host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
@@ -147,13 +177,8 @@ def test_hotplug_block(uvm_any):
         }
         assert "dmb_size_mib" not in drives["block0"]
 
-    time.sleep(PLUG_SLEEP)
-
     # Verify a new virtio-block device entry appeared in lspci
-    _, lspci_after, _ = vm.ssh.check_output("lspci -n")
-    new_entries = set(lspci_after.splitlines()) - set(lspci_before.splitlines())
-    assert len(new_entries) == 1
-    entry = new_entries.pop()
+    entry = wait_for_hotplugged_count(vm, before, 1).pop()
     assert f"{VIRTIO_PCI_VENDOR_ID:04x}:{VIRTIO_PCI_DEVICE_ID_BLOCK:04x}" in entry
 
     # Discover the block device node from the PCI BDF via sysfs
@@ -199,8 +224,7 @@ def test_hotplug_block(uvm_any):
 
     # Verify no further devices appeared after the rejected requests
     time.sleep(PLUG_SLEEP)
-    _, lspci_final, _ = vm.ssh.check_output("lspci -n")
-    assert lspci_final == lspci_after
+    assert lspci_lines(vm) == before | {entry}
 
     if not vm.backend.supports_hot_unplug:
         return
@@ -218,8 +242,7 @@ def test_hotplug_block(uvm_any):
 
     # Verify the device is gone
     wait_for_device_unplug(vm, "block0")
-    _, lspci_after_unplug, _ = vm.ssh.check_output("lspci -n")
-    assert lspci_after_unplug == lspci_before
+    assert lspci_lines(vm) == before
 
     # Unplugging the same device again must be rejected
     with pytest.raises(RuntimeError, match="Device not found"):
@@ -242,7 +265,7 @@ def test_hotplug_pmem(uvm_any):
     vm = uvm_any
 
     # Snapshot lspci output before hotplug
-    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
+    before = lspci_lines(vm)
 
     # Hotplug a pmem device
     host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "pmem0"), size=4)
@@ -253,13 +276,8 @@ def test_hotplug_pmem(uvm_any):
         read_only=False,
     )
 
-    time.sleep(PLUG_SLEEP)
-
     # Verify a new virtio-pmem device entry appeared in lspci
-    _, lspci_after, _ = vm.ssh.check_output("lspci -n")
-    new_entries = set(lspci_after.splitlines()) - set(lspci_before.splitlines())
-    assert len(new_entries) == 1
-    entry = new_entries.pop()
+    entry = wait_for_hotplugged_count(vm, before, 1).pop()
     assert f"{VIRTIO_PCI_VENDOR_ID:04x}:{VIRTIO_PCI_DEVICE_ID_PMEM:04x}" in entry
 
     # Discover the pmem device node from the PCI BDF via sysfs.
@@ -308,8 +326,7 @@ def test_hotplug_pmem(uvm_any):
 
     # Verify no further devices appeared after the rejected requests
     time.sleep(PLUG_SLEEP)
-    _, lspci_final, _ = vm.ssh.check_output("lspci -n")
-    assert lspci_final == lspci_after
+    assert lspci_lines(vm) == before | {entry}
 
     # Unplugging a non-existent device must be rejected
     with pytest.raises(RuntimeError, match="Device not found"):
@@ -320,8 +337,7 @@ def test_hotplug_pmem(uvm_any):
 
     # Verify the device is gone
     wait_for_device_unplug(vm, "pmem0")
-    _, lspci_after_unplug, _ = vm.ssh.check_output("lspci -n")
-    assert lspci_after_unplug == lspci_before
+    assert lspci_lines(vm) == before
 
     # Unplugging the same device again must be rejected
     with pytest.raises(RuntimeError, match="Device not found"):
@@ -342,7 +358,7 @@ def test_hotplug_net(uvm_any):
     vm = uvm_any
 
     # Snapshot lspci output before hotplug
-    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
+    before = lspci_lines(vm)
 
     # Hotplug a network device
     iface1 = net_tools.NetIfaceConfig.with_id(1)
@@ -376,13 +392,8 @@ def test_hotplug_net(uvm_any):
         }
         assert "dmb_size_mib" not in ifaces[iface1.dev_name]
 
-    time.sleep(PLUG_SLEEP)
-
     # Verify a new net device entry appeared in lspci
-    _, lspci_after, _ = vm.ssh.check_output("lspci -n")
-    new_entries = set(lspci_after.splitlines()) - set(lspci_before.splitlines())
-    assert len(new_entries) == 1
-    entry = new_entries.pop()
+    entry = wait_for_hotplugged_count(vm, before, 1).pop()
     assert f"{VIRTIO_PCI_VENDOR_ID:04x}:{VIRTIO_PCI_DEVICE_ID_NET:04x}" in entry
 
     # Discover the net interface name from the PCI BDF via sysfs
@@ -437,8 +448,7 @@ def test_hotplug_net(uvm_any):
 
     # Verify no further devices appeared after the rejected requests
     time.sleep(PLUG_SLEEP)
-    _, lspci_final, _ = vm.ssh.check_output("lspci -n")
-    assert lspci_final == lspci_after
+    assert lspci_lines(vm) == before | {entry}
 
     if not vm.backend.supports_hot_unplug:
         return
@@ -452,8 +462,7 @@ def test_hotplug_net(uvm_any):
 
     # Verify the device is gone
     wait_for_device_unplug(vm, iface1.dev_name)
-    _, lspci_after_unplug, _ = vm.ssh.check_output("lspci -n")
-    assert lspci_after_unplug == lspci_before
+    assert lspci_lines(vm) == before
 
     # Unplugging the same device again must be rejected
     with pytest.raises(RuntimeError, match="Device not found"):
@@ -541,7 +550,7 @@ def test_hotplug_preserved_after_snapshot(uvm_any, microvm_factory):
     vm = uvm_any
 
     # Snapshot lspci output before hotplug
-    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
+    before = lspci_lines(vm)
 
     # Hotplug a block device
     host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
@@ -554,18 +563,16 @@ def test_hotplug_preserved_after_snapshot(uvm_any, microvm_factory):
     )
     vm.disks["block0"] = host_file.path
 
-    time.sleep(PLUG_SLEEP)
+    # The guest has to have brought the device up before it is snapshotted
+    wait_for_hotplugged_count(vm, before, 1)
 
     # Take a full snapshot and restore
     snapshot = vm.snapshot_full()
     restored_vm = microvm_factory.build_from_snapshot(snapshot)
     restored_vm.resume()
 
-    # Verify a new virtio-block device entry appeared in lspci
-    _, lspci_after, _ = restored_vm.ssh.check_output("lspci -n")
-    new_entries = set(lspci_after.splitlines()) - set(lspci_before.splitlines())
-    assert len(new_entries) == 1
-    entry = new_entries.pop()
+    # Verify the virtio-block device entry survived in lspci
+    entry = wait_for_hotplugged_count(restored_vm, before, 1).pop()
     assert f"{VIRTIO_PCI_VENDOR_ID:04x}:{VIRTIO_PCI_DEVICE_ID_BLOCK:04x}" in entry
 
     # Discover the block device node from the PCI BDF via sysfs
@@ -595,20 +602,19 @@ def test_unplug_after_snapshot(uvm_any, microvm_factory):
     """
     vm = uvm_any
 
-    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
-    before = set(lspci_before.splitlines())
+    before = lspci_lines(vm)
 
     file0 = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
     file1 = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block1"), size=4)
     plug_block(vm, "block0", file0)
     plug_block(vm, "block1", file1)
-    time.sleep(PLUG_SLEEP)
+    # The guest has to have brought the devices up before they are snapshotted
+    wait_for_hotplugged_count(vm, before, 2)
 
     snapshot = vm.snapshot_full()
     restored_vm = microvm_factory.build_from_snapshot(snapshot)
 
-    _, lspci_restored, _ = restored_vm.ssh.check_output("lspci -n")
-    assert len(set(lspci_restored.splitlines()) - before) == 2
+    wait_for_hotplugged_count(restored_vm, before, 2)
 
     # Without force the restored guest has to act on the restored slot state
     restored_vm.api.drive.delete("block0")
@@ -635,8 +641,7 @@ def test_pending_plug_completes_after_restore(uvm_any, microvm_factory):
     """
     vm = uvm_any
 
-    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
-    before = set(lspci_before.splitlines())
+    before = lspci_lines(vm)
 
     # Snapshot within the window the guest takes to bring the device up
     host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
@@ -646,12 +651,8 @@ def test_pending_plug_completes_after_restore(uvm_any, microvm_factory):
     restored_vm = microvm_factory.build_from_snapshot(snapshot)
 
     # The restored guest finishes the enumeration
-    time.sleep(PLUG_SLEEP)
+    entry = wait_for_hotplugged_count(restored_vm, before, 1).pop()
     assert "block0" in attached_devices(restored_vm)
-    _, lspci_restored, _ = restored_vm.ssh.check_output("lspci -n")
-    new_entries = set(lspci_restored.splitlines()) - before
-    assert len(new_entries) == 1
-    entry = new_entries.pop()
     assert f"{VIRTIO_PCI_VENDOR_ID:04x}:{VIRTIO_PCI_DEVICE_ID_BLOCK:04x}" in entry
 
 
@@ -667,16 +668,13 @@ def test_pending_unplug_completes_after_restore(uvm_any, microvm_factory):
     """
     vm = uvm_any
 
-    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
-    before = set(lspci_before.splitlines())
+    before = lspci_lines(vm)
 
     host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
     plug_block(vm, "block0", host_file)
-    time.sleep(PLUG_SLEEP)
 
     # The guest has to have brought the device up before we ask for it back
-    _, lspci_plugged, _ = vm.ssh.check_output("lspci -n")
-    assert len(set(lspci_plugged.splitlines()) - before) == 1
+    wait_for_hotplugged_count(vm, before, 1)
 
     # Snapshot within the window the guest takes to let the device go
     vm.api.drive.delete("block0")
@@ -689,8 +687,7 @@ def test_pending_unplug_completes_after_restore(uvm_any, microvm_factory):
 
     # The restored guest finishes the removal
     wait_for_device_unplug(restored_vm, "block0")
-    _, lspci_restored, _ = restored_vm.ssh.check_output("lspci -n")
-    assert set(lspci_restored.splitlines()) == before
+    assert lspci_lines(restored_vm) == before
 
 
 # 32 root bus slots - host bridge, block and net on the primary bus
@@ -719,8 +716,7 @@ def test_hotplug_max_devices(uvm_any):
         free_slots = HOTPLUG_PORTS
         expected_error = "No PCIe root port is free"
 
-    _, lspci_initial, _ = vm.ssh.check_output("lspci -n")
-    initial = set(lspci_initial.strip().splitlines())
+    initial = lspci_lines(vm)
 
     def plug(drive_id):
         host_file = drive_tools.FilesystemFile(
@@ -738,8 +734,7 @@ def test_hotplug_max_devices(uvm_any):
         plug(f"block{i}")
 
     # Verify every slot is taken
-    _, lspci_full, _ = vm.ssh.check_output("lspci -n")
-    assert len(set(lspci_full.strip().splitlines()) - initial) == free_slots
+    wait_for_hotplugged_count(vm, initial, free_slots)
 
     # The next hotplug must fail - no slot left
     with pytest.raises(RuntimeError, match=expected_error):
@@ -755,16 +750,14 @@ def test_hotplug_max_devices(uvm_any):
         wait_for_device_unplug(vm, f"block{i}")
 
     # Verify we're back to the initial number of devices
-    _, lspci, _ = vm.ssh.check_output("lspci -n")
-    assert set(lspci.strip().splitlines()) == initial
+    assert lspci_lines(vm) == initial
 
     # Re-plug all devices to verify the slots were truly freed
     for i in range(free_slots):
         plug(f"block_re{i}")
 
     # Verify every slot is taken again
-    _, lspci, _ = vm.ssh.check_output("lspci -n")
-    assert len(set(lspci.strip().splitlines()) - initial) == free_slots
+    wait_for_hotplugged_count(vm, initial, free_slots)
 
 
 # KVM-only: vhost-user devices are not supported on enclave VMs.
@@ -792,10 +785,15 @@ def test_hotplug_vhost_user(microvm_factory, guest_kernel, rootfs, pci_enabled):
     fs = drive_tools.FilesystemFile(size=16)
     vm.add_vhost_user_drive("scratch", fs.path)
 
-    time.sleep(PLUG_SLEEP)
-    _, after, _ = vm.ssh.check_output("ls /sys/block")
-    new = set(after.split()) - set(before.split())
-    assert len(new) == 1, new
+    # The guest brings the hotplugged device up asynchronously
+    new = set()
+    for attempt in Retrying(
+        wait=wait_fixed(0.5), stop=stop_after_delay(30), reraise=True
+    ):
+        with attempt:
+            _, after, _ = vm.ssh.check_output("ls /sys/block")
+            new = set(after.split()) - set(before.split())
+            assert len(new) == 1, new
     dev = f"/dev/{new.pop()}"
 
     # The rootfs is read-only; /tmp is writable. Remount before reading back so
@@ -859,13 +857,10 @@ def test_hotplug_force_unplug(uvm_any):
             is_read_only=False,
         )
 
-    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
-    before = set(lspci_before.splitlines())
+    before = lspci_lines(vm)
 
     plug("block0")
-    time.sleep(PLUG_SLEEP)
-    _, lspci_after, _ = vm.ssh.check_output("lspci -n")
-    assert len(set(lspci_after.splitlines()) - before) == 1
+    wait_for_hotplugged_count(vm, before, 1)
 
     # Without force the device is still there when the call returns, until
     # the guest acts on the notification.
@@ -873,14 +868,11 @@ def test_hotplug_force_unplug(uvm_any):
     assert "block0" in attached_devices(vm)
 
     wait_for_device_unplug(vm, "block0")
-    _, lspci_unplugged, _ = vm.ssh.check_output("lspci -n")
-    assert set(lspci_unplugged.splitlines()) == before
+    assert lspci_lines(vm) == before
 
     # Plug a new device
     plug("block1")
-    time.sleep(PLUG_SLEEP)
-    _, lspci_refilled, _ = vm.ssh.check_output("lspci -n")
-    assert len(set(lspci_refilled.splitlines()) - before) == 1
+    wait_for_hotplugged_count(vm, before, 1)
 
     # With force-detach the device is gone immediately
     vm.api.drive.delete("block1", force=True)
@@ -903,20 +895,18 @@ def test_double_unplug_request(uvm_any):
     """
     vm = uvm_any
 
-    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
-    before = set(lspci_before.splitlines())
+    before = lspci_lines(vm)
 
     host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
     plug_block(vm, "block0", host_file)
-    time.sleep(PLUG_SLEEP)
+    wait_for_hotplugged_count(vm, before, 1)
 
     # A second Attention Button shouldn't cancel the removal
     vm.api.drive.delete("block0")
     vm.api.drive.delete("block0")
 
     wait_for_device_unplug(vm, "block0")
-    _, lspci_unplugged, _ = vm.ssh.check_output("lspci -n")
-    assert set(lspci_unplugged.splitlines()) == before
+    assert lspci_lines(vm) == before
 
     # Once the device is gone it is no longer known
     with pytest.raises(RuntimeError, match="Device not found"):
@@ -935,8 +925,7 @@ def test_hotplug_while_paused(uvm_any):
     """
     vm = uvm_any
 
-    _, lspci_before, _ = vm.ssh.check_output("lspci -n")
-    before = set(lspci_before.splitlines())
+    before = lspci_lines(vm)
 
     host_file = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "block0"), size=4)
 
@@ -944,9 +933,7 @@ def test_hotplug_while_paused(uvm_any):
     plug_block(vm, "block0", host_file)
     vm.resume()
 
-    time.sleep(PLUG_SLEEP)
-    _, lspci_after, _ = vm.ssh.check_output("lspci -n")
-    assert len(set(lspci_after.splitlines()) - before) == 1
+    wait_for_hotplugged_count(vm, before, 1)
 
     vm.pause()
     vm.api.drive.delete("block0")
@@ -958,8 +945,7 @@ def test_hotplug_while_paused(uvm_any):
     vm.resume()
 
     wait_for_device_unplug(vm, "block0")
-    _, lspci_unplugged, _ = vm.ssh.check_output("lspci -n")
-    assert set(lspci_unplugged.splitlines()) == before
+    assert lspci_lines(vm) == before
 
 
 # KVM-only: exercises KVM's reserved PCIe root ports; the NE hypervisor
