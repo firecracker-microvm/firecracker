@@ -329,6 +329,14 @@ and this project adheres to
   saved only MSRs from its filtered KVM list, which could drop MSRs set by a CPU
   template or required by the guest CPUID.
 
+- [#6592](https://github.com/firecracker-microvm/firecracker/pull/6592): Fixed
+  snapshots taken on Intel Ice Lake hosts failing to restore on Sapphire Rapids
+  and newer Intel hosts with `Failed to set all KVM MSRs for this vCPU`, even
+  under a CPU template that gives both hosts the same CPUID. Snapshots of Intel
+  guests no longer save the legacy last-branch MSRs `MSR_IA32_LASTBRANCHFROMIP`
+  and `MSR_IA32_LASTBRANCHTOIP` (0x1db, 0x1dc), which KVM emulates as
+  read-as-zero on Intel. AMD guests still save them.
+
 - [#6563](https://github.com/firecracker-microvm/firecracker/pull/6563): Fixed
   device emulation not being stopped in a microVM that `PUT /snapshot/load` left
   `Paused` (`resume_vm` not set). Firecracker kept handling device events, such
