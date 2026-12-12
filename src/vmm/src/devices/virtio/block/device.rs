@@ -171,7 +171,7 @@ impl VirtioDevice for Block {
     fn set_acked_features(&mut self, acked_features: u64) {
         match self {
             Self::Virtio(b) => b.acked_features = acked_features,
-            Self::VhostUser(b) => b.acked_features = acked_features,
+            Self::VhostUser(b) => b.set_acked_features(acked_features),
         }
     }
 
