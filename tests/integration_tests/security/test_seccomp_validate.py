@@ -83,3 +83,80 @@ def test_validate_filter(seccompiler, bin_test_syscall, monkeypatch, tmp_path, t
                 # if we call it with unallowed args, it should exit 159
                 # 159 = 128 (abnormal termination) + 31 (SIGSYS)
                 assert outcome.returncode == 159
+
+
+def _rule_args(rule):
+    """Arguments that satisfy every condition of a rule."""
+    args = [0] * 4
+    for arg in rule.get("args", []):
+        args[arg["index"]] = arg["val"]
+    return args
+
+
+def _satisfies(value, arg):
+    """Whether `value` satisfies the condition `arg` of a rule."""
+    if isinstance(arg["op"], dict):
+        return value & arg["op"]["masked_eq"] == arg["val"]
+    return value == arg["val"]
+
+
+def _allowed_by_untagged_rule(rule, rules):
+    """Whether an always-on rule for the same syscall also lets `rule`'s arguments through."""
+    args = _rule_args(rule)
+    for other in rules:
+        if other["syscall"] != rule["syscall"] or other.get("features"):
+            continue
+        if all(_satisfies(args[arg["index"]], arg) for arg in other.get("args", [])):
+            return True
+    return False
+
+
+@pytest.mark.parametrize("thread", FILTER_THREADS)
+def test_validate_feature_gating(
+    seccompiler, bin_test_syscall, monkeypatch, tmp_path, thread
+):
+    """
+    Assert that feature-tagged rules are only installed with their feature.
+
+    Compose the filter of one thread with no feature and with each feature on
+    its own, and check that a tagged rule's syscall is trapped unless one of
+    its features is selected, while the always-on rules keep working.
+    """
+
+    fc_filter = json.loads(FC_FILTER_PATH.read_text(encoding="ascii"))
+
+    # cd to a tmp dir because we may generate a bunch of intermediate files
+    monkeypatch.chdir(tmp_path)
+    # prevent coredumps, including piped ones (see `--ulimit core=1` in tools/devtool)
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
+
+    arch = seccomp.Arch.X86_64 if ARCH == "x86_64" else seccomp.Arch.AARCH64
+    # this one cannot be called directly
+    rules = [
+        rule
+        for rule in fc_filter[thread]["filter"]
+        if rule["syscall"] not in ["rt_sigreturn"]
+    ]
+    features = sorted({tag for rule in rules for tag in rule.get("features", [])})
+
+    def run(rule):
+        syscall_id = seccomp.resolve_syscall(arch, rule["syscall"])
+        args = " ".join(str(x) for x in _rule_args(rule))
+        return utils.run_cmd(f"{bin_test_syscall} {thread}.bpf {syscall_id} {args}")
+
+    # 159 = 128 (abnormal termination) + 31 (SIGSYS)
+    def check(selected):
+        seccompiler.compile(fc_filter, split_output=True, features=selected)
+        for rule in rules:
+            tags = set(rule.get("features", []))
+            trapped = (
+                bool(tags)
+                and tags.isdisjoint(selected.split(","))
+                and not _allowed_by_untagged_rule(rule, rules)
+            )
+            expected = 159 if trapped else 0
+            assert run(rule).returncode == expected, (selected, rule)
+
+    check("none")
+    for feature in features:
+        check(feature)

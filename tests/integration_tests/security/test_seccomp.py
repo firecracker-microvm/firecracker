@@ -5,10 +5,14 @@
 import json
 import os
 import platform
+import time
 from pathlib import Path
 
+import pytest
+
 from framework import utils
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel, pin_pci
+from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 ARCH = platform.machine()
 
@@ -218,3 +222,123 @@ def test_seccomp_rust_panic(bin_seccomp_paths, seccompiler):
         assert (
             code == -6
         ), f"Panic binary failed with exit code {code} on {thread} filters."
+
+
+ALL_SECCOMP_FEATURES = "api,pci,hotplug,block,async-io,net,vsock,pmem,memory-hotplug"
+
+
+def _seccomp_features_log_line(features):
+    """The log line reporting the seccomp features derived from the microVM."""
+    return f"Seccomp features required by the microVM: [{features}]"
+
+
+def _check_filter_log_line(uvm, thread, features):
+    """Check that `thread` got a filter composed with exactly `features`."""
+    prefix = f"Seccomp filter of the {thread} thread: "
+    lines = [line for line in uvm.log_data.splitlines() if prefix in line]
+    assert lines, f"no filter log line for the {thread} thread"
+    assert all(line.endswith(f"features [{features}]") for line in lines), lines
+
+
+def _derived_features(uvm):
+    """The features derived from the configuration `basic_config` sets up."""
+    return "api,pci,block" if uvm.pci_enabled else "api,block"
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+# Nitro Enclaves keep the rules of every feature.
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_seccomp_features_derived(uvm):
+    """
+    Test that Firecracker only enables the seccomp features a microVM uses.
+
+    A microVM with just a root drive gets the API and block rules, and the PCI
+    ones with the PCI transport.
+    """
+    uvm.spawn()
+    uvm.basic_config()
+    uvm.start()
+    expected = _derived_features(uvm)
+    uvm.check_log_message(_seccomp_features_log_line(expected))
+    assert "Seccomp features added by the command line" not in uvm.log_data
+    for thread in ["vmm", "vcpu"]:
+        _check_filter_log_line(uvm, thread, expected)
+    # The API thread's filter is installed before the configuration is known.
+    _check_filter_log_line(uvm, "api", "api")
+    utils.assert_seccomp_level(uvm.firecracker_pid, "2")
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+# Nitro Enclaves keep the rules of every feature.
+@pin_vm_backend(VM_BACKEND_KVM)
+@pin_pci(True)
+@pytest.mark.parametrize("hotplug_async_drives", [False, True])
+def test_seccomp_features_hotplug(uvm, hotplug_async_drives):
+    """
+    Test that hot-plug ports keep the rules of every hot-pluggable device type,
+    and the io_uring ones only if Async drives may be hot-plugged.
+    """
+    uvm.spawn()
+    uvm.basic_config(pcie_hotplug_ports=1, hotplug_async_drives=hotplug_async_drives)
+    uvm.start()
+    async_io = "async-io," if hotplug_async_drives else ""
+    expected = f"api,pci,hotplug,block,{async_io}net,pmem"
+    uvm.check_log_message(_seccomp_features_log_line(expected))
+    for thread in ["vmm", "vcpu"]:
+        _check_filter_log_line(uvm, thread, expected)
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+# Nitro Enclaves keep the rules of every feature.
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_seccomp_features_all(uvm):
+    """
+    Test that --seccomp-features all enables every feature on every thread.
+    """
+    uvm.jailer.extra_args.update({"seccomp-features": "all"})
+    uvm.spawn()
+    uvm.basic_config()
+    uvm.start()
+    uvm.check_log_message(_seccomp_features_log_line(_derived_features(uvm)))
+    uvm.check_log_message(
+        f"Seccomp features added by the command line: [{ALL_SECCOMP_FEATURES}]"
+    )
+    for thread in ["api", "vmm", "vcpu"]:
+        _check_filter_log_line(uvm, thread, ALL_SECCOMP_FEATURES)
+    utils.assert_seccomp_level(uvm.firecracker_pid, "2")
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+# KVM-only: snapshotting is not available on enclave VMs.
+@pin_vm_backend(VM_BACKEND_KVM)
+def test_seccomp_features_restore(microvm_factory, guest_kernel, rootfs):
+    """Compose the restored devices' rules with features requested at restore."""
+    source = microvm_factory.build_booted(guest_kernel, rootfs)
+    snapshot = source.snapshot_full()
+    source.kill()
+
+    restored = microvm_factory.build()
+    restored.jailer.extra_args["seccomp-features"] = "vsock"
+    restored.spawn()
+    restored.restore_from_snapshot(snapshot, resume=True)
+
+    restored.check_log_message(_seccomp_features_log_line("api,block,net"))
+    for thread in ["vmm", "vcpu"]:
+        _check_filter_log_line(restored, thread, "api,block,net,vsock")
+    utils.assert_seccomp_level(restored.firecracker_pid, "2")
+
+
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+def test_seccomp_features_invalid(uvm):
+    """
+    Test that Firecracker refuses to start with an unknown seccomp feature.
+    """
+    uvm.jailer.extra_args.update({"seccomp-features": "net,warp-drive"})
+    uvm.spawn(expect_failure=True)
+    # give time for the process to exit
+    time.sleep(1)
+    assert (
+        "Invalid value for seccomp-features: Unknown seccomp feature: warp-drive"
+        in uvm.log_data
+    )
+    uvm.mark_killed()
