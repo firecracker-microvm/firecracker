@@ -6,6 +6,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+pub mod bpf;
+
 /// Unknown seccomp feature: {0}
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, displaydoc::Display)]
 pub struct UnknownSeccompFeature(pub String);
