@@ -24,7 +24,8 @@ pub use vm_memory::{
     MemoryRegionAddress, MmapRegion, address,
 };
 use vm_memory::{
-    GuestMemoryBackend, GuestMemoryError, GuestMemoryRegionBytes, VolatileSlice, WriteVolatile,
+    GuestMemoryBackend, GuestMemoryError, GuestMemoryRegionBytes, VolatileMemoryError,
+    VolatileSlice, WriteVolatile,
 };
 
 use crate::arch::host_page_size;
@@ -608,6 +609,31 @@ impl GuestRegionMmapExt {
             return Err(GuestMemoryError::HostAddressNotAvailable);
         }
         Ok(())
+    }
+
+    /// Run `access` while every slot covering the range stays plugged.
+    fn with_range_plugged(
+        &self,
+        caddr: MemoryRegionAddress,
+        len: usize,
+        access: impl FnOnce() -> Result<(), GuestMemoryError>,
+    ) -> Result<(), GuestMemoryError> {
+        // update_slot holds the same lock while changing the mapping's protection.
+        let plugged = self.plugged.lock().unwrap();
+        if len != 0 {
+            let start = u64_to_usize(caddr.raw_value());
+            let last = start
+                .checked_add(len - 1)
+                .ok_or(GuestMemoryError::GuestAddressOverflow)?;
+            if last >= u64_to_usize(self.len())
+                || !plugged
+                    .get(start / self.slot_size..=last / self.slot_size)
+                    .is_some_and(|bits| bits.all())
+            {
+                return Err(GuestMemoryError::HostAddressNotAvailable);
+            }
+        }
+        access()
     }
 
     pub(crate) fn slot_cnt(&self) -> u32 {
@@ -1423,6 +1449,23 @@ impl GuestMemoryExtension for GuestMemoryMmap {
             region.check_range_plugged(offset, chunk_len)
         })
     }
+}
+
+/// Perform a userspace copy within a single guest memory region while its slots stay plugged.
+pub(crate) fn with_plugged_slice(
+    mem: &GuestMemoryMmap,
+    addr: GuestAddress,
+    len: usize,
+    access: impl FnOnce(
+        VolatileSlice<'_, BS<'_, Option<AtomicBitmap>>>,
+    ) -> Result<(), VolatileMemoryError>,
+) -> Result<(), GuestMemoryError> {
+    let region = mem
+        .find_region(addr)
+        .ok_or(GuestMemoryError::InvalidGuestAddress(addr))?;
+    let offset = region.to_region_addr(addr).unwrap();
+    let slice = region.get_slice(offset, len)?;
+    region.with_range_plugged(offset, len, || access(slice).map_err(Into::into))
 }
 
 fn create_memfd(
@@ -3008,6 +3051,22 @@ mod tests {
         // Zero length: always ok
         ext.check_range_plugged(MemoryRegionAddress(0x2000), 0)
             .unwrap();
+
+        let mem = GuestMemoryMmap::from_regions(vec![ext]).unwrap();
+        let addr = GuestAddress(0x10_1000);
+        with_plugged_slice(&mem, addr, 1, |slice| {
+            assert!(matches!(
+                mem.find_region(addr).unwrap().plugged.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            slice.write_slice(&[0x2a], 0)
+        })
+        .unwrap();
+        assert_eq!(mem.read_obj::<u8>(addr).unwrap(), 0x2a);
+        assert!(matches!(
+            with_plugged_slice(&mem, GuestAddress(0x10_2000), 1, |_| unreachable!()),
+            Err(GuestMemoryError::HostAddressNotAvailable)
+        ));
     }
 
     /// Returns the (start, end) of the VMA containing `addr` in `/proc/self/maps`, if any.
