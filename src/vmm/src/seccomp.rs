@@ -2,12 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::Read;
 use std::sync::Arc;
 
 pub use utils::seccomp::bpf::{BPF_MAX_LEN, SockFilter as BpfInstruction};
-use utils::seccomp::bpf::{BpfPart, DecodeError, FILTER_FILE_MAX_SIZE, compose, decode};
+use utils::seccomp::bpf::{
+    BPF_RET_A, BPF_RET_K, BpfPart, DecodeError, FILTER_FILE_MAX_SIZE, compose, decode,
+};
 pub use utils::seccomp::{SeccompFeature, SeccompFeatures};
+
+use crate::utils::usize_to_u64;
+
+// Field masks used by the kernel's BPF_CLASS and BPF_OP macros.
+const BPF_CLASS_MASK: u32 = 0x07;
+const BPF_OP_MASK: u32 = 0xf0;
 
 /// Program made up of a sequence of BPF instructions.
 pub type BpfProgram = Vec<BpfInstruction>;
@@ -30,6 +39,132 @@ impl SeccompFilter {
     pub fn compose(&self, enabled: SeccompFeatures) -> BpfProgram {
         compose(&self.0, enabled)
     }
+
+    /// Check that the parts have the layout seccompiler gives a filter, so that every composition
+    /// of them is a well-formed program in which each part either returns or falls through to
+    /// the next one.
+    ///
+    /// No part at all installs nothing, and a single part must be a complete program. Several
+    /// parts must be an untagged base, tagged fragments and an untagged `ret K` epilogue. The
+    /// base and the fragments must not return the epilogue's action nor `A`, and may only jump
+    /// within themselves or to the start of the next part. Only jumps and returns are checked.
+    fn from_parts(parts: Vec<BpfPart>) -> Result<Self, FilterLayoutError> {
+        let len: usize = parts.iter().map(|part| part.code.len()).sum();
+        if len > BPF_MAX_LEN {
+            return Err(FilterLayoutError::TooLong(len));
+        }
+        for (index, part) in parts.iter().enumerate() {
+            if part.code.is_empty() {
+                return Err(FilterLayoutError::EmptyPart(index));
+            }
+            if !SeccompFeatures::all().contains(part.features) {
+                return Err(FilterLayoutError::UnknownFeatures(index));
+            }
+        }
+
+        match parts.as_slice() {
+            [] => (),
+            [program] => {
+                if !program.features.is_empty() {
+                    return Err(FilterLayoutError::TaggedBase);
+                }
+                let last = program.code.len() - 1;
+                if u32::from(program.code[last].code) & BPF_CLASS_MASK != libc::BPF_RET {
+                    return Err(FilterLayoutError::NoFinalReturn);
+                }
+                check_jumps(0, &program.code, last)?;
+            }
+            [base, fragments @ .., epilogue] => {
+                if !base.features.is_empty() {
+                    return Err(FilterLayoutError::TaggedBase);
+                }
+                if !epilogue.features.is_empty() {
+                    return Err(FilterLayoutError::TaggedEpilogue);
+                }
+                let default_action = match epilogue.code.as_slice() {
+                    [ret] if ret.code == BPF_RET_K => ret.k,
+                    _ => return Err(FilterLayoutError::InvalidEpilogue),
+                };
+                check_body(0, &base.code, default_action)?;
+                for (index, fragment) in (1..).zip(fragments) {
+                    if fragment.features.is_empty() {
+                        return Err(FilterLayoutError::UntaggedFragment(index));
+                    }
+                    check_body(index, &fragment.code, default_action)?;
+                }
+            }
+        }
+        Ok(Self(parts))
+    }
+}
+
+/// Ways in which a compiled filter does not have the layout seccompiler gives it.
+#[derive(Debug, PartialEq, Eq, thiserror::Error, displaydoc::Display)]
+pub enum FilterLayoutError {
+    /// The program with every part included has {0} instructions, more than the maximum of {BPF_MAX_LEN:}
+    TooLong(usize),
+    /// Part {0} contains no instructions
+    EmptyPart(usize),
+    /// Part {0} is tagged with features this Firecracker does not know
+    UnknownFeatures(usize),
+    /// The first part is tagged with features, it must always be installed
+    TaggedBase,
+    /// The last part is tagged with features, it must always be installed
+    TaggedEpilogue,
+    /// Part {0} is not tagged with features, only the first and last parts can be untagged
+    UntaggedFragment(usize),
+    /// The last part is not a single `ret` instruction returning the default action of the filter
+    InvalidEpilogue,
+    /// The program does not end with a `ret` instruction
+    NoFinalReturn,
+    /// Instruction {1} of part {0} jumps past the end of its part
+    JumpOutOfPart(usize, usize),
+    /// Instruction {1} of part {0} returns the default action instead of falling through to the next part
+    DefaultReturn(usize, usize),
+    /// Instruction {1} of part {0} returns the accumulator, only a single-part filter may do so
+    ReturnAccumulator(usize, usize),
+}
+
+/// Nonmatching rules must fall through to the next part instead of returning the default action.
+fn check_body(
+    index: usize,
+    program: BpfProgramRef,
+    default_action: u32,
+) -> Result<(), FilterLayoutError> {
+    for (pc, instruction) in program.iter().enumerate() {
+        match instruction.code {
+            BPF_RET_K if instruction.k == default_action => {
+                return Err(FilterLayoutError::DefaultReturn(index, pc));
+            }
+            BPF_RET_A => return Err(FilterLayoutError::ReturnAccumulator(index, pc)),
+            _ => (),
+        }
+    }
+    check_jumps(index, program, program.len())
+}
+
+/// Check that no jump of part `index`, whose instructions are `program`, goes past `max_target`.
+fn check_jumps(
+    index: usize,
+    program: BpfProgramRef,
+    max_target: usize,
+) -> Result<(), FilterLayoutError> {
+    for (pc, instruction) in program.iter().enumerate() {
+        let code = u32::from(instruction.code);
+        if code & BPF_CLASS_MASK != libc::BPF_JMP {
+            continue;
+        }
+        // A `ja` can jump up to u32::MAX instructions ahead.
+        let offset = if code & BPF_OP_MASK == libc::BPF_JA {
+            u64::from(instruction.k)
+        } else {
+            u64::from(instruction.jt.max(instruction.jf))
+        };
+        if usize_to_u64(pc) + 1 + offset > usize_to_u64(max_target) {
+            return Err(FilterLayoutError::JumpOutOfPart(index, pc));
+        }
+    }
+    Ok(())
 }
 
 /// Type that associates a thread category to its seccomp filter.
@@ -138,6 +273,10 @@ pub enum DeserializationError {
     SizeLimitExceeded(usize, usize),
     /// {0}
     Decode(#[from] DecodeError),
+    /// Duplicate seccomp filter for the {0} thread
+    DuplicateThread(String),
+    /// Invalid seccomp filter for the {0} thread: {1}
+    Layout(String, FilterLayoutError),
 }
 
 /// Retrieve empty seccomp filters.
@@ -166,10 +305,19 @@ pub fn deserialize_binary<R: Read>(reader: R) -> Result<BpfThreadMap, Deserializ
         ));
     }
 
-    Ok(decode(&buf)?
-        .into_iter()
-        .map(|(name, parts)| (name.to_lowercase(), SeccompFilter(parts)))
-        .collect())
+    let parts = decode(&buf)?;
+
+    let mut filters = BpfThreadMap::with_capacity(parts.len());
+    for (name, parts) in parts {
+        // Names differing only in case would otherwise silently replace each other.
+        let Entry::Vacant(entry) = filters.entry(name.to_lowercase()) else {
+            return Err(DeserializationError::DuplicateThread(name));
+        };
+        let filter = SeccompFilter::from_parts(parts)
+            .map_err(|err| DeserializationError::Layout(name, err))?;
+        entry.insert(filter);
+    }
+    Ok(filters)
 }
 
 /// Filter installation errors.
@@ -244,12 +392,33 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    use libc::{SECCOMP_RET_ALLOW, SECCOMP_RET_TRAP};
     use utils::seccomp::bpf::{self, BpfMap};
 
     use super::*;
 
     fn program(values: &[u32]) -> BpfProgram {
         values.iter().map(|&k| BpfInstruction::stmt(0, k)).collect()
+    }
+
+    fn insn(code: u16, jt: u8, jf: u8, k: u32) -> BpfInstruction {
+        BpfInstruction { code, jt, jf, k }
+    }
+
+    /// Allow syscall `nr`, and fall through to whatever follows for the others.
+    fn allow(nr: u32) -> BpfProgram {
+        vec![
+            // ld [0]: the syscall number.
+            insn(0x20, 0, 0, 0),
+            // jeq #nr, 0, 1
+            insn(0x15, 0, 1, nr),
+            insn(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
+        ]
+    }
+
+    /// Return the default action of the test filters.
+    fn trap() -> BpfProgram {
+        vec![insn(BPF_RET_K, 0, 0, SECCOMP_RET_TRAP)]
     }
 
     fn tagged(features: SeccompFeatures, code: BpfProgram) -> BpfPart {
@@ -277,18 +446,21 @@ mod tests {
         ));
 
         // The parts are kept as they are, under the lowercased name of their thread.
-        let parts = vec![
-            untagged(program(&[0; 2])),
-            tagged(
-                SeccompFeatures::NET | SeccompFeatures::HOTPLUG,
-                program(&[1; 3]),
-            ),
-            untagged(program(&[2])),
+        let composed = vec![
+            untagged(allow(1)),
+            tagged(SeccompFeatures::NET | SeccompFeatures::HOTPLUG, allow(2)),
+            untagged(trap()),
         ];
-        let bytes = encode([("VcpU", parts.clone()), ("vmm", vec![])]);
+        let complete = vec![untagged([allow(3), trap()].concat())];
+        let bytes = encode([
+            ("VcpU", composed.clone()),
+            ("API", complete.clone()),
+            ("MaIn", vec![]),
+        ]);
         let expected = BpfThreadMap::from([
-            ("vcpu".to_string(), SeccompFilter(parts)),
-            ("vmm".to_string(), SeccompFilter::default()),
+            ("vcpu".to_string(), SeccompFilter(composed)),
+            ("api".to_string(), SeccompFilter(complete)),
+            ("main".to_string(), SeccompFilter::default()),
         ]);
         assert_eq!(deserialize_binary(&bytes[..]).unwrap(), expected);
 
