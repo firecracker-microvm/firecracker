@@ -15,7 +15,7 @@ itertools = "0.15.0"
 proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
 quote = "1.0.45"
 syn = { version = "3.0.2", features = ["full", "extra-traits", "visit", "visit-mut", "printing"] } 
-walkdir = "2.5.0"
+walkdir = "3.1.0"
 
 [dev-dependencies]
 uuid = { version = "1.23.2", features = ["v4"] }
