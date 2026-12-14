@@ -77,14 +77,8 @@ pub fn compile_bpf(
         let default_action = filter.default_action.to_scmp_type();
         let filter_action = filter.filter_action.to_scmp_type();
 
-        // SAFETY: Safe as all args are correct.
-        let bpf_filter = {
-            let r = seccomp_init(default_action);
-            if r.is_null() {
-                return Err(CompilationError::LibSeccompContext);
-            }
-            r
-        };
+        let context = FilterContext::new(default_action)?;
+        let bpf_filter = context.0.as_ptr();
 
         // SAFETY: Safe as all args are correct.
         unsafe {
@@ -209,6 +203,25 @@ pub fn compile_bpf(
     }
 
     Ok(())
+}
+
+/// A libseccomp filter context, released when dropped.
+struct FilterContext(std::ptr::NonNull<std::ffi::c_void>);
+
+impl FilterContext {
+    /// A new context, whose filter gives `default_action` to what no rule matches.
+    fn new(default_action: u32) -> Result<Self, CompilationError> {
+        std::ptr::NonNull::new(seccomp_init(default_action))
+            .map(Self)
+            .ok_or(CompilationError::LibSeccompContext)
+    }
+}
+
+impl Drop for FilterContext {
+    fn drop(&mut self) {
+        // SAFETY: The context came from seccomp_init in `new`, and nothing else releases it.
+        unsafe { seccomp_release(self.0.as_ptr()) };
+    }
 }
 
 #[cfg(test)]
