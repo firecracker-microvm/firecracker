@@ -47,7 +47,7 @@ use crate::logger::warn;
 use crate::mem_backend::Handshake;
 use crate::persist::{MicrovmState, MicrovmStateError};
 use crate::resources::{ResourcesError, VmResources};
-use crate::seccomp::{SeccompThread, ThreadFilters};
+use crate::seccomp::{SeccompFeatures, SeccompThread, ThreadFilters};
 use crate::snapshot::Persist;
 use crate::utils::{u32_mib_to_bytes, u64_to_usize};
 use crate::vmm_config::boot_source::{
@@ -397,8 +397,9 @@ pub fn build_microvm_for_boot(
         .for_each(|vcpu| vcpu.attach_debug_info(gdb_tx.clone()));
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
+    let vcpu_seccomp_filter = seccomp_filters.compose(SeccompThread::Vcpu, SeccompFeatures::all());
     kvm_vm
-        .start_vcpus(vcpus, seccomp_filters.filter(SeccompThread::Vcpu).clone())
+        .start_vcpus(vcpus, Arc::new(vcpu_seccomp_filter))
         .map_err(VmmError::VcpuStart)?;
     vmm.lock().unwrap().instance_info.state = VmState::Paused;
 
@@ -649,7 +650,8 @@ pub fn build_microvm_from_snapshot(
     };
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
-    kvm_vm.start_vcpus(vcpus, seccomp_filters.filter(SeccompThread::Vcpu).clone())?;
+    let vcpu_seccomp_filter = seccomp_filters.compose(SeccompThread::Vcpu, SeccompFeatures::all());
+    kvm_vm.start_vcpus(vcpus, Arc::new(vcpu_seccomp_filter))?;
 
     let vmm = Arc::new(Mutex::new(vmm));
     vmm.lock().unwrap().instance_info.state = VmState::Paused;

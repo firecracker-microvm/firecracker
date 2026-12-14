@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 
+pub use utils::seccomp::SeccompFeatures;
+
 // This byte limit is passed to `bitcode` to guard against a potential memory
 // allocation DOS caused by binary filters that are too large.
 // This limit can be safely determined since the maximum length of a BPF
@@ -22,8 +24,38 @@ pub type BpfProgram = Vec<BpfInstruction>;
 /// Reference to program made up of a sequence of BPF instructions.
 pub type BpfProgramRef<'a> = &'a [BpfInstruction];
 
-/// Type that associates a thread category to a BPF program.
-pub type BpfThreadMap = HashMap<String, Arc<BpfProgram>>;
+/// One part of a compiled filter: BPF code and the features that select it. A part without
+/// features is always selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BpfPart {
+    features: SeccompFeatures,
+    code: BpfProgram,
+}
+
+/// The seccomp filter of one thread category, as compiled by seccompiler: a sequence of parts that
+/// [`SeccompFilter::compose`] assembles into the program that gets installed on a thread.
+///
+/// A filter without feature-gated rules is a single complete program. Otherwise the first part
+/// holds the rules that are always needed and falls through instead of returning the default
+/// action, the feature-gated fragments follow, and an epilogue returns the default action.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeccompFilter(Vec<BpfPart>);
+
+impl SeccompFilter {
+    /// Assemble the program for a microVM with `enabled` features: the parts without features
+    /// and the ones with at least one enabled feature, in order.
+    pub fn compose(&self, enabled: SeccompFeatures) -> BpfProgram {
+        self.0
+            .iter()
+            .filter(|part| part.features.is_empty() || part.features.intersects(enabled))
+            .flat_map(|part| &part.code)
+            .copied()
+            .collect()
+    }
+}
+
+/// Type that associates a thread category to its seccomp filter.
+pub type BpfThreadMap = HashMap<String, SeccompFilter>;
 
 /// The thread categories that every filter file has a seccomp filter for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,25 +95,28 @@ pub enum ThreadCategoryError {
 /// The seccomp filters of Firecracker's threads, one per thread category.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ThreadFilters {
-    vmm: Arc<BpfProgram>,
-    api: Arc<BpfProgram>,
-    vcpu: Arc<BpfProgram>,
-    blk_worker: Option<Arc<BpfProgram>>,
+    vmm: SeccompFilter,
+    api: SeccompFilter,
+    vcpu: SeccompFilter,
+    blk_worker: Option<SeccompFilter>,
 }
 
 impl ThreadFilters {
-    /// The filter of `thread`.
-    pub fn filter(&self, thread: SeccompThread) -> &Arc<BpfProgram> {
-        match thread {
+    /// Assemble the program of `thread` for a microVM with `features` enabled.
+    pub fn compose(&self, thread: SeccompThread, features: SeccompFeatures) -> BpfProgram {
+        let filter = match thread {
             SeccompThread::Vmm => &self.vmm,
             SeccompThread::Api => &self.api,
             SeccompThread::Vcpu => &self.vcpu,
-        }
+        };
+        filter.compose(features)
     }
 
-    /// The filter of the block device worker threads, when the filter file has one.
+    /// The program of the block device worker threads, when the filter file has a filter for
+    /// them.
     pub fn blk_worker(&self) -> Option<Arc<BpfProgram>> {
-        self.blk_worker.clone()
+        let filter = self.blk_worker.as_ref()?;
+        Some(Arc::new(filter.compose(SeccompFeatures::all())))
     }
 }
 
@@ -101,7 +136,7 @@ impl TryFrom<BpfThreadMap> for ThreadFilters {
             return Err(ThreadCategoryError::Invalid(names.join(",")));
         }
 
-        let mandatory = |filter: Option<Arc<BpfProgram>>, thread: SeccompThread| {
+        let mandatory = |filter: Option<SeccompFilter>, thread: SeccompThread| {
             filter.ok_or_else(|| ThreadCategoryError::Missing(thread.name()))
         };
         Ok(Self {
@@ -127,10 +162,10 @@ pub enum DeserializationError {
 /// Retrieve empty seccomp filters.
 pub fn get_empty_filters() -> ThreadFilters {
     ThreadFilters {
-        vmm: Arc::default(),
-        api: Arc::default(),
-        vcpu: Arc::default(),
-        blk_worker: Some(Arc::default()),
+        vmm: SeccompFilter::default(),
+        api: SeccompFilter::default(),
+        vcpu: SeccompFilter::default(),
+        blk_worker: Some(SeccompFilter::default()),
     }
 }
 
@@ -150,11 +185,17 @@ pub fn deserialize_binary<R: Read>(reader: R) -> Result<BpfThreadMap, Deserializ
         ));
     }
 
-    let result: HashMap<String, _> = bitcode::deserialize(&buf)?;
+    let result: HashMap<String, BpfProgram> = bitcode::deserialize(&buf)?;
 
     Ok(result
         .into_iter()
-        .map(|(k, v)| (k.to_lowercase(), Arc::new(v)))
+        .map(|(k, code)| {
+            let features = SeccompFeatures::empty();
+            (
+                k.to_lowercase(),
+                SeccompFilter(vec![BpfPart { features, code }]),
+            )
+        })
         .collect())
 }
 
@@ -235,6 +276,14 @@ mod tests {
 
     use super::*;
 
+    fn tagged(features: SeccompFeatures, code: BpfProgram) -> BpfPart {
+        BpfPart { features, code }
+    }
+
+    fn untagged(code: BpfProgram) -> BpfPart {
+        tagged(SeccompFeatures::empty(), code)
+    }
+
     #[test]
     fn test_deserialize_binary() {
         // Malformed bitcode binary.
@@ -249,7 +298,7 @@ mod tests {
         let bytes = bitcode::serialize(&filter_map).unwrap();
 
         let mut expected_res = BpfThreadMap::new();
-        expected_res.insert("vcpu".to_string(), Arc::new(bpf_prog));
+        expected_res.insert("vcpu".to_string(), SeccompFilter(vec![untagged(bpf_prog)]));
         assert_eq!(deserialize_binary(&bytes[..]).unwrap(), expected_res);
 
         // Test filter too large - create data that will exceed the deserialization limit
@@ -259,11 +308,44 @@ mod tests {
     }
 
     #[test]
+    fn test_compose() {
+        assert!(
+            SeccompFilter::default()
+                .compose(SeccompFeatures::all())
+                .is_empty()
+        );
+
+        let filter = SeccompFilter(vec![
+            untagged(vec![1, 2]),
+            tagged(SeccompFeatures::NET, vec![10, 11]),
+            tagged(
+                SeccompFeatures::PMEM | SeccompFeatures::MEMORY_HOTPLUG,
+                vec![20],
+            ),
+            untagged(vec![3]),
+        ]);
+        for (enabled, expected) in [
+            (SeccompFeatures::empty(), vec![1, 2, 3]),
+            (SeccompFeatures::NET, vec![1, 2, 10, 11, 3]),
+            // Any one of a part's features enables it.
+            (SeccompFeatures::PMEM, vec![1, 2, 20, 3]),
+            (SeccompFeatures::MEMORY_HOTPLUG, vec![1, 2, 20, 3]),
+            (SeccompFeatures::BLOCK, vec![1, 2, 3]),
+            (SeccompFeatures::all(), vec![1, 2, 10, 11, 20, 3]),
+        ] {
+            assert_eq!(filter.compose(enabled), expected, "{enabled}");
+        }
+    }
+
+    #[test]
     fn test_thread_filters() {
         let map = |categories: &[(&str, BpfInstruction)]| -> BpfThreadMap {
             categories
                 .iter()
-                .map(|&(name, instruction)| (name.to_string(), Arc::new(vec![instruction])))
+                .map(|&(name, instruction)| {
+                    let filter = SeccompFilter(vec![untagged(vec![instruction])]);
+                    (name.to_string(), filter)
+                })
                 .collect()
         };
 
@@ -275,9 +357,18 @@ mod tests {
             ("blk_worker", 4),
         ]))
         .unwrap();
-        assert_eq!(**filters.filter(SeccompThread::Vcpu), [1]);
-        assert_eq!(**filters.filter(SeccompThread::Vmm), [2]);
-        assert_eq!(**filters.filter(SeccompThread::Api), [3]);
+        assert_eq!(
+            filters.compose(SeccompThread::Vcpu, SeccompFeatures::all()),
+            [1]
+        );
+        assert_eq!(
+            filters.compose(SeccompThread::Vmm, SeccompFeatures::all()),
+            [2]
+        );
+        assert_eq!(
+            filters.compose(SeccompThread::Api, SeccompFeatures::all()),
+            [3]
+        );
         assert_eq!(filters.blk_worker(), Some(Arc::new(vec![4])));
 
         // The block workers' category is optional.
@@ -302,7 +393,7 @@ mod tests {
         // Without seccomp, every thread has a filter that installs nothing.
         let filters = get_empty_filters();
         for thread in [SeccompThread::Vmm, SeccompThread::Api, SeccompThread::Vcpu] {
-            assert!(filters.filter(thread).is_empty());
+            assert!(filters.compose(thread, SeccompFeatures::all()).is_empty());
         }
         assert_eq!(filters.blk_worker(), Some(Arc::default()));
     }

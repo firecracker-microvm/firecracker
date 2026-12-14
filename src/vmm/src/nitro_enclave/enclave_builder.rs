@@ -22,7 +22,7 @@ use crate::nitro_enclave::ne_ioctl;
 use crate::nitro_enclave::ne_ioctl::NitroEnclavesDevFd;
 use crate::nitro_enclave::serial_console::ConsoleReader;
 use crate::resources::VmResources;
-use crate::seccomp::{SeccompThread, ThreadFilters};
+use crate::seccomp::{SeccompFeatures, SeccompThread, ThreadFilters};
 use crate::utils::mib_to_bytes;
 use crate::vmm_config::boot_source::{
     BootConfig, DEFAULT_ENCLAVE_KERNEL_CMDLINE, append_root_device_cmdline, build_cmdline,
@@ -475,9 +475,12 @@ pub fn build_and_boot_enclave(
     // Failures are fatal: the threads' handshake reports per-vCPU binding
     // errors and `?` aborts the launch.
     if enclave_config.cpu_accounting {
-        let vcpu_filter = seccomp_filters.filter(SeccompThread::Vcpu).clone();
-        let threads =
-            AccountingThreads::spawn(enclave_vm.enclave_fd(), vcpu_count as u32, vcpu_filter)?;
+        let vcpu_filter = seccomp_filters.compose(SeccompThread::Vcpu, SeccompFeatures::all());
+        let threads = AccountingThreads::spawn(
+            enclave_vm.enclave_fd(),
+            vcpu_count as u32,
+            Arc::new(vcpu_filter),
+        )?;
         info!("Spawned {vcpu_count} CPU-accounting threads");
         // Owned by the EnclaveVm so they are stopped + joined on its drop.
         enclave_vm.set_accounting_threads(threads);

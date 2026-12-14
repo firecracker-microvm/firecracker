@@ -35,7 +35,7 @@ use vmm::logger::{
 };
 use vmm::persist::SNAPSHOT_VERSION;
 use vmm::resources::VmResources;
-use vmm::seccomp::{SeccompThread, ThreadFilters};
+use vmm::seccomp::{SeccompFeatures, SeccompThread, ThreadFilters};
 use vmm::signal_handler::register_signal_handlers;
 use vmm::snapshot::{SnapshotError, get_format_version};
 use vmm::vmm_config::instance_info::{InstanceInfo, VmState};
@@ -665,8 +665,8 @@ fn run_without_api(
     .map_err(RunWithoutApiError::BuildMicroVMFromJson)?;
 
     // INVARIANT: seccomp must be applied before entering the event loop.
-    vmm::seccomp::apply_filter(seccomp_filters.filter(SeccompThread::Vmm))
-        .map_err(RunWithoutApiError::SeccompFilter)?;
+    let vmm_seccomp_filter = seccomp_filters.compose(SeccompThread::Vmm, SeccompFeatures::all());
+    vmm::seccomp::apply_filter(&vmm_seccomp_filter).map_err(RunWithoutApiError::SeccompFilter)?;
 
     // Start the metrics.
     firecracker_metrics

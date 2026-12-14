@@ -13,7 +13,7 @@ use vmm::rpc_interface::{
     ApiRequest, ApiResponse, BuildMicrovmFromRequestsError, PrebootApiController,
     RuntimeApiController, VmmAction,
 };
-use vmm::seccomp::{SeccompThread, ThreadFilters};
+use vmm::seccomp::{SeccompFeatures, SeccompThread, ThreadFilters};
 use vmm::vmm_config::instance_info::{InstanceInfo, VmState};
 use vmm::{EventManager, FcExitCode, Vmm};
 use vmm_sys_util::epoll::EventSet;
@@ -191,7 +191,7 @@ pub(crate) fn run_with_api(
     let to_vmm_event_fd = api_event_fd
         .try_clone()
         .expect("Failed to clone API event FD");
-    let api_seccomp_filter = seccomp_filters.filter(SeccompThread::Api).clone();
+    let api_seccomp_filter = seccomp_filters.compose(SeccompThread::Api, SeccompFeatures::all());
 
     let mut server = match HttpServer::new(&bind_path) {
         Ok(s) => s,
@@ -263,8 +263,9 @@ pub(crate) fn run_with_api(
     // INVARIANT: seccomp must be applied before entering the event loop.
     // No guest-facing operations may occur between builder return and filter installation.
     let result = build_result.and_then(|vmm| {
-        vmm::seccomp::apply_filter(seccomp_filters.filter(SeccompThread::Vmm))
-            .map_err(ApiServerError::SeccompFilter)?;
+        let vmm_seccomp_filter =
+            seccomp_filters.compose(SeccompThread::Vmm, SeccompFeatures::all());
+        vmm::seccomp::apply_filter(&vmm_seccomp_filter).map_err(ApiServerError::SeccompFilter)?;
 
         firecracker_metrics
             .lock()

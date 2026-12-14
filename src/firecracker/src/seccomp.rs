@@ -76,7 +76,7 @@ fn get_custom_filters<R: Read + Debug>(reader: R) -> Result<ThreadFilters, Filte
 
 #[cfg(test)]
 mod tests {
-    use vmm::seccomp::SeccompThread;
+    use vmm::seccomp::{SeccompFeatures, SeccompThread};
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
@@ -85,7 +85,7 @@ mod tests {
     fn test_get_filters() {
         let filters = get_filters(SeccompConfig::None).unwrap();
         for thread in [SeccompThread::Vmm, SeccompThread::Api, SeccompThread::Vcpu] {
-            assert!(filters.filter(thread).is_empty());
+            assert!(filters.compose(thread, SeccompFeatures::all()).is_empty());
         }
         assert!(filters.blk_worker().unwrap().is_empty());
 
