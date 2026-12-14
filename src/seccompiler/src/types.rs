@@ -34,13 +34,18 @@ pub enum SeccompCmpArgLen {
 }
 
 /// Condition that syscall must match in order to satisfy a rule.
+///
+/// Unknown keys are rejected, so that a misspelled key cannot silently drop a condition.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeccompCondition {
     pub index: u8,
     pub op: SeccompCmpOp,
     pub val: u64,
     #[serde(rename = "type")]
     pub val_len: SeccompCmpArgLen,
+    /// Free-form documentation of the condition, ignored by the compiler.
+    pub comment: Option<String>,
 }
 
 impl SeccompCmpOp {
@@ -167,13 +172,17 @@ impl SeccompAction {
 /// The action of the first rule that matches will be applied to the calling process.
 /// If no rule matches the default action is applied.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyscallRule {
     pub syscall: CString,
     pub args: Option<Vec<SeccompCondition>>,
+    /// Free-form documentation of the rule, ignored by the compiler.
+    pub comment: Option<String>,
 }
 
 /// Filter containing rules assigned to syscall numbers.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Filter {
     pub default_action: SeccompAction,
     pub filter_action: SeccompAction,
@@ -221,6 +230,7 @@ mod tests {
             op,
             val: 0x1234,
             val_len,
+            comment: None,
         }
     }
 
@@ -339,5 +349,35 @@ mod tests {
                 Err(DwordError::UnsupportedOp(name))
             );
         }
+    }
+
+    /// Parse a policy whose only rule allows `write` and has `member` as an additional member.
+    fn policy(member: &str) -> Result<BpfJson, serde_json::Error> {
+        serde_json::from_str(&format!(
+            r#"{{ "main": {{ "default_action": "trap", "filter_action": "allow",
+            "filter": [{{ "syscall": "write", {member} }}] }} }}"#
+        ))
+    }
+
+    #[test]
+    fn test_unknown_keys() {
+        // Comments are accepted on rules and conditions.
+        policy(
+            r#""comment": "rule", "args": [
+                { "index": 1, "type": "dword", "op": "eq", "val": 1, "comment": "condition" }
+            ]"#,
+        )
+        .unwrap();
+
+        // A misspelled key is an error rather than silently ignored: a mistyped condition key
+        // would drop the condition.
+        policy(r#""arg": []"#).unwrap_err();
+        policy(r#""args": [{ "index": 1, "type": "dword", "op": "eq", "val": 1, "mask": 3 }]"#)
+            .unwrap_err();
+        serde_json::from_str::<BpfJson>(
+            r#"{ "main": { "default_action": "trap", "filter_action": "allow",
+            "default": "allow", "filter": [] } }"#,
+        )
+        .unwrap_err();
     }
 }
