@@ -74,6 +74,12 @@ impl From<SeccompFeature> for SeccompFeatures {
     }
 }
 
+impl FromIterator<SeccompFeature> for SeccompFeatures {
+    fn from_iter<I: IntoIterator<Item = SeccompFeature>>(features: I) -> Self {
+        features.into_iter().map(Self::from).collect()
+    }
+}
+
 impl fmt::Display for SeccompFeatures {
     /// The comma-separated names of the features.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

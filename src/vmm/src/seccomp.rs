@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 
-pub use utils::seccomp::SeccompFeatures;
+pub use utils::seccomp::{SeccompFeature, SeccompFeatures};
 
 // This byte limit is passed to `bitcode` to guard against a potential memory
 // allocation DOS caused by binary filters that are too large.
@@ -114,6 +114,9 @@ impl ThreadFilters {
 
     /// The program of the block device worker threads, when the filter file has a filter for
     /// them.
+    ///
+    /// Workers are spawned while the devices of a snapshot are being restored, before the features
+    /// of the microVM are known, so their filter is not composed: it is installed whole.
     pub fn blk_worker(&self) -> Option<Arc<BpfProgram>> {
         let filter = self.blk_worker.as_ref()?;
         Some(Arc::new(filter.compose(SeccompFeatures::all())))

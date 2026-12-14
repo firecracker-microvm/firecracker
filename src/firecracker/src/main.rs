@@ -590,7 +590,7 @@ fn build_microvm_from_json(
     api_enabled: bool,
     mmds_size_limit: usize,
     metadata_json: Option<&str>,
-) -> Result<Arc<Mutex<vmm::Vmm>>, BuildFromJsonError> {
+) -> Result<(Arc<Mutex<vmm::Vmm>>, SeccompFeatures), BuildFromJsonError> {
     let vmm_config = serde_json::from_slice(config_json.as_bytes())
         .map_err(|err| BuildFromJsonError::ParseFromJson(err.into()))?;
     let mut vm_resources = VmResources::from_config(
@@ -603,7 +603,7 @@ fn build_microvm_from_json(
     .map_err(BuildFromJsonError::ParseFromJson)?;
     vm_resources.boot_timer = boot_timer_enabled;
     vm_resources.api_enabled = api_enabled;
-    let vmm = if let Some(enclave_config) = &vm_resources.enclave {
+    let built = if let Some(enclave_config) = &vm_resources.enclave {
         vmm::nitro_enclave::enclave_builder::build_and_boot_enclave(
             &instance_info,
             &vm_resources,
@@ -624,7 +624,7 @@ fn build_microvm_from_json(
 
     info_unrestricted!("Successfully started microvm that was configured from one single json");
 
-    Ok(vmm)
+    Ok(built)
 }
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -653,7 +653,7 @@ fn run_without_api(
     event_manager.add_subscriber(firecracker_metrics.clone());
 
     // Build the microVm. We can ignore VmResources since it's not used without api.
-    let vmm = build_microvm_from_json(
+    let (vmm, seccomp_features) = build_microvm_from_json(
         seccomp_filters,
         &mut event_manager,
         // Safe to unwrap since '--no-api' requires this to be set.
@@ -668,7 +668,7 @@ fn run_without_api(
     .map_err(RunWithoutApiError::BuildMicroVMFromJson)?;
 
     // INVARIANT: seccomp must be applied before entering the event loop.
-    let vmm_seccomp_filter = seccomp_filters.compose(SeccompThread::Vmm, SeccompFeatures::all());
+    let vmm_seccomp_filter = seccomp_filters.compose(SeccompThread::Vmm, seccomp_features);
     vmm::seccomp::apply_filter(&vmm_seccomp_filter).map_err(RunWithoutApiError::SeccompFilter)?;
 
     // Start the metrics.

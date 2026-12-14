@@ -172,12 +172,15 @@ fn kvm_vcpu_count(machine_config: &MachineConfig) -> Result<u8, StartMicrovmErro
 /// The built microVM and all the created vCPUs start off in the paused state.
 /// To boot the microVM and run those vCPUs, `Vmm::resume_vm()` needs to be
 /// called.
+///
+/// Returns the microVM with the seccomp features that the filters of its vCPU threads were
+/// composed with, for the thread that will run the microVM to compose its own filter with.
 pub fn build_microvm_for_boot(
     instance_info: &InstanceInfo,
     vm_resources: &super::resources::VmResources,
     event_manager: &mut EventManager,
     seccomp_filters: &ThreadFilters,
-) -> Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
+) -> Result<(Arc<Mutex<Vmm>>, SeccompFeatures), StartMicrovmError> {
     // Timestamp for measuring microVM boot duration.
     let request_ts = TimestampUs::default();
     vm_resources.validate()?;
@@ -377,6 +380,8 @@ pub fn build_microvm_for_boot(
         boot_cmdline,
     )?;
 
+    let seccomp_features = vm_resources.enabled_seccomp_features();
+
     let vmm = Vmm {
         instance_info: instance_info.clone(),
         machine_config: vm_resources.machine_config.clone(),
@@ -397,7 +402,7 @@ pub fn build_microvm_for_boot(
         .for_each(|vcpu| vcpu.attach_debug_info(gdb_tx.clone()));
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
-    let vcpu_seccomp_filter = seccomp_filters.compose(SeccompThread::Vcpu, SeccompFeatures::all());
+    let vcpu_seccomp_filter = seccomp_filters.compose(SeccompThread::Vcpu, seccomp_features);
     kvm_vm
         .start_vcpus(vcpus, Arc::new(vcpu_seccomp_filter))
         .map_err(VmmError::VcpuStart)?;
@@ -435,7 +440,7 @@ pub fn build_microvm_for_boot(
 
     event_manager.add_subscriber(vmm.clone());
 
-    Ok(vmm)
+    Ok((vmm, seccomp_features))
 }
 
 /// Builds and boots a microVM based on the current Firecracker VmResources configuration.
@@ -444,15 +449,16 @@ pub fn build_microvm_for_boot(
 /// independent functions in this module instead of calling this recipe.
 ///
 /// An `Arc` reference of the built `Vmm` is also plugged in the `EventManager`, while another
-/// is returned.
+/// is returned, with the seccomp features as [`build_microvm_for_boot`] returns them.
 pub fn build_and_boot_microvm(
     instance_info: &InstanceInfo,
     vm_resources: &super::resources::VmResources,
     event_manager: &mut EventManager,
     seccomp_filters: &ThreadFilters,
-) -> Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
+) -> Result<(Arc<Mutex<Vmm>>, SeccompFeatures), StartMicrovmError> {
     debug!("event_start: build microvm for boot");
-    let vmm = build_microvm_for_boot(instance_info, vm_resources, event_manager, seccomp_filters)?;
+    let (vmm, seccomp_features) =
+        build_microvm_for_boot(instance_info, vm_resources, event_manager, seccomp_filters)?;
     debug!("event_end: build microvm for boot");
     // The vcpus start off in the `Paused` state, let them run.
     debug!("event_start: boot microvm");
@@ -461,7 +467,7 @@ pub fn build_and_boot_microvm(
         .resume_vm()
         .map_err(StartMicrovmError::Resume)?;
     debug!("event_end: boot microvm");
-    Ok(vmm)
+    Ok((vmm, seccomp_features))
 }
 
 /// Error type for [`build_microvm_from_snapshot`].
@@ -535,7 +541,7 @@ fn synchronize_tsc_offsets(vcpus: &[crate::Vcpu]) {
 /// Builds and starts a microVM based on the provided MicrovmState.
 ///
 /// An `Arc` reference of the built `Vmm` is also plugged in the `EventManager`, while another
-/// is returned.
+/// is returned, with the seccomp features as [`build_microvm_for_boot`] returns them.
 #[allow(clippy::too_many_arguments)]
 pub fn build_microvm_from_snapshot(
     instance_info: &InstanceInfo,
@@ -546,7 +552,7 @@ pub fn build_microvm_from_snapshot(
     seccomp_filters: &ThreadFilters,
     vm_resources: &mut VmResources,
     clock_realtime: bool,
-) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
+) -> Result<(Arc<Mutex<Vmm>>, SeccompFeatures), BuildMicrovmFromSnapshotError> {
     // Build Vmm.
     debug!("event_start: build microvm from snapshot");
     vm_resources.validate()?;
@@ -639,6 +645,9 @@ pub fn build_microvm_from_snapshot(
     let mut device_manager =
         DeviceManager::restore(device_ctor_args, &microvm_state.device_states)?;
 
+    // The restored devices have been added to `vm_resources` by now.
+    let seccomp_features = vm_resources.enabled_seccomp_features();
+
     let vmm = Vmm {
         instance_info: instance_info.clone(),
         machine_config: vm_resources.machine_config.clone(),
@@ -650,7 +659,7 @@ pub fn build_microvm_from_snapshot(
     };
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
-    let vcpu_seccomp_filter = seccomp_filters.compose(SeccompThread::Vcpu, SeccompFeatures::all());
+    let vcpu_seccomp_filter = seccomp_filters.compose(SeccompThread::Vcpu, seccomp_features);
     kvm_vm.start_vcpus(vcpus, Arc::new(vcpu_seccomp_filter))?;
 
     let vmm = Arc::new(Mutex::new(vmm));
@@ -659,7 +668,7 @@ pub fn build_microvm_from_snapshot(
 
     debug!("event_end: build microvm from snapshot");
 
-    Ok(vmm)
+    Ok((vmm, seccomp_features))
 }
 
 /// 64 bytes due to alignment requirement in 3.1 of https://www.kernel.org/doc/html/v5.8/virt/kvm/devices/vcpu.html#attribute-kvm-arm-vcpu-pvtime-ipa

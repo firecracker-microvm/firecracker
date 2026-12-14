@@ -21,7 +21,7 @@ use crate::logger::{LoggerConfig, info, warn, *};
 use crate::mmds::data_store::{self, Mmds, MmdsDatastoreError};
 use crate::persist::{CreateSnapshotError, RestoreFromSnapshotError, VmInfo};
 use crate::resources::VmmConfig;
-use crate::seccomp::ThreadFilters;
+use crate::seccomp::{SeccompFeatures, ThreadFilters};
 use crate::vmm_config::balloon::{
     BalloonConfigError, BalloonDeviceConfig, BalloonStats, BalloonUpdateConfig,
     BalloonUpdateStatsConfig,
@@ -312,8 +312,9 @@ pub struct PrebootApiController<'a> {
     instance_info: InstanceInfo,
     vm_resources: &'a mut VmResources,
     event_manager: &'a mut EventManager,
-    /// The [`Vmm`] object constructed through requests
-    pub built_vmm: Option<Arc<Mutex<Vmm>>>,
+    /// The [`Vmm`] object constructed through requests, with the seccomp features that the
+    /// filters of its vCPU threads were composed with
+    pub built_vmm: Option<(Arc<Mutex<Vmm>>, SeccompFeatures)>,
     // Configuring boot specific resources will set this to true.
     // Loading from snapshot will not be allowed once this is true.
     boot_path: bool,
@@ -387,7 +388,8 @@ impl<'a> PrebootApiController<'a> {
 
     /// Default implementation for the function that builds and starts a microVM.
     ///
-    /// Returns a populated `VmResources` object and a running `Vmm` object.
+    /// Returns a running `Vmm` object with the seccomp features that the filters of its vCPU
+    /// threads were composed with, for the calling thread to compose its own filter with.
     #[allow(clippy::too_many_arguments)]
     pub fn build_microvm_from_requests(
         seccomp_filters: &ThreadFilters,
@@ -400,7 +402,7 @@ impl<'a> PrebootApiController<'a> {
         pci_enabled: bool,
         mmds_size_limit: usize,
         metadata_json: Option<&str>,
-    ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromRequestsError> {
+    ) -> Result<(Arc<Mutex<Vmm>>, SeccompFeatures), BuildMicrovmFromRequestsError> {
         let mut vm_resources = VmResources {
             boot_timer: boot_timer_enabled,
             mmds_size_limit,
@@ -453,8 +455,8 @@ impl<'a> PrebootApiController<'a> {
         }
 
         // Safe to unwrap because previous loop cannot end on None.
-        let vmm = preboot_controller.built_vmm.unwrap();
-        Ok(vmm)
+        let built = preboot_controller.built_vmm.unwrap();
+        Ok(built)
     }
 
     /// Handles the incoming preboot request and provides a response for it.
@@ -703,8 +705,8 @@ impl<'a> PrebootApiController<'a> {
                 self.event_manager,
                 self.seccomp_filters,
             )
-            .map(|vmm| {
-                self.built_vmm = Some(vmm);
+            .map(|built| {
+                self.built_vmm = Some(built);
                 VmmData::Empty
             })
             .map_err(|e| VmmActionError::StartMicrovm(StartMicrovmError::from(e)))
@@ -715,8 +717,8 @@ impl<'a> PrebootApiController<'a> {
                 self.event_manager,
                 self.seccomp_filters,
             )
-            .map(|vmm| {
-                self.built_vmm = Some(vmm);
+            .map(|built| {
+                self.built_vmm = Some(built);
                 VmmData::Empty
             })
             .inspect_err(|err| {
@@ -746,7 +748,7 @@ impl<'a> PrebootApiController<'a> {
         }
 
         // Restore VM from snapshot
-        let vmm = restore_from_snapshot(
+        let (vmm, seccomp_features) = restore_from_snapshot(
             &self.instance_info,
             self.event_manager,
             self.seccomp_filters,
@@ -768,7 +770,7 @@ impl<'a> PrebootApiController<'a> {
                 })?;
         }
         // Set the VM
-        self.built_vmm = Some(vmm);
+        self.built_vmm = Some((vmm, seccomp_features));
 
         debug!(
             "'load snapshot' VMM action took {} us.",

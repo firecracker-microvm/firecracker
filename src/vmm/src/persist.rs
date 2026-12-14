@@ -31,7 +31,7 @@ use crate::devices::virtio::block::persist::BlockState;
 use crate::logger::{info, warn};
 use crate::mem_backend::{Handshake, HandshakeError};
 use crate::resources::VmResources;
-use crate::seccomp::ThreadFilters;
+use crate::seccomp::{SeccompFeatures, ThreadFilters};
 use crate::snapshot::Snapshot;
 use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
@@ -394,14 +394,15 @@ pub enum RestoreFromSnapshotGuestMemoryError {
     SharedMemfd(GuestMemoryFromUffdError),
 }
 
-/// Loads a Microvm snapshot producing a 'paused' Microvm.
+/// Loads a Microvm snapshot producing a 'paused' Microvm, returned with its seccomp features as
+/// [`builder::build_microvm_from_snapshot`] returns them.
 pub fn restore_from_snapshot(
     instance_info: &InstanceInfo,
     event_manager: &mut EventManager,
     seccomp_filters: &ThreadFilters,
     params: &LoadSnapshotParams,
     vm_resources: &mut VmResources,
-) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
+) -> Result<(Arc<Mutex<Vmm>>, SeccompFeatures), RestoreFromSnapshotError> {
     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
     match &mut microvm_state.device_states.virtio_state {
         VirtioDevicesState::Mmio(devices) => apply_device_overrides(devices, params)?,

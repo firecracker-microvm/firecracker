@@ -390,7 +390,7 @@ fn verify_load_snapshot(
         }))
         .unwrap();
 
-    let vmm = preboot_api_controller.built_vmm.take().unwrap();
+    let (vmm, _) = preboot_api_controller.built_vmm.take().unwrap();
 
     {
         let vmm = vmm.lock().unwrap();
@@ -542,7 +542,8 @@ fn load_paused_microvm(
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         }))
         .unwrap();
-    preboot_controller.built_vmm.take().unwrap()
+    let (vmm, _) = preboot_controller.built_vmm.take().unwrap();
+    vmm
 }
 
 #[test]

@@ -191,7 +191,7 @@ pub(crate) fn run_with_api(
     let to_vmm_event_fd = api_event_fd
         .try_clone()
         .expect("Failed to clone API event FD");
-    let api_seccomp_filter = seccomp_filters.compose(SeccompThread::Api, SeccompFeatures::all());
+    let api_seccomp_filter = seccomp_filters.compose(SeccompThread::Api, SeccompFeatures::API);
 
     let mut server = match HttpServer::new(&bind_path) {
         Ok(s) => s,
@@ -263,9 +263,8 @@ pub(crate) fn run_with_api(
 
     // INVARIANT: seccomp must be applied before entering the event loop.
     // No guest-facing operations may occur between builder return and filter installation.
-    let result = build_result.and_then(|vmm| {
-        let vmm_seccomp_filter =
-            seccomp_filters.compose(SeccompThread::Vmm, SeccompFeatures::all());
+    let result = build_result.and_then(|(vmm, seccomp_features)| {
+        let vmm_seccomp_filter = seccomp_filters.compose(SeccompThread::Vmm, seccomp_features);
         vmm::seccomp::apply_filter(&vmm_seccomp_filter).map_err(ApiServerError::SeccompFilter)?;
 
         firecracker_metrics

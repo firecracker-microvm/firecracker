@@ -249,13 +249,16 @@ fn validate_supported_devices(vm_resources: &VmResources) -> Result<(), EnclaveB
 /// If `kernel_image_path` points to a pre-built EIF file (detected by magic bytes),
 /// it is loaded directly. Otherwise, an EIF is built from `kernel_image_path` +
 /// `initrd_path` + `boot_args`.
+///
+/// Returns the enclave with the seccomp features that the filters of its CPU accounting threads
+/// were composed with, for the thread that will run the enclave to compose its own filter with.
 pub fn build_and_boot_enclave(
     instance_info: &InstanceInfo,
     vm_resources: &VmResources,
     enclave_config: &EnclaveConfig,
     event_manager: &mut EventManager,
     seccomp_filters: &ThreadFilters,
-) -> Result<Arc<Mutex<Vmm>>, EnclaveBuilderError> {
+) -> Result<(Arc<Mutex<Vmm>>, SeccompFeatures), EnclaveBuilderError> {
     debug!("event_start: build microvm for boot");
     let boot_config = vm_resources
         .boot_source
@@ -468,6 +471,8 @@ pub fn build_and_boot_enclave(
         info!("Serial console reader started");
     }
 
+    let seccomp_features = vm_resources.enabled_seccomp_features();
+
     // CPU accounting (Parent-PID visibility): spawn one thread per enclave vCPU
     // that binds itself via NE_ACCOUNT_VCPU so the NE driver attributes that
     // vCPU's guest time to it. Gated strictly on cpu_accounting (NOT
@@ -475,7 +480,7 @@ pub fn build_and_boot_enclave(
     // Failures are fatal: the threads' handshake reports per-vCPU binding
     // errors and `?` aborts the launch.
     if enclave_config.cpu_accounting {
-        let vcpu_filter = seccomp_filters.compose(SeccompThread::Vcpu, SeccompFeatures::all());
+        let vcpu_filter = seccomp_filters.compose(SeccompThread::Vcpu, seccomp_features);
         let threads = AccountingThreads::spawn(
             enclave_vm.enclave_fd(),
             vcpu_count as u32,
@@ -502,7 +507,7 @@ pub fn build_and_boot_enclave(
     event_manager.add_subscriber(vmm.clone());
     info!("Enclave boot complete");
 
-    Ok(vmm)
+    Ok((vmm, seccomp_features))
 }
 
 /// Attach enclave virtio devices to the enclave via the NE transport.
