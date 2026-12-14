@@ -1,8 +1,9 @@
 // Copyright 2024 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
+use std::fmt;
 use std::str::FromStr;
 
 use serde::*;
@@ -216,9 +217,37 @@ pub struct Filter {
     pub filter: Vec<SyscallRule>,
 }
 
-/// Deserializable object that represents the Json filter file.
-#[derive(Debug, Deserialize)]
+/// A JSON policy keyed by thread names, which must be unique ignoring case.
+#[derive(Debug)]
 pub struct BpfJson(pub BTreeMap<String, Filter>);
+
+impl<'de> Deserialize<'de> for BpfJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FiltersVisitor;
+
+        impl<'de> de::Visitor<'de> for FiltersVisitor {
+            type Value = BpfJson;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of thread names to seccomp filters")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<BpfJson, M::Error> {
+                let mut filters = BTreeMap::new();
+                let mut names = HashSet::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    if !names.insert(name.to_lowercase()) {
+                        return Err(de::Error::custom(format!("duplicate thread name: {name}")));
+                    }
+                    filters.insert(name, map.next_value()?);
+                }
+                Ok(BpfJson(filters))
+            }
+        }
+
+        deserializer.deserialize_map(FiltersVisitor)
+    }
+}
 
 /// Supported target architectures.
 #[derive(Debug)]
@@ -431,5 +460,18 @@ mod tests {
         }
         // A mistyped tag key would otherwise turn the rule into an always installed one.
         policy(r#""featrues": ["net"]"#).unwrap_err();
+    }
+
+    #[test]
+    fn test_unique_thread_names() {
+        const FILTER: &str = r#"{"default_action":"trap","filter_action":"allow","filter":[]}"#;
+        let policy = |other| {
+            serde_json::from_str::<BpfJson>(&format!(r#"{{"Vmm":{FILTER},"{other}":{FILTER}}}"#))
+        };
+        for duplicate in ["Vmm", "vMM"] {
+            let err = policy(duplicate).unwrap_err().to_string();
+            assert!(err.contains(&format!("duplicate thread name: {duplicate}")));
+        }
+        assert!(policy("Api").unwrap().0.keys().eq(["Api", "Vmm"]));
     }
 }

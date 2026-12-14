@@ -81,7 +81,8 @@ At the top level, the file contains an object that maps thread categories to
 seccomp filters. Firecracker allows the `vmm`, `api`, `vcpu`, and `blk_worker`
 categories. The `vmm`, `api`, and `vcpu` categories are mandatory. The
 `blk_worker` category is optional and is needed only when a block device uses a
-dedicated worker thread.
+dedicated worker thread. Thread names must be unique ignoring case: `Vmm` and
+`vmm` cannot both appear in the same policy.
 
 ```
 {
