@@ -12,6 +12,7 @@ use utils::seccomp::bpf::{
 };
 pub use utils::seccomp::{SeccompFeature, SeccompFeatures};
 
+use crate::logger::{info, warn};
 use crate::utils::usize_to_u64;
 
 // Field masks used by the kernel's BPF_CLASS and BPF_OP macros.
@@ -182,7 +183,7 @@ pub enum SeccompThread {
 }
 
 impl SeccompThread {
-    /// Category name in a filter file.
+    /// Category name in a filter file and in the logs.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Vmm => "vmm",
@@ -215,14 +216,25 @@ pub struct ThreadFilters {
 }
 
 impl ThreadFilters {
-    /// Assemble the program of `thread` for a microVM with `features` enabled.
+    /// Assemble the program of `thread` for a microVM with `features` enabled, and log what the
+    /// thread gets.
     pub fn compose(&self, thread: SeccompThread, features: SeccompFeatures) -> BpfProgram {
         let filter = match thread {
             SeccompThread::Vmm => &self.vmm,
             SeccompThread::Api => &self.api,
             SeccompThread::Vcpu => &self.vcpu,
         };
-        filter.compose(features)
+        let program = filter.compose(features);
+        let thread = thread.name();
+        if program.is_empty() {
+            warn!("No seccomp filter is installed on the {thread} thread");
+        } else {
+            info!(
+                "Seccomp filter of the {thread} thread: {} instructions, features [{features}]",
+                program.len()
+            );
+        }
+        program
     }
 
     /// The program of the block device worker threads, when the filter file has a filter for
