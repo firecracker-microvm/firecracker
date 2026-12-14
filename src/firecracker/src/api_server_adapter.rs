@@ -241,6 +241,7 @@ pub(crate) fn run_with_api(
             instance_info,
             boot_timer_enabled,
             pci_enabled,
+            true,
             mmds_size_limit,
             metadata_json,
         )

@@ -156,6 +156,9 @@ pub struct VmResources {
     pub boot_timer: bool,
     /// Whether or not to use PCIe transport for VirtIO devices.
     pub pci_enabled: bool,
+    /// Whether the API server is running. Only then can the microVM be controlled at runtime:
+    /// paused, snapshotted, or have devices hot-plugged.
+    pub api_enabled: bool,
     /// Where serial console output should be written to
     pub serial_out_path: Option<PathBuf>,
     /// Optional rate limiter config for serial output.
@@ -856,6 +859,7 @@ mod tests {
             entropy: Default::default(),
             pmem: Default::default(),
             pci_enabled: false,
+            api_enabled: false,
             serial_out_path: None,
             serial_rate_limiter_cfg: None,
             memory_hotplug: Default::default(),

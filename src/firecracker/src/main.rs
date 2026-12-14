@@ -587,6 +587,7 @@ fn build_microvm_from_json(
     instance_info: InstanceInfo,
     boot_timer_enabled: bool,
     pci_enabled: bool,
+    api_enabled: bool,
     mmds_size_limit: usize,
     metadata_json: Option<&str>,
 ) -> Result<Arc<Mutex<vmm::Vmm>>, BuildFromJsonError> {
@@ -601,6 +602,7 @@ fn build_microvm_from_json(
     )
     .map_err(BuildFromJsonError::ParseFromJson)?;
     vm_resources.boot_timer = boot_timer_enabled;
+    vm_resources.api_enabled = api_enabled;
     let vmm = if let Some(enclave_config) = &vm_resources.enclave {
         vmm::nitro_enclave::enclave_builder::build_and_boot_enclave(
             &instance_info,
@@ -659,6 +661,7 @@ fn run_without_api(
         instance_info,
         bool_timer_enabled,
         pci_enabled,
+        false,
         mmds_size_limit,
         metadata_json,
     )
