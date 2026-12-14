@@ -474,6 +474,134 @@ mod tests {
     }
 
     #[test]
+    fn test_deserialize_binary_rejects_filters() {
+        let bytes = encode([("main", vec![]), ("MaIn", vec![])]);
+        assert!(matches!(
+            deserialize_binary(&bytes[..]),
+            Err(DeserializationError::DuplicateThread(thread)) if thread.to_lowercase() == "main"
+        ));
+
+        // A fragment that returns the default action hides the fragments after it.
+        let bytes = encode([
+            ("vmm", vec![untagged([allow(1), trap()].concat())]),
+            (
+                "VCPU",
+                vec![
+                    untagged(allow(1)),
+                    tagged(SeccompFeatures::NET, trap()),
+                    untagged(trap()),
+                ],
+            ),
+        ]);
+        assert!(matches!(
+            deserialize_binary(&bytes[..]),
+            Err(DeserializationError::Layout(thread, FilterLayoutError::DefaultReturn(1, 0)))
+                if thread == "VCPU"
+        ));
+    }
+
+    #[test]
+    fn test_filter_layout() {
+        use FilterLayoutError::*;
+
+        let fragment = |code| tagged(SeccompFeatures::NET | SeccompFeatures::BLOCK, code);
+        let ja = |k| insn(0x05, 0, 0, k);
+        let ret_a = insn(BPF_RET_A, 0, 0, 0);
+
+        let valid = [
+            // No filter.
+            vec![],
+            // A complete program, which can return the accumulator.
+            vec![untagged([allow(1), trap()].concat())],
+            vec![untagged(vec![ja(0), ret_a])],
+            // A base and the epilogue, with and without fragments in between.
+            vec![untagged(allow(1)), untagged(trap())],
+            vec![
+                untagged(allow(1)),
+                fragment(allow(2)),
+                fragment([allow(3), vec![ja(0)], allow(4)].concat()),
+                untagged(trap()),
+            ],
+            // Jumps landing right after their part, in the next one.
+            vec![
+                untagged(vec![ja(0)]),
+                fragment(vec![insn(0x15, 1, 0, 1), ja(0)]),
+                untagged(trap()),
+            ],
+        ];
+        for parts in valid {
+            SeccompFilter::from_parts(parts).unwrap();
+        }
+
+        let too_long = vec![insn(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW); BPF_MAX_LEN];
+        let unknown = SeccompFeatures::from_bits_retain(1 << 31);
+        let invalid = [
+            (
+                vec![untagged(too_long), untagged(trap())],
+                TooLong(BPF_MAX_LEN + 1),
+            ),
+            (
+                vec![untagged(allow(1)), fragment(vec![]), untagged(trap())],
+                EmptyPart(1),
+            ),
+            (
+                vec![
+                    untagged(allow(1)),
+                    tagged(SeccompFeatures::NET | unknown, allow(2)),
+                    untagged(trap()),
+                ],
+                UnknownFeatures(1),
+            ),
+            (vec![fragment([allow(1), trap()].concat())], TaggedBase),
+            (vec![fragment(allow(1)), untagged(trap())], TaggedBase),
+            (vec![untagged(allow(1)), fragment(trap())], TaggedEpilogue),
+            (
+                vec![untagged(allow(1)), untagged(allow(2)), untagged(trap())],
+                UntaggedFragment(1),
+            ),
+            (
+                vec![untagged(allow(1)), untagged([trap(), trap()].concat())],
+                InvalidEpilogue,
+            ),
+            (
+                vec![untagged(allow(1)), untagged(vec![ret_a])],
+                InvalidEpilogue,
+            ),
+            // A complete program must end with a return, which its jumps cannot skip.
+            (vec![untagged(vec![insn(0x20, 0, 0, 0)])], NoFinalReturn),
+            (vec![untagged(allow(1))], JumpOutOfPart(0, 1)),
+            // The other parts can only jump as far as the start of the next one.
+            (
+                vec![untagged(allow(1)), fragment(vec![ja(1)]), untagged(trap())],
+                JumpOutOfPart(1, 0),
+            ),
+            (
+                vec![
+                    untagged(allow(1)),
+                    fragment(vec![ja(u32::MAX)]),
+                    untagged(trap()),
+                ],
+                JumpOutOfPart(1, 0),
+            ),
+            (
+                vec![
+                    untagged(allow(1)),
+                    fragment([allow(2), trap()].concat()),
+                    untagged(trap()),
+                ],
+                DefaultReturn(1, 3),
+            ),
+            (
+                vec![untagged([allow(1), vec![ret_a]].concat()), untagged(trap())],
+                ReturnAccumulator(0, 3),
+            ),
+        ];
+        for (parts, expected) in invalid {
+            assert_eq!(SeccompFilter::from_parts(parts).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
     fn test_compose() {
         assert!(
             SeccompFilter::default()
