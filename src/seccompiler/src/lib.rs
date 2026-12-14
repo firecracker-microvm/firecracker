@@ -294,6 +294,13 @@ fn libseccomp_program(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use libc::{SECCOMP_RET_ALLOW, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_TRAP};
+    use utils::seccomp::bpf::decode;
+    use vmm_sys_util::tempfile::TempFile;
+
+    use super::bpf::tests::{SeccompData, X32_SYSCALL_BIT, simulate};
     use super::*;
 
     /// Compiles a filter allowing `exit_group` and `lseek` with `cond`, and
@@ -356,5 +363,161 @@ mod tests {
             "Filter `vmm`, syscall `lseek`, argument 2: `dword` mask 0x100000002 does not fit in \
              32 bits"
         );
+    }
+
+    /// An architecture no filter is compiled for.
+    const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+
+    // x86_64 syscall numbers.
+    const NR_WRITE: i32 = 1;
+    const NR_OPEN: i32 = 2;
+    const NR_IOCTL: i32 = 16;
+    const NR_GETPID: i32 = 39;
+    const NR_GETPPID: i32 = 110;
+
+    const KVM_RUN: u64 = 44672;
+    const TUNSETOFFLOAD: u64 = 1074025680;
+
+    const TAGGED_JSON: &str = r#"{
+        "main": {
+            "default_action": "trap",
+            "filter_action": "allow",
+            "filter": [
+                { "syscall": "write" },
+                {
+                    "syscall": "ioctl",
+                    "args": [{ "index": 1, "type": "dword", "op": "eq", "val": 44672 }]
+                },
+                {
+                    "syscall": "ioctl",
+                    "features": ["net"],
+                    "args": [{ "index": 1, "type": "dword", "op": "eq", "val": 1074025680 }]
+                },
+                { "syscall": "getpid", "features": ["pmem", "memory-hotplug"] },
+                { "syscall": "getppid", "features": ["memory-hotplug", "pmem", "pmem"] }
+            ]
+        },
+        "untagged": {
+            "default_action": "trap",
+            "filter_action": "allow",
+            "filter": [{ "syscall": "write" }]
+        }
+    }"#;
+
+    /// Compile `json` for `arch` and read back the serialized map.
+    fn compile(json: &str, arch: &str) -> Result<BpfMap, CompilationError> {
+        let input = TempFile::new().unwrap();
+        input.as_file().write_all(json.as_bytes()).unwrap();
+        let output = TempFile::new().unwrap();
+        compile_bpf(
+            input.as_path().to_str().unwrap(),
+            arch,
+            output.as_path().to_str().unwrap(),
+            false,
+            false,
+        )?;
+        let file = std::fs::read(output.as_path()).unwrap();
+        Ok(decode(&file).unwrap())
+    }
+
+    fn ioctl(request: u64) -> SeccompData {
+        SeccompData::x86_64(NR_IOCTL, [3, request, 0, 0, 0, 0])
+    }
+
+    fn syscall(nr: i32) -> SeccompData {
+        SeccompData::x86_64(nr, [0; 6])
+    }
+
+    #[test]
+    fn test_compile_tagged_filter() {
+        let map = compile(TAGGED_JSON, "x86_64").unwrap();
+        let filter = &map["main"];
+
+        // Rules tagged with the same features share a fragment, however they list them.
+        let features: Vec<_> = filter
+            .iter()
+            .map(|part| part.features.to_string())
+            .collect();
+        assert_eq!(features, ["", "net", "pmem,memory-hotplug", ""]);
+        assert_eq!(filter[3].code, [bpf::epilogue(SECCOMP_RET_TRAP)]);
+        // A filter without tagged rules stays a single libseccomp program.
+        assert_eq!(map["untagged"].len(), 1);
+        assert!(map["untagged"][0].features.is_empty());
+
+        for enabled in [
+            SeccompFeatures::empty(),
+            SeccompFeatures::NET,
+            SeccompFeatures::PMEM,
+            SeccompFeatures::MEMORY_HOTPLUG | SeccompFeatures::NET,
+        ] {
+            let program = compose(filter, enabled);
+            let verdict = |data: SeccompData| simulate(&program, &data);
+            let allowed_with = |features| match enabled.intersects(features) {
+                true => SECCOMP_RET_ALLOW,
+                false => SECCOMP_RET_TRAP,
+            };
+
+            // The untagged rules are unaffected by the enabled features.
+            assert_eq!(verdict(syscall(NR_WRITE)), SECCOMP_RET_ALLOW);
+            assert_eq!(verdict(ioctl(KVM_RUN)), SECCOMP_RET_ALLOW);
+            assert_eq!(verdict(syscall(NR_OPEN)), SECCOMP_RET_TRAP);
+            assert_eq!(verdict(ioctl(7)), SECCOMP_RET_TRAP);
+            // libseccomp's own arch and x32 checks still come first.
+            assert_eq!(
+                verdict(SeccompData::new(AUDIT_ARCH_I386, NR_WRITE, [0; 6])),
+                SECCOMP_RET_KILL_THREAD
+            );
+            assert_eq!(
+                verdict(syscall(NR_GETPID | X32_SYSCALL_BIT)),
+                SECCOMP_RET_KILL_THREAD
+            );
+
+            // The tagged rules are only there when one of their features is enabled.
+            let net = allowed_with(SeccompFeatures::NET);
+            assert_eq!(verdict(ioctl(TUNSETOFFLOAD)), net);
+            // musl leaves garbage in the upper half of ioctl's request argument.
+            assert_eq!(verdict(ioctl(TUNSETOFFLOAD | 0xdead << 32)), net);
+            let pmem = allowed_with(SeccompFeatures::PMEM | SeccompFeatures::MEMORY_HOTPLUG);
+            assert_eq!(verdict(syscall(NR_GETPID)), pmem);
+            assert_eq!(verdict(syscall(NR_GETPPID)), pmem);
+        }
+    }
+
+    /// With the default action equal to libseccomp's bad-arch action, the bad-arch returns are
+    /// redirected as well; the arch checks of the following parts still keep foreign syscalls out.
+    #[test]
+    fn test_compile_tagged_filter_default_kill() {
+        let json = TAGGED_JSON.replace(r#""trap""#, r#""kill_thread""#);
+        let map = compile(&json, "x86_64").unwrap();
+        let filter = &map["main"];
+        for features in [SeccompFeatures::empty(), SeccompFeatures::all()] {
+            let program = compose(filter, features);
+            let verdict = |data: SeccompData| simulate(&program, &data);
+            assert_eq!(verdict(syscall(NR_WRITE)), SECCOMP_RET_ALLOW);
+            assert_eq!(verdict(syscall(NR_OPEN)), SECCOMP_RET_KILL_THREAD);
+            assert_eq!(
+                verdict(SeccompData::new(AUDIT_ARCH_I386, NR_GETPID, [0; 6])),
+                SECCOMP_RET_KILL_THREAD
+            );
+            assert_eq!(
+                verdict(syscall(NR_GETPID | X32_SYSCALL_BIT)),
+                SECCOMP_RET_KILL_THREAD
+            );
+        }
+        let everything = compose(filter, SeccompFeatures::all());
+        assert_eq!(
+            simulate(&everything, &syscall(NR_GETPID)),
+            SECCOMP_RET_ALLOW
+        );
+    }
+
+    /// With identical actions the tags could not make a difference.
+    #[test]
+    fn test_compile_tagged_filter_same_actions() {
+        let json = TAGGED_JSON.replace(r#""trap""#, r#""allow""#);
+        assert!(matches!(
+            compile(&json, "x86_64"),
+            Err(CompilationError::SameActions)
+        ));
     }
 }

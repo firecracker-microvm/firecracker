@@ -140,6 +140,8 @@ pub(crate) mod tests {
 
     pub(crate) const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
     pub(crate) const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+    /// On x86_64 a syscall number with this bit set uses the x32 ABI.
+    pub(crate) const X32_SYSCALL_BIT: i32 = 0x4000_0000;
 
     const NR_WRITE: i32 = 1;
     const NR_CLOSE: i32 = 3;
@@ -279,5 +281,27 @@ pub(crate) mod tests {
                 assert_eq!(simulate(&program, &data), simulate(&original, &data));
             }
         }
+    }
+
+    /// All the parts of a filter, the epilogue included, have to fit in one program.
+    #[test]
+    fn test_filter_length_limit() {
+        let ret = epilogue(SECCOMP_RET_TRAP);
+        let fragment = BpfPart {
+            features: SeccompFeatures::NET,
+            code: vec![ret],
+        };
+        let filter = |base_len| {
+            BpfFilter::new(
+                vec![ret; base_len],
+                vec![fragment.clone()],
+                SECCOMP_RET_TRAP,
+            )
+        };
+        filter(BPF_MAX_LEN - 2).unwrap();
+        assert!(matches!(
+            filter(BPF_MAX_LEN - 1),
+            Err(BpfError::TooLong(len)) if len == BPF_MAX_LEN + 1
+        ));
     }
 }

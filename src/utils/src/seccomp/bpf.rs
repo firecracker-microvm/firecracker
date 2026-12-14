@@ -120,3 +120,32 @@ pub fn compose(parts: &[BpfPart], enabled: SeccompFeatures) -> Vec<SockFilter> {
         .copied()
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_filter_file() {
+        let part = BpfPart {
+            features: SeccompFeatures::NET,
+            code: vec![SockFilter::stmt(BPF_RET_K, 1)],
+        };
+        let filters = BpfMap::from([("vmm".to_string(), vec![part]), ("api".to_string(), vec![])]);
+        let file = encode(&filters).unwrap();
+        assert_eq!(decode(&file).unwrap(), filters);
+
+        // A file in another layout is told apart by its header: the map of complete programs that
+        // an older seccompiler wrote has none, and a later layout has another version.
+        let older = bitcode::serialize(&BTreeMap::from([("vmm", vec![0u64; 3])])).unwrap();
+        let mut later = file;
+        later[4] += 1;
+        for file in [&older[..], &later[..], &FILTER_HEADER[..4]] {
+            assert!(matches!(decode(file), Err(DecodeError::Header)));
+        }
+
+        // What follows the header has to be the serialized filters.
+        let malformed = [&FILTER_HEADER[..], b"adassafvc"].concat();
+        assert!(matches!(decode(&malformed), Err(DecodeError::Bitcode(_))));
+    }
+}

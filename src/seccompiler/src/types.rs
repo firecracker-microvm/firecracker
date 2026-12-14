@@ -407,4 +407,29 @@ mod tests {
         )
         .unwrap_err();
     }
+
+    #[test]
+    fn test_feature_tags() {
+        let features = |tags: &str| {
+            policy(&format!(r#""features": {tags}"#)).map(|json| json.0["main"].filter[0].features)
+        };
+        assert_eq!(features(r#"["net"]"#).unwrap(), SeccompFeatures::NET);
+        assert_eq!(
+            features(r#"["pmem", "memory-hotplug", "pmem"]"#).unwrap(),
+            SeccompFeatures::PMEM | SeccompFeatures::MEMORY_HOTPLUG
+        );
+
+        for (tags, error) in [
+            (r#"["nett"]"#, "Unknown seccomp feature: nett"),
+            (r#"[" net "]"#, "Unknown seccomp feature:  net "),
+            (r#"["net", ""]"#, "Unknown seccomp feature: "),
+            (r#"[]"#, "empty list of features"),
+            (r#""net""#, "expected a sequence"),
+        ] {
+            let err = features(tags).unwrap_err().to_string();
+            assert!(err.contains(error), "{tags}: {err}");
+        }
+        // A mistyped tag key would otherwise turn the rule into an always installed one.
+        policy(r#""featrues": ["net"]"#).unwrap_err();
+    }
 }
