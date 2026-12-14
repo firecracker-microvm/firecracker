@@ -400,6 +400,7 @@ impl<'a> PrebootApiController<'a> {
         api_event_fd: &vmm_sys_util::eventfd::EventFd,
         boot_timer_enabled: bool,
         pci_enabled: bool,
+        cmd_line_seccomp_features: SeccompFeatures,
         mmds_size_limit: usize,
         metadata_json: Option<&str>,
     ) -> Result<(Arc<Mutex<Vmm>>, SeccompFeatures), BuildMicrovmFromRequestsError> {
@@ -408,6 +409,7 @@ impl<'a> PrebootApiController<'a> {
             mmds_size_limit,
             pci_enabled,
             api_enabled: true,
+            cmd_line_seccomp_features,
             ..Default::default()
         };
 

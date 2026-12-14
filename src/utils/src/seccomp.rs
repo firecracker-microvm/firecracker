@@ -86,6 +86,22 @@ impl FromIterator<SeccompFeature> for SeccompFeatures {
     }
 }
 
+impl FromStr for SeccompFeatures {
+    type Err = UnknownSeccompFeature;
+
+    /// `all`, `none`, or a comma-separated list of feature names.
+    fn from_str(list: &str) -> Result<Self, Self::Err> {
+        match list.trim() {
+            "all" => Ok(Self::all()),
+            "none" => Ok(Self::empty()),
+            _ => list
+                .split(',')
+                .map(|name| name.trim().parse::<SeccompFeature>())
+                .collect(),
+        }
+    }
+}
+
 impl fmt::Display for SeccompFeatures {
     /// The comma-separated names of the features.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -130,5 +146,26 @@ mod tests {
             "warp-drive".parse::<SeccompFeature>(),
             Err(UnknownSeccompFeature("warp-drive".to_string()))
         );
+    }
+
+    #[test]
+    fn test_feature_selection() {
+        assert_eq!("all".parse(), Ok(SeccompFeatures::all()));
+        assert_eq!(" none ".parse(), Ok(SeccompFeatures::empty()));
+        assert_eq!(
+            " net, block,hotplug".parse(),
+            Ok(SeccompFeatures::NET | SeccompFeatures::BLOCK | SeccompFeatures::HOTPLUG)
+        );
+        for (list, unknown) in [
+            ("", ""),
+            ("net,,block", ""),
+            ("net,all", "all"),
+            ("none,net", "none"),
+        ] {
+            assert_eq!(
+                list.parse::<SeccompFeatures>(),
+                Err(UnknownSeccompFeature(unknown.to_string()))
+            );
+        }
     }
 }

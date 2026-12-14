@@ -161,6 +161,9 @@ pub struct VmResources {
     /// Whether the API server is running. Only then can the microVM be controlled at runtime:
     /// paused, snapshotted, or have devices hot-plugged.
     pub api_enabled: bool,
+    /// Seccomp features enabled by the command line, in addition to the ones the microVM
+    /// configuration needs.
+    pub cmd_line_seccomp_features: SeccompFeatures,
     /// Where serial console output should be written to
     pub serial_out_path: Option<PathBuf>,
     /// Optional rate limiter config for serial output.
@@ -222,7 +225,7 @@ impl VmResources {
     }
 
     /// The seccomp features derived from the transport, the configured devices and whether the API
-    /// is running.
+    /// is running, without the ones the command line enables.
     ///
     /// Nitro Enclaves and passthrough devices are not described by features, so a microVM that
     /// uses them keeps the rules of every feature.
@@ -237,12 +240,16 @@ impl VmResources {
             .collect()
     }
 
-    /// The seccomp features to compose the filters of the microVM with, logged to tell why a rule
-    /// is installed.
+    /// The seccomp features to compose the filters of the microVM with: the ones its configuration
+    /// needs and the ones the command line adds, logged apart to tell why a rule is installed.
     pub fn enabled_seccomp_features(&self) -> SeccompFeatures {
-        let features = self.derived_seccomp_features();
-        info!("Seccomp features required by the microVM: [{features}]");
-        features
+        let derived = self.derived_seccomp_features();
+        let added = self.cmd_line_seccomp_features;
+        info!("Seccomp features required by the microVM: [{derived}]");
+        if !added.is_empty() {
+            info!("Seccomp features added by the command line: [{added}]");
+        }
+        derived | added
     }
 
     /// Configures Vmm resources as described by the `config_json` param.
@@ -924,6 +931,7 @@ mod tests {
             pmem: Default::default(),
             pci_enabled: false,
             api_enabled: false,
+            cmd_line_seccomp_features: SeccompFeatures::empty(),
             serial_out_path: None,
             serial_rate_limiter_cfg: None,
             memory_hotplug: Default::default(),

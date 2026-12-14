@@ -10,7 +10,7 @@ pub use utils::seccomp::bpf::{BPF_MAX_LEN, SockFilter as BpfInstruction};
 use utils::seccomp::bpf::{
     BPF_RET_A, BPF_RET_K, BpfPart, DecodeError, FILTER_FILE_MAX_SIZE, compose, decode,
 };
-pub use utils::seccomp::{SeccompFeature, SeccompFeatures};
+pub use utils::seccomp::{SeccompFeature, SeccompFeatures, UnknownSeccompFeature};
 
 use crate::logger::{info, warn};
 use crate::utils::usize_to_u64;
