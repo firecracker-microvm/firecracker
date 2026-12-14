@@ -81,15 +81,18 @@
             },
             {
                 "syscall": "io_uring_enter",
-                "comment": "Used for submitting io_uring requests"
+                "comment": "Used for submitting io_uring requests",
+                "features": ["async-io"]
             },
             {
                 "syscall": "io_uring_setup",
-                "comment": "Used on drive patch"
+                "comment": "Used on drive patch",
+                "features": ["async-io"]
             },
             {
                 "syscall": "io_uring_register",
-                "comment": "Used on drive patch"
+                "comment": "Used on drive patch",
+                "features": ["async-io"]
             },
             {
                 "syscall": "brk",
@@ -338,6 +341,7 @@
             {
                 "syscall": "mmap",
                 "comment": "Used by io_uring for mapping the queues",
+                "features": ["async-io"],
                 "args": [
                     {
                         "index": 3,
@@ -1584,7 +1588,8 @@
             },
             {
                 "syscall": "io_uring_enter",
-                "comment": "Needed to drain the async block IO engine's io_uring when the device is reset by the guest (from the vCPU thread)"
+                "comment": "Needed to drain the async block IO engine's io_uring when the device is reset by the guest (from the vCPU thread)",
+                "features": ["async-io"]
             },
             {
                 "syscall": "epoll_ctl",
