@@ -110,10 +110,11 @@ An **action** is the JSON representation of the following enum:
 ```rust
 pub enum SeccompAction {
     Allow, // Allows syscall.
-    Errno(u32), // Returns from syscall with specified error number.
-    Kill, // Kills calling process.
+    Errno(u16), // Returns from syscall with specified error number.
+    KillThread, // Kills calling thread.
+    KillProcess, // Kills calling process.
     Log, // Same as allow but logs call.
-    Trace(u32), // Notifies tracing process of the caller with respective number.
+    Trace(u16), // Notifies tracing process of the caller with respective number.
     Trap, // Sends `SIGSYS` to the calling process.
 }
 ```
