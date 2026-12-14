@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::Path;
 use std::str::FromStr;
 
-use utils::seccomp::bpf::encode;
+use utils::seccomp::bpf::{FILTER_FILE_MAX_SIZE, encode};
 
 mod bindings;
 use bindings::*;
@@ -15,12 +15,6 @@ pub mod bpf;
 use bpf::BpfFilter;
 pub mod types;
 pub use types::*;
-
-// This byte limit is passed to `bitcode` to guard against a potential memory
-// allocation DOS caused by binary filters that are too large.
-// This limit can be safely determined since the maximum length of a BPF
-// filter is 4096 instructions and Firecracker has a finite number of threads.
-const DESERIALIZATION_BYTES_LIMIT: usize = 100_000;
 
 /// Binary filter compilation errors.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -115,10 +109,8 @@ pub fn compile_bpf(
         let encoded = encode(&bpf_map).map_err(CompilationError::BitcodeSerialize)?;
 
         // Check size limit to prevent DOS attacks
-        if encoded.len() > DESERIALIZATION_BYTES_LIMIT {
-            return Err(CompilationError::SizeLimitExceeded(
-                DESERIALIZATION_BYTES_LIMIT,
-            ));
+        if encoded.len() > FILTER_FILE_MAX_SIZE {
+            return Err(CompilationError::SizeLimitExceeded(FILTER_FILE_MAX_SIZE));
         }
 
         std::io::Write::write_all(&mut output_file, &encoded)

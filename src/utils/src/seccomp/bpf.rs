@@ -73,6 +73,12 @@ impl SockFilter {
 /// is decoded.
 const FILTER_HEADER: [u8; 8] = *b"FCSF\x01\0\0\0";
 
+/// The most bytes a compiled filter file can have, header included. The compiler does not write a
+/// larger file and Firecracker does not load one, which guards the loader against a file that
+/// would make it allocate without bound. A limit can be set since a BPF program has at most
+/// [`BPF_MAX_LEN`] instructions and Firecracker a finite number of threads.
+pub const FILTER_FILE_MAX_SIZE: usize = 100_000;
+
 /// One part of a compiled filter: BPF code and the features that select it. A part without
 /// features is always selected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

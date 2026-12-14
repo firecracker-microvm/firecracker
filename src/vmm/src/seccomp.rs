@@ -6,14 +6,8 @@ use std::io::Read;
 use std::sync::Arc;
 
 pub use utils::seccomp::bpf::{BPF_MAX_LEN, SockFilter as BpfInstruction};
-use utils::seccomp::bpf::{BpfPart, DecodeError, compose, decode};
+use utils::seccomp::bpf::{BpfPart, DecodeError, FILTER_FILE_MAX_SIZE, compose, decode};
 pub use utils::seccomp::{SeccompFeature, SeccompFeatures};
-
-// This byte limit is passed to `bitcode` to guard against a potential memory
-// allocation DOS caused by binary filters that are too large.
-// This limit can be safely determined since the maximum length of a BPF
-// filter is 4096 instructions and Firecracker has a finite number of threads.
-const DESERIALIZATION_BYTES_LIMIT: usize = 100_000;
 
 /// Program made up of a sequence of BPF instructions.
 pub type BpfProgram = Vec<BpfInstruction>;
@@ -161,14 +155,14 @@ pub fn deserialize_binary<R: Read>(reader: R) -> Result<BpfThreadMap, Deserializ
     // Check size limit before reading the full file to prevent DOS attacks
     let mut buf = Vec::new();
     let bytes_read = reader
-        .take((DESERIALIZATION_BYTES_LIMIT + 1) as u64)
+        .take((FILTER_FILE_MAX_SIZE + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(DeserializationError::InputRead)?;
 
-    if bytes_read > DESERIALIZATION_BYTES_LIMIT {
+    if bytes_read > FILTER_FILE_MAX_SIZE {
         return Err(DeserializationError::SizeLimitExceeded(
             bytes_read,
-            DESERIALIZATION_BYTES_LIMIT,
+            FILTER_FILE_MAX_SIZE,
         ));
     }
 
@@ -299,8 +293,8 @@ mod tests {
         assert_eq!(deserialize_binary(&bytes[..]).unwrap(), expected);
 
         // Test filter too large - create data that will exceed the deserialization limit
-        // Create a large buffer that when serialized will exceed DESERIALIZATION_BYTES_LIMIT
-        let large_data = vec![0u8; DESERIALIZATION_BYTES_LIMIT + 1000];
+        // Create a large buffer that when serialized will exceed FILTER_FILE_MAX_SIZE
+        let large_data = vec![0u8; FILTER_FILE_MAX_SIZE + 1000];
         assert!(matches!(
             deserialize_binary(&large_data[..]).unwrap_err(),
             DeserializationError::SizeLimitExceeded(..)
