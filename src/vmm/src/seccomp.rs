@@ -721,6 +721,57 @@ mod tests {
     }
 
     #[test]
+    fn test_leaves_out() {
+        let filter = SeccompFilter(vec![
+            untagged(allow(1)),
+            tagged(SeccompFeatures::BLOCK | SeccompFeatures::ASYNC_IO, allow(2)),
+            tagged(SeccompFeatures::ASYNC_IO, allow(3)),
+            untagged(trap()),
+        ]);
+        // Untagged rules are always in.
+        assert!(!filter.leaves_out(SeccompFeatures::NET, SeccompFeatures::empty()));
+        assert!(filter.leaves_out(SeccompFeatures::BLOCK, SeccompFeatures::empty()));
+        assert!(!filter.leaves_out(SeccompFeatures::BLOCK, SeccompFeatures::BLOCK));
+        // The part tagged with both is in, but the one tagged `async-io` only is not.
+        assert!(filter.leaves_out(SeccompFeatures::ASYNC_IO, SeccompFeatures::BLOCK));
+        assert!(!filter.leaves_out(SeccompFeatures::ASYNC_IO, SeccompFeatures::ASYNC_IO));
+
+        // A filter that does not tag its rules leaves nothing out, and neither does no filter.
+        let filter = SeccompFilter(vec![untagged(trap())]);
+        assert!(!filter.leaves_out(SeccompFeatures::all(), SeccompFeatures::empty()));
+        assert!(
+            !SeccompFilter::default().leaves_out(SeccompFeatures::all(), SeccompFeatures::empty())
+        );
+    }
+
+    #[test]
+    fn test_allows_async_io() {
+        let gated = || {
+            SeccompFilter(vec![
+                untagged(allow(1)),
+                tagged(SeccompFeatures::ASYNC_IO, allow(2)),
+                untagged(trap()),
+            ])
+        };
+        let plain = || SeccompFilter(vec![untagged(trap())]);
+        let filters = |vmm, vcpu| ThreadFilters {
+            vmm,
+            api: gated(),
+            vcpu,
+            blk_worker: Some(gated()),
+        };
+
+        // Either thread that runs devices can be the one whose io_uring rules are left out.
+        for filters in [filters(gated(), plain()), filters(plain(), gated())] {
+            assert!(!filters.allows_async_io(SeccompFeatures::BLOCK));
+            assert!(filters.allows_async_io(SeccompFeatures::ASYNC_IO));
+        }
+        // The API and block worker threads set up no drive.
+        assert!(filters(plain(), plain()).allows_async_io(SeccompFeatures::empty()));
+        assert!(get_empty_filters().allows_async_io(SeccompFeatures::empty()));
+    }
+
+    #[test]
     fn test_filter_apply() {
         // Test filter too large.
         thread::spawn(|| {

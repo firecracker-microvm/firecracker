@@ -1083,10 +1083,11 @@ pub(crate) mod tests {
     use crate::devices::acpi::vmclock::VmClock;
     use crate::devices::acpi::vmgenid::VmGenId;
     use crate::devices::virtio::block::CacheType;
+    use crate::devices::virtio::block::virtio::VirtioBlockError;
     use crate::pci::PciSBDF;
     use crate::rpc_interface::VmmActionError;
     use crate::vmm_config::HotplugDeviceConfig;
-    use crate::vmm_config::drive::{BlockDeviceConfig, DriveError};
+    use crate::vmm_config::drive::{BlockDeviceConfig, DriveError, FileEngineType};
     use crate::vmm_config::machine_config::MachineConfigError;
     use crate::vmm_config::net::{NetworkInterfaceConfig, NetworkInterfaceError};
     use crate::vmm_config::pmem::{PmemConfig, PmemConfigError};
@@ -1321,6 +1322,51 @@ pub(crate) mod tests {
                 .virtio_devices
                 .contains_key(&device_id)
         );
+    }
+
+    #[test]
+    fn test_hotplug_async_block() {
+        let mut evt_manager = EventManager::new().unwrap();
+        let mut vmm = default_vmm_with_hotplug_ports(1);
+        let f = TempFile::new().unwrap();
+        let device_id = (VirtioDeviceType::Block, "block0".to_string());
+        let async_drive = || {
+            let mut cfg = make_hotplug_block_cfg("block0", &f, false);
+            cfg.file_engine_type = Some(FileEngineType::Async);
+            HotplugDeviceConfig::Block(cfg)
+        };
+
+        // No builder has said that the seccomp filters allow io_uring.
+        assert!(matches!(
+            vmm.hotplug_device(async_drive(), &mut evt_manager),
+            Err(VmmActionError::AsyncDriveHotplugNotEnabled)
+        ));
+        assert!(
+            !pci_devices(&vmm.device_manager)
+                .virtio_devices
+                .contains_key(&device_id)
+        );
+        // That is not what stops a microVM that cannot hot-plug at all.
+        let mut mmio_vmm = default_vmm();
+        assert!(matches!(
+            mmio_vmm.hotplug_device(async_drive(), &mut evt_manager),
+            Err(VmmActionError::PciNotEnabled)
+        ));
+
+        // They allow it, or there are no filters at all.
+        vmm.device_manager.async_io_allowed = true;
+        match vmm.hotplug_device(async_drive(), &mut evt_manager) {
+            Ok(()) => assert!(
+                pci_devices(&vmm.device_manager)
+                    .virtio_devices
+                    .contains_key(&device_id)
+            ),
+            // Hosts without io_uring support cannot create the async engine.
+            Err(VmmActionError::DriveConfig(DriveError::CreateBlockDevice(
+                BlockError::VirtioBackend(VirtioBlockError::FileEngine(_)),
+            ))) => {}
+            Err(err) => panic!("unexpected error: {err}"),
+        }
     }
 
     #[test]

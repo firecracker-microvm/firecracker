@@ -2050,6 +2050,38 @@ mod tests {
     }
 
     #[test]
+    fn test_update_machine_config_hotplug_async_drives() {
+        let mut vm_resources = default_vm_resources();
+        vm_resources.pci_enabled = true;
+        let mut update = MachineConfigUpdate::from(vm_resources.machine_config.clone());
+
+        // Off by default.
+        assert!(!vm_resources.machine_config.hotplug_async_drives);
+
+        // Nothing can be hot-plugged without hot-plug ports.
+        update.hotplug_async_drives = Some(true);
+        assert_eq!(
+            vm_resources.update_machine_config(&update).unwrap_err(),
+            MachineConfigError::HotplugAsyncDrivesRequirePorts
+        );
+        assert!(!vm_resources.machine_config.hotplug_async_drives);
+
+        update.pcie_hotplug_ports = Some(1);
+        vm_resources.update_machine_config(&update).unwrap();
+        assert!(vm_resources.machine_config.hotplug_async_drives);
+
+        // An update that does not mention the option leaves it alone, so the ports have to stay.
+        update.hotplug_async_drives = None;
+        vm_resources.update_machine_config(&update).unwrap();
+        assert!(vm_resources.machine_config.hotplug_async_drives);
+        update.pcie_hotplug_ports = Some(0);
+        assert_eq!(
+            vm_resources.update_machine_config(&update).unwrap_err(),
+            MachineConfigError::HotplugAsyncDrivesRequirePorts
+        );
+    }
+
+    #[test]
     fn test_set_balloon_device() {
         let mut vm_resources = default_vm_resources();
         vm_resources.balloon = BalloonBuilder::new();
