@@ -387,6 +387,7 @@ fn verify_load_snapshot(
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages,
+            hotplug_async_drives: false,
         }))
         .unwrap();
 
@@ -540,6 +541,7 @@ fn load_paused_microvm(
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            hotplug_async_drives: false,
         }))
         .unwrap();
     let (vmm, _) = preboot_controller.built_vmm.take().unwrap();
@@ -618,6 +620,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
+            hotplug_async_drives: false,
         }))
         .unwrap_err();
 
@@ -693,6 +696,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         pmem_overrides: vec![],
         clock_realtime: false,
         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+        hotplug_async_drives: false,
     });
     let err = preboot_api_controller.handle_preboot_request(req);
     assert!(

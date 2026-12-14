@@ -189,6 +189,8 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
         track_dirty_pages,
         huge_pages,
         pcie_hotplug_ports,
+        // Only accepted along with `pcie_hotplug_ports`, which is rejected below.
+        hotplug_async_drives: _,
         mem_backend,
         #[cfg(feature = "gdb")]
         gdb_socket_path,
@@ -490,6 +492,8 @@ pub fn build_and_boot_enclave(
         // Owned by the EnclaveVm so they are stopped + joined on its drop.
         enclave_vm.set_accounting_threads(threads);
     }
+
+    device_manager.async_io_allowed = seccomp_filters.allows_async_io(seccomp_features);
 
     let vmm = Vmm {
         instance_info: instance_info.clone(),

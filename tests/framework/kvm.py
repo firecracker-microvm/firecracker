@@ -73,6 +73,7 @@ def kvm_basic_config(
     cpu_template=None,
     enable_entropy_device=False,
     pcie_hotplug_ports: int = None,
+    hotplug_async_drives: bool = None,
     mem_backend: str = None,
 ):
     """Shortcut for quickly configuring a microVM.
@@ -102,6 +103,7 @@ def kvm_basic_config(
         track_dirty_pages=track_dirty_pages,
         huge_pages=huge_pages,
         pcie_hotplug_ports=pcie_hotplug_ports,
+        hotplug_async_drives=hotplug_async_drives,
         mem_backend=mem_backend_config,
     )
     vm.huge_pages = huge_pages

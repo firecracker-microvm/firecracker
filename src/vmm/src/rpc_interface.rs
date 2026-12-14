@@ -235,6 +235,8 @@ pub enum VmmActionError {
     DeviceNotRemovable(String),
     /// PCI is not enabled
     PciNotEnabled,
+    /// Hot-plugging drives that use the Async io engine requires `hotplug_async_drives`
+    AsyncDriveHotplugNotEnabled,
     /// PCI manager error: {0}
     PciManager(#[from] PciManagerError),
     /// Enclave device error: {0}
@@ -1485,6 +1487,7 @@ mod tests {
                 pmem_overrides: vec![],
                 clock_realtime: false,
                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+                hotplug_async_drives: false,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetEntropyDevice(

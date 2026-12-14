@@ -190,8 +190,8 @@ impl VmResources {
     ///
     /// With the API running and root ports reserved for hot-plugging, a device of any hot-pluggable
     /// type can be added after boot, so the rules of all those device types are kept. The io_uring
-    /// rules of the Async io engine are not: only a microVM configured with a drive that uses it
-    /// keeps them.
+    /// rules that hot-plugged drives using the Async io engine need are kept only when the machine
+    /// configuration allows such drives.
     fn needs_seccomp_feature(&self, feature: SeccompFeature) -> bool {
         // The gdb stub pauses the vCPUs, which issues the same ioctls as pausing through the API.
         #[cfg(feature = "gdb")]
@@ -200,13 +200,14 @@ impl VmResources {
         let gdb = false;
         // Only the PCI transport has the root ports that `pcie_hotplug_ports` reserves.
         let hotplug = self.api_enabled && self.machine_config.pcie_hotplug_ports > 0;
+        let hotplug_async = hotplug && self.machine_config.hotplug_async_drives;
 
         match feature {
             SeccompFeature::Api => self.api_enabled || gdb,
             SeccompFeature::Pci => self.pci_enabled,
             SeccompFeature::Hotplug => hotplug,
             SeccompFeature::Block => hotplug || !self.block.devices.is_empty(),
-            SeccompFeature::AsyncIo => self.has_async_drive(),
+            SeccompFeature::AsyncIo => hotplug_async || self.has_async_drive(),
             SeccompFeature::Net => hotplug || self.net_builder.iter().next().is_some(),
             SeccompFeature::Vsock => self.vsock.get().is_some(),
             SeccompFeature::Pmem => hotplug || !self.pmem.configs.is_empty(),
@@ -459,6 +460,9 @@ impl VmResources {
 
         if updated.pcie_hotplug_ports > 0 && !self.pci_enabled {
             return Err(MachineConfigError::PcieHotplugPortsRequirePci);
+        }
+        if updated.hotplug_async_drives && updated.pcie_hotplug_ports == 0 {
+            return Err(MachineConfigError::HotplugAsyncDrivesRequirePorts);
         }
 
         for config in self.block.configs() {
@@ -1881,6 +1885,7 @@ mod tests {
             track_dirty_pages: Some(false),
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
+            hotplug_async_drives: Some(false),
             mem_backend: Some(None),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
@@ -2285,6 +2290,20 @@ mod tests {
             vm_resources.machine_config.pcie_hotplug_ports = pcie_hotplug_ports;
             assert_eq!(vm_resources.derived_seccomp_features(), expected);
         }
+
+        // Drives using the Async io engine may only show up if the machine configuration allows
+        // them.
+        let mut vm_resources = VmResources {
+            api_enabled: true,
+            pci_enabled: true,
+            ..Default::default()
+        };
+        vm_resources.machine_config.pcie_hotplug_ports = 1;
+        vm_resources.machine_config.hotplug_async_drives = true;
+        assert_eq!(
+            vm_resources.derived_seccomp_features(),
+            SeccompFeatures::API | SeccompFeatures::PCI | hotplug | SeccompFeatures::ASYNC_IO
+        );
 
         // Devices configured for the MMIO transport.
         let mut vm_resources = default_vm_resources();

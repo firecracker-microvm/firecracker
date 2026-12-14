@@ -381,6 +381,7 @@ pub fn build_microvm_for_boot(
     )?;
 
     let seccomp_features = vm_resources.enabled_seccomp_features();
+    device_manager.async_io_allowed = seccomp_filters.allows_async_io(seccomp_features);
 
     let vmm = Vmm {
         instance_info: instance_info.clone(),
@@ -641,12 +642,12 @@ pub fn build_microvm_from_snapshot(
         blk_worker_filter: seccomp_filters.blk_worker(),
         pmem_devices,
     };
-    #[allow(unused_mut)]
     let mut device_manager =
         DeviceManager::restore(device_ctor_args, &microvm_state.device_states)?;
 
     // The restored devices have been added to `vm_resources` by now.
     let seccomp_features = vm_resources.enabled_seccomp_features();
+    device_manager.async_io_allowed = seccomp_filters.allows_async_io(seccomp_features);
 
     let vmm = Vmm {
         instance_info: instance_info.clone(),

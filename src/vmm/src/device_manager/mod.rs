@@ -60,7 +60,7 @@ use crate::snapshot::Persist;
 use crate::utils::{open_file_nonblock, set_stdout_nonblocking};
 use crate::vmm_config::HotplugDeviceConfig;
 use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
-use crate::vmm_config::drive::{BlockDeviceConfig, DriveError};
+use crate::vmm_config::drive::{BlockDeviceConfig, DriveError, FileEngineType};
 use crate::vmm_config::mmds::MmdsConfigError;
 use crate::vmm_config::net::{NetBuilder, NetworkInterfaceConfig, NetworkInterfaceError};
 use crate::vmm_config::pmem::{PmemConfig, PmemConfigError};
@@ -142,6 +142,11 @@ pub struct DeviceManager {
     pub virtio_devices: VirtioDevices,
     /// Seccomp filter installed on block worker threads
     pub blk_worker_filter: Option<Arc<BpfProgram>>,
+    /// Whether a drive that uses the Async io engine can be hot-plugged: the seccomp filters have
+    /// to allow the io_uring it needs, as they also do with `--no-seccomp` and when they are
+    /// custom ones that do not tag their io_uring rules. It is for the builder to say, once it
+    /// knows the seccomp features of the microVM. No such drive is accepted before that.
+    pub async_io_allowed: bool,
 }
 
 fn device_passthrough_incompatibility_error(dev_type: VirtioDeviceType) -> Option<ResourcesError> {
@@ -267,6 +272,7 @@ impl DeviceManager {
             acpi_devices: ACPIDeviceManager::default(),
             virtio_devices: Self::create_virtio_devices(pci_enabled, vm, pcie_hotplug_ports)?,
             blk_worker_filter,
+            async_io_allowed: false,
         })
     }
 
@@ -645,6 +651,9 @@ impl DeviceManager {
     ) -> Result<Arc<Mutex<dyn VirtioDevice>>, VmmActionError> {
         if config.is_root_device {
             return Err(DriveError::RootBlockDeviceAlreadyAdded.into());
+        }
+        if !self.async_io_allowed && config.file_engine_type == Some(FileEngineType::Async) {
+            return Err(VmmActionError::AsyncDriveHotplugNotEnabled);
         }
 
         let mut block = Block::new(config).map_err(DriveError::CreateBlockDevice)?;
@@ -1057,6 +1066,7 @@ impl<'a> Persist<'a> for DeviceManager {
             acpi_devices,
             virtio_devices,
             blk_worker_filter: constructor_args.blk_worker_filter,
+            async_io_allowed: false,
         })
     }
 }
@@ -1108,6 +1118,7 @@ pub(crate) mod tests {
             acpi_devices,
             virtio_devices,
             blk_worker_filter: None,
+            async_io_allowed: false,
         }
     }
 

@@ -35,6 +35,14 @@ pub type BpfProgramRef<'a> = &'a [BpfInstruction];
 pub struct SeccompFilter(Vec<BpfPart>);
 
 impl SeccompFilter {
+    /// Whether the program composed for `enabled` features leaves out rules that also enabling
+    /// `features` would add.
+    pub fn leaves_out(&self, features: SeccompFeatures, enabled: SeccompFeatures) -> bool {
+        self.0
+            .iter()
+            .any(|part| part.features.intersects(features) && !part.features.intersects(enabled))
+    }
+
     /// Assemble the program for a microVM with `enabled` features: the parts without features
     /// and the ones with at least one enabled feature, in order.
     pub fn compose(&self, enabled: SeccompFeatures) -> BpfProgram {
@@ -245,6 +253,14 @@ impl ThreadFilters {
     pub fn blk_worker(&self) -> Option<Arc<BpfProgram>> {
         let filter = self.blk_worker.as_ref()?;
         Some(Arc::new(filter.compose(SeccompFeatures::all())))
+    }
+
+    /// Whether the programs composed with `features` for the threads that run devices allow what
+    /// drives using the Async io engine need: neither leaves out its `async-io` rules.
+    pub fn allows_async_io(&self, features: SeccompFeatures) -> bool {
+        [&self.vmm, &self.vcpu]
+            .into_iter()
+            .all(|filter| !filter.leaves_out(SeccompFeatures::ASYNC_IO, features))
     }
 }
 

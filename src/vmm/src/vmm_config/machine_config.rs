@@ -42,6 +42,8 @@ pub enum MachineConfigError {
     PcieHotplugPortsRequirePci,
     /// Only the `SharedMemfd` backend type is valid for `mem_backend` in the machine configuration.
     InvalidMemBackend,
+    /// Hot-plugging drives that use the Async io engine requires `pcie_hotplug_ports`.
+    HotplugAsyncDrivesRequirePorts,
 }
 
 /// Describes the possible (huge)page configurations for a microVM's memory.
@@ -144,6 +146,9 @@ pub struct MachineConfig {
     /// Number of PCIe root ports to create.
     #[serde(default)]
     pub pcie_hotplug_ports: u8,
+    /// Allows hot-plugging drives that use the Async io engine.
+    #[serde(default)]
+    pub hotplug_async_drives: bool,
     /// Memory backend to share guest memory with at boot. Only `SharedMemfd` is accepted here:
     /// guest memory is then backed by a single memfd, handed to the process listening on
     /// `backend_path` before the microVM starts.
@@ -195,6 +200,7 @@ impl Default for MachineConfig {
             track_dirty_pages: false,
             huge_pages: HugePageConfig::None,
             pcie_hotplug_ports: 0,
+            hotplug_async_drives: false,
             mem_backend: None,
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
@@ -232,6 +238,9 @@ pub struct MachineConfigUpdate {
     /// Number of PCIe root ports to create.
     #[serde(default)]
     pub pcie_hotplug_ports: Option<u8>,
+    /// Allows hot-plugging drives that use the Async io engine.
+    #[serde(default)]
+    pub hotplug_async_drives: Option<bool>,
     /// Memory backend to share guest memory with at boot. `None` leaves the current value;
     /// `Some(None)` removes the backend: a `PUT` without the field, or a `PATCH` with
     /// `"mem_backend": null`.
@@ -272,6 +281,7 @@ impl From<MachineConfig> for MachineConfigUpdate {
             track_dirty_pages: Some(cfg.track_dirty_pages),
             huge_pages: Some(cfg.huge_pages),
             pcie_hotplug_ports: Some(cfg.pcie_hotplug_ports),
+            hotplug_async_drives: Some(cfg.hotplug_async_drives),
             mem_backend: Some(cfg.mem_backend),
             #[cfg(feature = "gdb")]
             gdb_socket_path: cfg.gdb_socket_path,
@@ -359,6 +369,9 @@ impl MachineConfig {
             track_dirty_pages: update.track_dirty_pages.unwrap_or(self.track_dirty_pages),
             huge_pages: page_config,
             pcie_hotplug_ports,
+            hotplug_async_drives: update
+                .hotplug_async_drives
+                .unwrap_or(self.hotplug_async_drives),
             mem_backend,
             #[cfg(feature = "gdb")]
             gdb_socket_path: update.gdb_socket_path.clone(),
