@@ -21,7 +21,7 @@ use crate::logger::{LoggerConfig, info, warn, *};
 use crate::mmds::data_store::{self, Mmds, MmdsDatastoreError};
 use crate::persist::{CreateSnapshotError, RestoreFromSnapshotError, VmInfo};
 use crate::resources::VmmConfig;
-use crate::seccomp::BpfThreadMap;
+use crate::seccomp::ThreadFilters;
 use crate::vmm_config::balloon::{
     BalloonConfigError, BalloonDeviceConfig, BalloonStats, BalloonUpdateConfig,
     BalloonUpdateStatsConfig,
@@ -308,7 +308,7 @@ fn mmds_put_data(
 
 /// Enables pre-boot setup and instantiation of a Firecracker VMM.
 pub struct PrebootApiController<'a> {
-    seccomp_filters: &'a BpfThreadMap,
+    seccomp_filters: &'a ThreadFilters,
     instance_info: InstanceInfo,
     vm_resources: &'a mut VmResources,
     event_manager: &'a mut EventManager,
@@ -369,7 +369,7 @@ pub enum BuildMicrovmFromRequestsError {
 impl<'a> PrebootApiController<'a> {
     /// Constructor for the PrebootApiController.
     pub fn new(
-        seccomp_filters: &'a BpfThreadMap,
+        seccomp_filters: &'a ThreadFilters,
         instance_info: InstanceInfo,
         vm_resources: &'a mut VmResources,
         event_manager: &'a mut EventManager,
@@ -390,7 +390,7 @@ impl<'a> PrebootApiController<'a> {
     /// Returns a populated `VmResources` object and a running `Vmm` object.
     #[allow(clippy::too_many_arguments)]
     pub fn build_microvm_from_requests(
-        seccomp_filters: &BpfThreadMap,
+        seccomp_filters: &ThreadFilters,
         event_manager: &mut EventManager,
         instance_info: InstanceInfo,
         from_api: &std::sync::mpsc::Receiver<ApiRequest>,
@@ -1160,7 +1160,7 @@ mod tests {
     use crate::HTTP_MAX_PAYLOAD_SIZE;
     use crate::builder::tests::default_vmm;
     use crate::mmds::data_store::MmdsVersion;
-    use crate::seccomp::BpfThreadMap;
+    use crate::seccomp::{ThreadFilters, get_empty_filters};
     use crate::vmm_config::snapshot::{
         MemBackendConfig, MemBackendType, SnapshotLoadHugePageConfig,
     };
@@ -1168,7 +1168,7 @@ mod tests {
     fn default_preboot<'a>(
         vm_resources: &'a mut VmResources,
         event_manager: &'a mut EventManager,
-        seccomp_filters: &'a BpfThreadMap,
+        seccomp_filters: &'a ThreadFilters,
     ) -> PrebootApiController<'a> {
         let instance_info = InstanceInfo::default();
         PrebootApiController::new(seccomp_filters, instance_info, vm_resources, event_manager)
@@ -1177,7 +1177,7 @@ mod tests {
     fn preboot_request(request: VmmAction) -> Result<VmmData, VmmActionError> {
         let mut vm_resources = VmResources::default();
         let mut evmgr = EventManager::new().unwrap();
-        let seccomp_filters = BpfThreadMap::new();
+        let seccomp_filters = get_empty_filters();
         let mut preboot = default_preboot(&mut vm_resources, &mut evmgr, &seccomp_filters);
         preboot.handle_preboot_request(request)
     }
@@ -1192,7 +1192,7 @@ mod tests {
             ..Default::default()
         };
         let mut evmgr = EventManager::new().unwrap();
-        let seccomp_filters = BpfThreadMap::new();
+        let seccomp_filters = get_empty_filters();
         let mut preboot = default_preboot(&mut vm_resources, &mut evmgr, &seccomp_filters);
         preboot.handle_preboot_request(request)
     }

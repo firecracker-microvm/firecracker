@@ -25,6 +25,94 @@ pub type BpfProgramRef<'a> = &'a [BpfInstruction];
 /// Type that associates a thread category to a BPF program.
 pub type BpfThreadMap = HashMap<String, Arc<BpfProgram>>;
 
+/// The thread categories that every filter file has a seccomp filter for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeccompThread {
+    /// MicroVM monitor thread.
+    Vmm,
+    /// API server thread.
+    Api,
+    /// Guest vCPU thread.
+    Vcpu,
+}
+
+impl SeccompThread {
+    /// Category name in a filter file.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Vmm => "vmm",
+            Self::Api => "api",
+            Self::Vcpu => "vcpu",
+        }
+    }
+}
+
+/// Category of the block device worker threads. Only drives that set `num_queues` have worker
+/// threads, so a filter file may leave it out.
+const BLK_WORKER: &str = "blk_worker";
+
+/// Ways in which the thread categories of a filter file are not the ones Firecracker has.
+#[derive(Debug, PartialEq, Eq, thiserror::Error, displaydoc::Display)]
+pub enum ThreadCategoryError {
+    /// Invalid thread categories: {0}
+    Invalid(String),
+    /// Missing thread category: {0}
+    Missing(&'static str),
+}
+
+/// The seccomp filters of Firecracker's threads, one per thread category.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ThreadFilters {
+    vmm: Arc<BpfProgram>,
+    api: Arc<BpfProgram>,
+    vcpu: Arc<BpfProgram>,
+    blk_worker: Option<Arc<BpfProgram>>,
+}
+
+impl ThreadFilters {
+    /// The filter of `thread`.
+    pub fn filter(&self, thread: SeccompThread) -> &Arc<BpfProgram> {
+        match thread {
+            SeccompThread::Vmm => &self.vmm,
+            SeccompThread::Api => &self.api,
+            SeccompThread::Vcpu => &self.vcpu,
+        }
+    }
+
+    /// The filter of the block device worker threads, when the filter file has one.
+    pub fn blk_worker(&self) -> Option<Arc<BpfProgram>> {
+        self.blk_worker.clone()
+    }
+}
+
+impl TryFrom<BpfThreadMap> for ThreadFilters {
+    type Error = ThreadCategoryError;
+
+    fn try_from(mut map: BpfThreadMap) -> Result<Self, Self::Error> {
+        let vmm = map.remove(SeccompThread::Vmm.name());
+        let api = map.remove(SeccompThread::Api.name());
+        let vcpu = map.remove(SeccompThread::Vcpu.name());
+        let blk_worker = map.remove(BLK_WORKER);
+
+        // What is left goes by a name that no thread of Firecracker has.
+        if !map.is_empty() {
+            let mut names: Vec<String> = map.into_keys().collect();
+            names.sort_unstable();
+            return Err(ThreadCategoryError::Invalid(names.join(",")));
+        }
+
+        let mandatory = |filter: Option<Arc<BpfProgram>>, thread: SeccompThread| {
+            filter.ok_or_else(|| ThreadCategoryError::Missing(thread.name()))
+        };
+        Ok(Self {
+            vmm: mandatory(vmm, SeccompThread::Vmm)?,
+            api: mandatory(api, SeccompThread::Api)?,
+            vcpu: mandatory(vcpu, SeccompThread::Vcpu)?,
+            blk_worker,
+        })
+    }
+}
+
 /// Binary filter deserialization errors.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum DeserializationError {
@@ -37,13 +125,13 @@ pub enum DeserializationError {
 }
 
 /// Retrieve empty seccomp filters.
-pub fn get_empty_filters() -> BpfThreadMap {
-    let mut map = BpfThreadMap::new();
-    map.insert("vmm".to_string(), Arc::new(vec![]));
-    map.insert("api".to_string(), Arc::new(vec![]));
-    map.insert("vcpu".to_string(), Arc::new(vec![]));
-    map.insert("blk_worker".to_string(), Arc::new(vec![]));
-    map
+pub fn get_empty_filters() -> ThreadFilters {
+    ThreadFilters {
+        vmm: Arc::default(),
+        api: Arc::default(),
+        vcpu: Arc::default(),
+        blk_worker: Some(Arc::default()),
+    }
 }
 
 /// Deserialize binary with bpf filters
@@ -168,6 +256,55 @@ mod tests {
         // Create a large buffer that when serialized will exceed DESERIALIZATION_BYTES_LIMIT
         let large_data = vec![0u8; DESERIALIZATION_BYTES_LIMIT + 1000];
         deserialize_binary(&large_data[..]).unwrap_err();
+    }
+
+    #[test]
+    fn test_thread_filters() {
+        let map = |categories: &[(&str, BpfInstruction)]| -> BpfThreadMap {
+            categories
+                .iter()
+                .map(|&(name, instruction)| (name.to_string(), Arc::new(vec![instruction])))
+                .collect()
+        };
+
+        // Each thread gets the filter of its own category.
+        let filters = ThreadFilters::try_from(map(&[
+            ("vcpu", 1),
+            ("vmm", 2),
+            ("api", 3),
+            ("blk_worker", 4),
+        ]))
+        .unwrap();
+        assert_eq!(**filters.filter(SeccompThread::Vcpu), [1]);
+        assert_eq!(**filters.filter(SeccompThread::Vmm), [2]);
+        assert_eq!(**filters.filter(SeccompThread::Api), [3]);
+        assert_eq!(filters.blk_worker(), Some(Arc::new(vec![4])));
+
+        // The block workers' category is optional.
+        let filters = ThreadFilters::try_from(map(&[("vcpu", 1), ("vmm", 2), ("api", 3)])).unwrap();
+        assert_eq!(filters.blk_worker(), None);
+
+        // Invalid categories are reported ahead of a missing one.
+        assert_eq!(
+            ThreadFilters::try_from(map(&[
+                ("vcpu", 1),
+                ("vmm", 2),
+                ("thread2", 3),
+                ("thread1", 4)
+            ])),
+            Err(ThreadCategoryError::Invalid("thread1,thread2".to_string()))
+        );
+        assert_eq!(
+            ThreadFilters::try_from(map(&[("vcpu", 1), ("vmm", 2)])),
+            Err(ThreadCategoryError::Missing("api"))
+        );
+
+        // Without seccomp, every thread has a filter that installs nothing.
+        let filters = get_empty_filters();
+        for thread in [SeccompThread::Vmm, SeccompThread::Api, SeccompThread::Vcpu] {
+            assert!(filters.filter(thread).is_empty());
+        }
+        assert_eq!(filters.blk_worker(), Some(Arc::default()));
     }
 
     #[test]

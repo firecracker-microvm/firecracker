@@ -47,7 +47,7 @@ use crate::logger::warn;
 use crate::mem_backend::Handshake;
 use crate::persist::{MicrovmState, MicrovmStateError};
 use crate::resources::{ResourcesError, VmResources};
-use crate::seccomp::BpfThreadMap;
+use crate::seccomp::{SeccompThread, ThreadFilters};
 use crate::snapshot::Persist;
 use crate::utils::{u32_mib_to_bytes, u64_to_usize};
 use crate::vmm_config::boot_source::{
@@ -120,8 +120,6 @@ pub enum StartMicrovmError {
     MissingKernelConfig,
     /// Cannot start microvm without guest mem_size config.
     MissingMemSizeConfig,
-    /// No seccomp filter for thread category: {0}
-    MissingSeccompFilters(String),
     /// The net device configuration is missing the tap device.
     NetDeviceNotConfigured,
     /// Cannot open the block device backing file: {0}
@@ -178,7 +176,7 @@ pub fn build_microvm_for_boot(
     instance_info: &InstanceInfo,
     vm_resources: &super::resources::VmResources,
     event_manager: &mut EventManager,
-    seccomp_filters: &BpfThreadMap,
+    seccomp_filters: &ThreadFilters,
 ) -> Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
     // Timestamp for measuring microVM boot duration.
     let request_ts = TimestampUs::default();
@@ -257,7 +255,7 @@ pub fn build_microvm_for_boot(
         vm_resources.serial_rate_limiter(),
         vm_resources.pci_enabled,
         vm_resources.machine_config.pcie_hotplug_ports,
-        seccomp_filters.get("blk_worker").cloned(),
+        seccomp_filters.blk_worker(),
     )?;
 
     let guest_memory = kvm_vm.guest_memory();
@@ -400,13 +398,7 @@ pub fn build_microvm_for_boot(
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
     kvm_vm
-        .start_vcpus(
-            vcpus,
-            seccomp_filters
-                .get("vcpu")
-                .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vcpu".to_string()))?
-                .clone(),
-        )
+        .start_vcpus(vcpus, seccomp_filters.filter(SeccompThread::Vcpu).clone())
         .map_err(VmmError::VcpuStart)?;
     vmm.lock().unwrap().instance_info.state = VmState::Paused;
 
@@ -456,7 +448,7 @@ pub fn build_and_boot_microvm(
     instance_info: &InstanceInfo,
     vm_resources: &super::resources::VmResources,
     event_manager: &mut EventManager,
-    seccomp_filters: &BpfThreadMap,
+    seccomp_filters: &ThreadFilters,
 ) -> Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
     debug!("event_start: build microvm for boot");
     let vmm = build_microvm_for_boot(instance_info, vm_resources, event_manager, seccomp_filters)?;
@@ -494,8 +486,6 @@ pub enum BuildMicrovmFromSnapshotError {
     VmUpdateConfig(#[from] MachineConfigError),
     /// Failed to restore MMIO device: {0}
     RestoreMmioDevice(#[from] MicrovmStateError),
-    /// Failed to start vCPUs as no vCPU seccomp filter found.
-    MissingVcpuSeccompFilters,
     /// Failed to start vCPUs: {0}
     StartVcpus(#[from] crate::StartVcpusError),
     /// Failed to restore vCPUs: {0}
@@ -552,7 +542,7 @@ pub fn build_microvm_from_snapshot(
     microvm_state: MicrovmState,
     guest_memory: Vec<GuestRegionMmap>,
     uffd: Option<Uffd>,
-    seccomp_filters: &BpfThreadMap,
+    seccomp_filters: &ThreadFilters,
     vm_resources: &mut VmResources,
     clock_realtime: bool,
 ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
@@ -641,7 +631,7 @@ pub fn build_microvm_from_snapshot(
         vm_resources,
         instance_id: &instance_info.id,
         vcpus_exit_evt: kvm_vm.vcpus_exit_evt(),
-        blk_worker_filter: seccomp_filters.get("blk_worker").cloned(),
+        blk_worker_filter: seccomp_filters.blk_worker(),
         pmem_devices,
     };
     #[allow(unused_mut)]
@@ -659,13 +649,7 @@ pub fn build_microvm_from_snapshot(
     };
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
-    kvm_vm.start_vcpus(
-        vcpus,
-        seccomp_filters
-            .get("vcpu")
-            .ok_or(BuildMicrovmFromSnapshotError::MissingVcpuSeccompFilters)?
-            .clone(),
-    )?;
+    kvm_vm.start_vcpus(vcpus, seccomp_filters.filter(SeccompThread::Vcpu).clone())?;
 
     let vmm = Arc::new(Mutex::new(vmm));
     vmm.lock().unwrap().instance_info.state = VmState::Paused;

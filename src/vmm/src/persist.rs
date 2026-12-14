@@ -31,7 +31,7 @@ use crate::devices::virtio::block::persist::BlockState;
 use crate::logger::{info, warn};
 use crate::mem_backend::{Handshake, HandshakeError};
 use crate::resources::VmResources;
-use crate::seccomp::BpfThreadMap;
+use crate::seccomp::ThreadFilters;
 use crate::snapshot::Snapshot;
 use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
@@ -398,7 +398,7 @@ pub enum RestoreFromSnapshotGuestMemoryError {
 pub fn restore_from_snapshot(
     instance_info: &InstanceInfo,
     event_manager: &mut EventManager,
-    seccomp_filters: &BpfThreadMap,
+    seccomp_filters: &ThreadFilters,
     params: &LoadSnapshotParams,
     vm_resources: &mut VmResources,
 ) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {

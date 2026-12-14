@@ -695,7 +695,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::RECV_TIMEOUT_SEC;
     use crate::arch::{BootProtocol, EntryPoint};
-    use crate::seccomp::get_empty_filters;
+    use crate::seccomp::{SeccompThread, get_empty_filters};
     use crate::utils::mib_to_bytes;
     use crate::utils::signal::validate_signal_num;
     use crate::vstate::bus::BusDevice;
@@ -941,12 +941,12 @@ pub(crate) mod tests {
             )
             .expect("failed to configure vcpu");
 
-        let mut seccomp_filters = get_empty_filters();
+        let seccomp_filters = get_empty_filters();
         let barrier = Arc::new(Barrier::new(2));
         let vcpu_handle = vcpu
             .start_threaded(
                 &vm,
-                seccomp_filters.remove("vcpu").unwrap(),
+                seccomp_filters.filter(SeccompThread::Vcpu).clone(),
                 barrier.clone(),
             )
             .expect("failed to start vcpu");

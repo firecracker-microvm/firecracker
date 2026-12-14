@@ -35,7 +35,7 @@ use vmm::logger::{
 };
 use vmm::persist::SNAPSHOT_VERSION;
 use vmm::resources::VmResources;
-use vmm::seccomp::BpfThreadMap;
+use vmm::seccomp::{SeccompThread, ThreadFilters};
 use vmm::signal_handler::register_signal_handlers;
 use vmm::snapshot::{SnapshotError, get_format_version};
 use vmm::vmm_config::instance_info::{InstanceInfo, VmState};
@@ -377,7 +377,7 @@ fn main_exec() -> Result<(), MainError> {
         init_metrics(metrics_config).map_err(MainError::MetricsInitialization)?;
     }
 
-    let mut seccomp_filters: BpfThreadMap = SeccompConfig::from_args(
+    let seccomp_filters: ThreadFilters = SeccompConfig::from_args(
         arguments.flag_present("no-seccomp"),
         arguments.single_value("seccomp-filter"),
     )
@@ -443,7 +443,7 @@ fn main_exec() -> Result<(), MainError> {
             ProcessTimeReporter::new(start_time_us, start_time_cpu_us, parent_cpu_time_us);
 
         api_server_adapter::run_with_api(
-            &mut seccomp_filters,
+            &seccomp_filters,
             vmm_config_json,
             bind_path,
             instance_info,
@@ -456,10 +456,6 @@ fn main_exec() -> Result<(), MainError> {
         )
         .map_err(MainError::RunWithApi)
     } else {
-        let seccomp_filters: BpfThreadMap = seccomp_filters
-            .into_iter()
-            .filter(|(k, _)| k != "api")
-            .collect();
         run_without_api(
             &seccomp_filters,
             vmm_config_json,
@@ -585,7 +581,7 @@ pub enum BuildFromJsonError {
 // Configure and start a microVM as described by the command-line JSON.
 #[allow(clippy::too_many_arguments)]
 fn build_microvm_from_json(
-    seccomp_filters: &BpfThreadMap,
+    seccomp_filters: &ThreadFilters,
     event_manager: &mut EventManager,
     config_json: String,
     instance_info: InstanceInfo,
@@ -635,14 +631,12 @@ enum RunWithoutApiError {
     Shutdown(FcExitCode),
     /// Failed to build MicroVM from Json: {0}
     BuildMicroVMFromJson(BuildFromJsonError),
-    /// Missing vmm seccomp filter
-    MissingSeccompFilter,
     /// Failed to install vmm seccomp filter: {0}
     SeccompFilter(vmm::seccomp::InstallationError),
 }
 
 fn run_without_api(
-    seccomp_filters: &BpfThreadMap,
+    seccomp_filters: &ThreadFilters,
     config_json: Option<String>,
     instance_info: InstanceInfo,
     bool_timer_enabled: bool,
@@ -671,12 +665,8 @@ fn run_without_api(
     .map_err(RunWithoutApiError::BuildMicroVMFromJson)?;
 
     // INVARIANT: seccomp must be applied before entering the event loop.
-    vmm::seccomp::apply_filter(
-        seccomp_filters
-            .get("vmm")
-            .ok_or(RunWithoutApiError::MissingSeccompFilter)?,
-    )
-    .map_err(RunWithoutApiError::SeccompFilter)?;
+    vmm::seccomp::apply_filter(seccomp_filters.filter(SeccompThread::Vmm))
+        .map_err(RunWithoutApiError::SeccompFilter)?;
 
     // Start the metrics.
     firecracker_metrics

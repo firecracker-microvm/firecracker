@@ -22,7 +22,7 @@ use crate::nitro_enclave::ne_ioctl;
 use crate::nitro_enclave::ne_ioctl::NitroEnclavesDevFd;
 use crate::nitro_enclave::serial_console::ConsoleReader;
 use crate::resources::VmResources;
-use crate::seccomp::BpfThreadMap;
+use crate::seccomp::{SeccompThread, ThreadFilters};
 use crate::utils::mib_to_bytes;
 use crate::vmm_config::boot_source::{
     BootConfig, DEFAULT_ENCLAVE_KERNEL_CMDLINE, append_root_device_cmdline, build_cmdline,
@@ -104,8 +104,6 @@ pub enum EnclaveBuilderError {
     AttachVsock(AttachDeviceError),
     /// Failed to start CPU-accounting threads: {0}
     Accounting(#[from] crate::nitro_enclave::cpu_accounting::AccountingError),
-    /// Required "vcpu" seccomp filter not found
-    MissingSeccompFilters,
     /// Invalid numa_nodes config: {0}
     NumaValidationError(String),
     /// A Nitro Enclave does not support a {0} device
@@ -256,7 +254,7 @@ pub fn build_and_boot_enclave(
     vm_resources: &VmResources,
     enclave_config: &EnclaveConfig,
     event_manager: &mut EventManager,
-    seccomp_filters: &BpfThreadMap,
+    seccomp_filters: &ThreadFilters,
 ) -> Result<Arc<Mutex<Vmm>>, EnclaveBuilderError> {
     debug!("event_start: build microvm for boot");
     let boot_config = vm_resources
@@ -421,7 +419,7 @@ pub fn build_and_boot_enclave(
     // Device attachment must happen before the VM is started.
     let mut device_manager = DeviceManager {
         virtio_devices: VirtioDevices::Enclave(NeDevices::default()),
-        blk_worker_filter: seccomp_filters.get("blk_worker").cloned(),
+        blk_worker_filter: seccomp_filters.blk_worker(),
         ..Default::default()
     };
     attach_enclave_devices(
@@ -477,10 +475,7 @@ pub fn build_and_boot_enclave(
     // Failures are fatal: the threads' handshake reports per-vCPU binding
     // errors and `?` aborts the launch.
     if enclave_config.cpu_accounting {
-        let vcpu_filter = seccomp_filters
-            .get("vcpu")
-            .ok_or(EnclaveBuilderError::MissingSeccompFilters)?
-            .clone();
+        let vcpu_filter = seccomp_filters.filter(SeccompThread::Vcpu).clone();
         let threads =
             AccountingThreads::spawn(enclave_vm.enclave_fd(), vcpu_count as u32, vcpu_filter)?;
         info!("Spawned {vcpu_count} CPU-accounting threads");
