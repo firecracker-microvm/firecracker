@@ -9,6 +9,8 @@
 //! returns the default action. Since every part does its own arch check, any subset of the
 //! parts can be concatenated in any order.
 
+use utils::seccomp::SeccompFeatures;
+use utils::seccomp::bpf::BpfPart;
 pub use utils::seccomp::bpf::{BPF_JMP_JA, BPF_MAX_LEN, BPF_RET_A, BPF_RET_K, SockFilter};
 
 /// BPF composition errors.
@@ -56,6 +58,69 @@ pub fn redirect_default_returns(
 /// `ret #default_action`: the end of the composed program.
 pub fn epilogue(default_action: u32) -> SockFilter {
     SockFilter::stmt(BPF_RET_K, default_action)
+}
+
+/// A compiled filter, before it is flattened into the parts the filter file stores.
+pub(crate) enum BpfFilter {
+    /// The libseccomp program of a filter without feature-tagged rules.
+    Complete(Vec<SockFilter>),
+    /// The parts of a filter with feature-tagged rules, which fall through to one another.
+    Composed {
+        base: Vec<SockFilter>,
+        fragments: Vec<BpfPart>,
+        epilogue: SockFilter,
+    },
+}
+
+impl BpfFilter {
+    /// Chain the libseccomp programs of the untagged rules (`base`) and of the tagged rules
+    /// (`fragments`) of a filter. All of them together must fit in one program.
+    pub(crate) fn new(
+        mut base: Vec<SockFilter>,
+        mut fragments: Vec<BpfPart>,
+        default_action: u32,
+    ) -> Result<Self, BpfError> {
+        // The epilogue is only there to end the fragments.
+        let len = base.len()
+            + fragments.iter().map(|part| part.code.len()).sum::<usize>()
+            + usize::from(!fragments.is_empty());
+        if len > BPF_MAX_LEN {
+            return Err(BpfError::TooLong(len));
+        }
+        if fragments.is_empty() {
+            return Ok(Self::Complete(base));
+        }
+        redirect_default_returns(&mut base, default_action)?;
+        for fragment in &mut fragments {
+            redirect_default_returns(&mut fragment.code, default_action)?;
+        }
+        Ok(Self::Composed {
+            base,
+            fragments,
+            epilogue: epilogue(default_action),
+        })
+    }
+
+    pub(crate) fn into_parts(self) -> Vec<BpfPart> {
+        let untagged = |code| BpfPart {
+            features: SeccompFeatures::empty(),
+            code,
+        };
+        match self {
+            Self::Complete(program) => vec![untagged(program)],
+            Self::Composed {
+                base,
+                fragments,
+                epilogue,
+            } => {
+                let mut parts = Vec::with_capacity(fragments.len() + 2);
+                parts.push(untagged(base));
+                parts.extend(fragments);
+                parts.push(untagged(vec![epilogue]));
+                parts
+            }
+        }
+    }
 }
 
 #[cfg(test)]

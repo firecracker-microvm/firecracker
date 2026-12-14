@@ -6,6 +6,9 @@ use std::ffi::CString;
 use std::str::FromStr;
 
 use serde::*;
+use utils::seccomp::SeccompFeature;
+pub use utils::seccomp::SeccompFeatures;
+pub use utils::seccomp::bpf::{BpfMap, BpfPart, SockFilter, compose};
 
 // use libseccomp::{ScmpAction, ScmpArch, ScmpCompareOp};
 use crate::bindings::*;
@@ -171,13 +174,37 @@ impl SeccompAction {
 /// If all conditions match then rule gets matched.
 /// The action of the first rule that matches will be applied to the calling process.
 /// If no rule matches the default action is applied.
+///
+/// A rule can be tagged with the features of the microVM it is needed for, as in
+/// `"features": ["pmem", "memory-hotplug"]`. Tagged rules are compiled into separate BPF
+/// fragments, which Firecracker only installs when one of the features is in use; untagged rules
+/// are always installed. Unknown keys are rejected, so that a misspelled tag key cannot silently
+/// turn a tagged rule into an always installed one.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyscallRule {
     pub syscall: CString,
     pub args: Option<Vec<SeccompCondition>>,
+    #[serde(default, deserialize_with = "deserialize_features")]
+    pub features: SeccompFeatures,
     /// Free-form documentation of the rule, ignored by the compiler.
     pub comment: Option<String>,
+}
+
+/// Read the names of the features a rule is tagged with. An empty list is refused, as it could
+/// stand for a rule that is always installed as well as for one that never is.
+fn deserialize_features<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SeccompFeatures, D::Error> {
+    let names = Vec::<String>::deserialize(deserializer)?;
+    if names.is_empty() {
+        return Err(de::Error::custom("empty list of features"));
+    }
+    names
+        .iter()
+        .map(|name| name.parse::<SeccompFeature>())
+        .collect::<Result<_, _>>()
+        .map_err(de::Error::custom)
 }
 
 /// Filter containing rules assigned to syscall numbers.

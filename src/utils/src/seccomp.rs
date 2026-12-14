@@ -6,6 +6,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 pub mod bpf;
 
 /// Unknown seccomp feature: {0}
@@ -49,6 +51,8 @@ macro_rules! features {
     };
 }
 
+// Compiled filters store the bit of a feature, which is its position in this list: new features
+// go at the end.
 features! {
     /// Runtime control through the API, including pause, resume and snapshot.
     Api, API, "api";
@@ -91,6 +95,19 @@ impl fmt::Display for SeccompFeatures {
             .map(|feature| feature.name())
             .collect();
         f.write_str(&names.join(","))
+    }
+}
+
+impl Serialize for SeccompFeatures {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.bits().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SeccompFeatures {
+    /// Keeps unknown bits, for the reader of a compiled filter to reject.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        u32::deserialize(deserializer).map(Self::from_bits_retain)
     }
 }
 

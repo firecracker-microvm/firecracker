@@ -1,16 +1,18 @@
 // Copyright 2024 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::str::FromStr;
 
+use utils::seccomp::bpf::encode;
+
 mod bindings;
 use bindings::*;
 
 pub mod bpf;
+use bpf::BpfFilter;
 pub mod types;
 pub use types::*;
 
@@ -48,6 +50,10 @@ pub enum CompilationError {
     },
     /// Cannot export libseccomp bpf
     LibSeccompExport,
+    /// A filter with feature-tagged rules needs distinct default and filter actions
+    SameActions,
+    /// Cannot chain the programs of feature-tagged rules: {0}
+    Bpf(bpf::BpfError),
     /// Cannot create output file: {0}
     OutputCreate(std::io::Error),
     /// Cannot serialize bfp: {0}
@@ -56,6 +62,12 @@ pub enum CompilationError {
     SizeLimitExceeded(usize),
 }
 
+/// Compile the JSON filters in `input_path` for `arch` into `out_path`.
+///
+/// Rules tagged with features are compiled separately from the other rules of their thread, so that
+/// Firecracker can leave them out at runtime when none of their features is in use (see
+/// [`BpfPart`]). `basic` drops all argument checks (deprecated) and `split_output` writes one raw
+/// program per thread with every part included instead of the serialized [`BpfMap`].
 pub fn compile_bpf(
     input_path: &str,
     arch: &str,
@@ -73,17 +85,12 @@ pub fn compile_bpf(
 
     let arch = TargetArch::from_str(arch).map_err(CompilationError::ArchParse)?;
 
-    let mut bpf_map: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut bpf_map = BpfMap::new();
     for (name, filter) in bpf_map_json.0.iter() {
-        let program = libseccomp_program(
-            name,
-            &filter.filter,
-            &arch,
-            filter.default_action.to_scmp_type(),
-            filter.filter_action.to_scmp_type(),
-            basic,
-        )?;
-        bpf_map.insert(name.clone(), program);
+        bpf_map.insert(
+            name.clone(),
+            compile_filter(name, filter, &arch, basic)?.into_parts(),
+        );
     }
 
     if split_output {
@@ -91,20 +98,21 @@ pub fn compile_bpf(
         let base_path = Path::new(out_path);
         let parent = base_path.parent().unwrap_or_else(|| Path::new("."));
 
-        for (thread_name, bpf_data) in &bpf_map {
+        for (thread_name, bpf_filter) in &bpf_map {
             let thread_file_path = parent.join(format!("{}.bpf", thread_name));
             let mut thread_file =
                 File::create(&thread_file_path).map_err(CompilationError::OutputCreate)?;
 
             // Write raw BPF data as bytes
             use zerocopy::IntoBytes;
-            std::io::Write::write_all(&mut thread_file, bpf_data.as_bytes())
+            let program = compose(bpf_filter, SeccompFeatures::all());
+            std::io::Write::write_all(&mut thread_file, program.as_bytes())
                 .map_err(CompilationError::OutputCreate)?;
         }
     } else {
         // Create and write the main bitcode output file
         let mut output_file = File::create(out_path).map_err(CompilationError::OutputCreate)?;
-        let encoded = bitcode::serialize(&bpf_map).map_err(CompilationError::BitcodeSerialize)?;
+        let encoded = encode(&bpf_map).map_err(CompilationError::BitcodeSerialize)?;
 
         // Check size limit to prevent DOS attacks
         if encoded.len() > DESERIALIZATION_BYTES_LIMIT {
@@ -118,6 +126,51 @@ pub fn compile_bpf(
     }
 
     Ok(())
+}
+
+/// Compile the filter of the thread category `name`.
+fn compile_filter(
+    name: &str,
+    filter: &Filter,
+    arch: &TargetArch,
+    basic: bool,
+) -> Result<BpfFilter, CompilationError> {
+    let default_action = filter.default_action.to_scmp_type();
+    let filter_action = filter.filter_action.to_scmp_type();
+    let program = |rules: &[&SyscallRule]| {
+        libseccomp_program(name, rules, arch, default_action, filter_action, basic)
+    };
+
+    // The untagged rules, and the tagged rules grouped by their set of features.
+    let mut untagged = Vec::new();
+    let mut tagged: Vec<(SeccompFeatures, Vec<&SyscallRule>)> = Vec::new();
+    for rule in &filter.filter {
+        if rule.features.is_empty() {
+            untagged.push(rule);
+            continue;
+        }
+        let group = tagged
+            .iter_mut()
+            .find(|(features, _)| *features == rule.features);
+        match group {
+            Some((_, rules)) => rules.push(rule),
+            None => tagged.push((rule.features, vec![rule])),
+        }
+    }
+
+    // The fragments return the filter action and the epilogue the default action; with identical
+    // actions the tags would be meaningless.
+    if !tagged.is_empty() && default_action == filter_action {
+        return Err(CompilationError::SameActions);
+    }
+
+    let base = program(&untagged)?;
+    let mut fragments = Vec::with_capacity(tagged.len());
+    for (features, rules) in tagged {
+        let code = program(&rules)?;
+        fragments.push(BpfPart { features, code });
+    }
+    BpfFilter::new(base, fragments, default_action).map_err(CompilationError::Bpf)
 }
 
 /// A libseccomp filter context, released when dropped.
@@ -142,12 +195,12 @@ impl Drop for FilterContext {
 /// Compile the `rules` of the filter `name` with libseccomp into a complete program.
 fn libseccomp_program(
     name: &str,
-    rules: &[SyscallRule],
+    rules: &[&SyscallRule],
     arch: &TargetArch,
     default_action: u32,
     filter_action: u32,
     basic: bool,
-) -> Result<Vec<u64>, CompilationError> {
+) -> Result<Vec<SockFilter>, CompilationError> {
     let context = FilterContext::new(default_action)?;
     let bpf_filter = context.0.as_ptr();
 
@@ -227,10 +280,8 @@ fn libseccomp_program(
         }
     }
     // If this is not true, we found a bug in libseccomp.
-    assert!(len.is_multiple_of(std::mem::size_of::<u64>()));
-    // Bpf instructions are 8 byte values and 4 byte alignment.
-    // We use u64 to satisfy these requirements.
-    let mut bpf = vec![0_u64; len / std::mem::size_of::<u64>()];
+    assert!(len.is_multiple_of(size_of::<SockFilter>()));
+    let mut bpf = vec![SockFilter::default(); len / size_of::<SockFilter>()];
     // SAFETY: safe as all args are correct
     unsafe {
         if seccomp_export_bpf_mem(bpf_filter, bpf.as_mut_ptr().cast(), &mut len) != 0 {

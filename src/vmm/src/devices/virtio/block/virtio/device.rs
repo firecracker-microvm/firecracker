@@ -1184,7 +1184,7 @@ mod tests {
     use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
     use crate::rate_limiter::{TokenBucket, TokenType};
-    use crate::seccomp::BPF_MAX_LEN;
+    use crate::seccomp::{BPF_MAX_LEN, BpfInstruction};
     use crate::vstate::memory::{Address, Bytes, GuestAddress};
     use utils::time::MockClock;
 
@@ -2759,7 +2759,7 @@ mod tests {
         let mut block = default_block(FileEngineType::Sync);
         block.config.num_queues = NonZeroU16::new(1);
         block
-            .spawn_worker(Arc::new(vec![0; BPF_MAX_LEN + 1]))
+            .spawn_worker(Arc::new(vec![BpfInstruction::default(); BPF_MAX_LEN + 1]))
             .unwrap();
 
         let mem = default_mem();

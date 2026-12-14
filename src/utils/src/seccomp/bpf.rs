@@ -1,9 +1,14 @@
 // Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Classic BPF instructions used in seccomp filters.
+//! Classic BPF instructions used in seccomp filters, and the file format of compiled filters.
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+use super::SeccompFeatures;
 
 /// Fit libc's opcode constants to the kernel's 16-bit instruction field.
 pub const fn opcode(value: u32) -> u16 {
@@ -25,7 +30,19 @@ pub const BPF_MAX_LEN: usize = libc::BPF_MAXINSNS as usize;
 
 /// A classic BPF instruction, with the kernel's `sock_filter` layout.
 #[repr(C)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    FromBytes,
+    IntoBytes,
+    Immutable,
+    Serialize,
+    Deserialize,
+)]
 pub struct SockFilter {
     pub code: u16,
     pub jt: u8,
@@ -48,4 +65,58 @@ impl SockFilter {
             k,
         }
     }
+}
+
+/// What a compiled filter file starts with, ahead of the serialized parts of its filters: a magic
+/// and, as a little-endian `u32`, the version of the layout that follows. The version goes up when
+/// that layout changes, so that a file compiled for another layout is told apart before any of it
+/// is decoded.
+const FILTER_HEADER: [u8; 8] = *b"FCSF\x01\0\0\0";
+
+/// One part of a compiled filter: BPF code and the features that select it. A part without
+/// features is always selected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BpfPart {
+    pub features: SeccompFeatures,
+    pub code: Vec<SockFilter>,
+}
+
+/// The filters of a compiled filter file: the parts of the filter of each thread category, by
+/// thread name.
+pub type BpfMap = BTreeMap<String, Vec<BpfPart>>;
+
+/// Ways in which bytes are not a compiled filter file in the layout of this release.
+#[derive(Debug, thiserror::Error, displaydoc::Display)]
+pub enum DecodeError {
+    /// Not a filter compiled by the seccompiler-bin of this release, recompile it with that one
+    Header,
+    /// Bitcode deserialization failed: {0}
+    Bitcode(#[from] bitcode::Error),
+}
+
+/// The bytes of the compiled filter file that holds `filters`: the header, then the filters
+/// serialized with bitcode.
+pub fn encode(filters: &BpfMap) -> Result<Vec<u8>, bitcode::Error> {
+    let mut file = FILTER_HEADER.to_vec();
+    file.extend(bitcode::serialize(filters)?);
+    Ok(file)
+}
+
+/// The filters that the bytes of a compiled filter file hold. A file compiled for another layout,
+/// which earlier releases wrote without a header, is refused before any of it is decoded.
+pub fn decode(file: &[u8]) -> Result<BpfMap, DecodeError> {
+    let filters = file
+        .strip_prefix(&FILTER_HEADER)
+        .ok_or(DecodeError::Header)?;
+    Ok(bitcode::deserialize(filters)?)
+}
+
+/// The program made of the parts without features and the ones with an enabled feature, in order.
+pub fn compose(parts: &[BpfPart], enabled: SeccompFeatures) -> Vec<SockFilter> {
+    parts
+        .iter()
+        .filter(|part| part.features.is_empty() || part.features.intersects(enabled))
+        .flat_map(|part| &part.code)
+        .copied()
+        .collect()
 }

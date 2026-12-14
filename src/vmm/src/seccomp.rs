@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 
+pub use utils::seccomp::bpf::{BPF_MAX_LEN, SockFilter as BpfInstruction};
+use utils::seccomp::bpf::{BpfPart, DecodeError, compose, decode};
 pub use utils::seccomp::{SeccompFeature, SeccompFeatures};
 
 // This byte limit is passed to `bitcode` to guard against a potential memory
@@ -13,24 +15,11 @@ pub use utils::seccomp::{SeccompFeature, SeccompFeatures};
 // filter is 4096 instructions and Firecracker has a finite number of threads.
 const DESERIALIZATION_BYTES_LIMIT: usize = 100_000;
 
-/// Each BPF instruction is 8 bytes long and 4 byte aligned.
-/// This alignment needs to be satisfied in order for a BPF code to be accepted
-/// by the syscalls. Using u64 here is is safe as it has same size and even bigger alignment.
-pub type BpfInstruction = u64;
-
 /// Program made up of a sequence of BPF instructions.
 pub type BpfProgram = Vec<BpfInstruction>;
 
 /// Reference to program made up of a sequence of BPF instructions.
 pub type BpfProgramRef<'a> = &'a [BpfInstruction];
-
-/// One part of a compiled filter: BPF code and the features that select it. A part without
-/// features is always selected.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BpfPart {
-    features: SeccompFeatures,
-    code: BpfProgram,
-}
 
 /// The seccomp filter of one thread category, as compiled by seccompiler: a sequence of parts that
 /// [`SeccompFilter::compose`] assembles into the program that gets installed on a thread.
@@ -45,12 +34,7 @@ impl SeccompFilter {
     /// Assemble the program for a microVM with `enabled` features: the parts without features
     /// and the ones with at least one enabled feature, in order.
     pub fn compose(&self, enabled: SeccompFeatures) -> BpfProgram {
-        self.0
-            .iter()
-            .filter(|part| part.features.is_empty() || part.features.intersects(enabled))
-            .flat_map(|part| &part.code)
-            .copied()
-            .collect()
+        compose(&self.0, enabled)
     }
 }
 
@@ -158,8 +142,8 @@ pub enum DeserializationError {
     InputRead(std::io::Error),
     /// Input size {0} exceeds limit of {1} bytes
     SizeLimitExceeded(usize, usize),
-    /// Bitcode deserialization failed: {0}
-    Bitcode(#[from] bitcode::Error),
+    /// {0}
+    Decode(#[from] DecodeError),
 }
 
 /// Retrieve empty seccomp filters.
@@ -188,17 +172,9 @@ pub fn deserialize_binary<R: Read>(reader: R) -> Result<BpfThreadMap, Deserializ
         ));
     }
 
-    let result: HashMap<String, BpfProgram> = bitcode::deserialize(&buf)?;
-
-    Ok(result
+    Ok(decode(&buf)?
         .into_iter()
-        .map(|(k, code)| {
-            let features = SeccompFeatures::empty();
-            (
-                k.to_lowercase(),
-                SeccompFilter(vec![BpfPart { features, code }]),
-            )
-        })
+        .map(|(name, parts)| (name.to_lowercase(), SeccompFilter(parts)))
         .collect())
 }
 
@@ -210,9 +186,6 @@ pub enum InstallationError {
     /// prctl` syscall failed with error code: {0}
     Prctl(std::io::Error),
 }
-
-/// The maximum seccomp-BPF program length allowed by the linux kernel.
-pub const BPF_MAX_LEN: usize = 4096;
 
 /// BPF structure definition for filter array.
 /// See /usr/include/linux/filter.h .
@@ -277,7 +250,13 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    use utils::seccomp::bpf::{self, BpfMap};
+
     use super::*;
+
+    fn program(values: &[u32]) -> BpfProgram {
+        values.iter().map(|&k| BpfInstruction::stmt(0, k)).collect()
+    }
 
     fn tagged(features: SeccompFeatures, code: BpfProgram) -> BpfPart {
         BpfPart { features, code }
@@ -287,27 +266,45 @@ mod tests {
         tagged(SeccompFeatures::empty(), code)
     }
 
+    /// The bytes of a compiled filter file that holds `filters`.
+    fn encode<const N: usize>(filters: [(&str, Vec<BpfPart>); N]) -> Vec<u8> {
+        let filters = BpfMap::from(filters.map(|(name, parts)| (name.to_string(), parts)));
+        bpf::encode(&filters).unwrap()
+    }
+
     #[test]
     fn test_deserialize_binary() {
-        // Malformed bitcode binary.
-        let data = "adassafvc".to_string();
-        deserialize_binary(data.as_bytes()).unwrap_err();
+        // A file in another layout is refused, such as the map of complete programs that an older
+        // seccompiler wrote.
+        let older = bitcode::serialize(&HashMap::from([("vmm", vec![0u64; 3])])).unwrap();
+        assert!(matches!(
+            deserialize_binary(&older[..]).unwrap_err(),
+            DeserializationError::Decode(DecodeError::Header)
+        ));
 
-        // Test that the binary deserialization is correct, and that the thread keys
-        // have been lowercased.
-        let bpf_prog = vec![0; 2];
-        let mut filter_map: HashMap<String, BpfProgram> = HashMap::new();
-        filter_map.insert("VcpU".to_string(), bpf_prog.clone());
-        let bytes = bitcode::serialize(&filter_map).unwrap();
-
-        let mut expected_res = BpfThreadMap::new();
-        expected_res.insert("vcpu".to_string(), SeccompFilter(vec![untagged(bpf_prog)]));
-        assert_eq!(deserialize_binary(&bytes[..]).unwrap(), expected_res);
+        // The parts are kept as they are, under the lowercased name of their thread.
+        let parts = vec![
+            untagged(program(&[0; 2])),
+            tagged(
+                SeccompFeatures::NET | SeccompFeatures::HOTPLUG,
+                program(&[1; 3]),
+            ),
+            untagged(program(&[2])),
+        ];
+        let bytes = encode([("VcpU", parts.clone()), ("vmm", vec![])]);
+        let expected = BpfThreadMap::from([
+            ("vcpu".to_string(), SeccompFilter(parts)),
+            ("vmm".to_string(), SeccompFilter::default()),
+        ]);
+        assert_eq!(deserialize_binary(&bytes[..]).unwrap(), expected);
 
         // Test filter too large - create data that will exceed the deserialization limit
         // Create a large buffer that when serialized will exceed DESERIALIZATION_BYTES_LIMIT
         let large_data = vec![0u8; DESERIALIZATION_BYTES_LIMIT + 1000];
-        deserialize_binary(&large_data[..]).unwrap_err();
+        assert!(matches!(
+            deserialize_binary(&large_data[..]).unwrap_err(),
+            DeserializationError::SizeLimitExceeded(..)
+        ));
     }
 
     #[test]
@@ -319,13 +316,13 @@ mod tests {
         );
 
         let filter = SeccompFilter(vec![
-            untagged(vec![1, 2]),
-            tagged(SeccompFeatures::NET, vec![10, 11]),
+            untagged(program(&[1, 2])),
+            tagged(SeccompFeatures::NET, program(&[10, 11])),
             tagged(
                 SeccompFeatures::PMEM | SeccompFeatures::MEMORY_HOTPLUG,
-                vec![20],
+                program(&[20]),
             ),
-            untagged(vec![3]),
+            untagged(program(&[3])),
         ]);
         for (enabled, expected) in [
             (SeccompFeatures::empty(), vec![1, 2, 3]),
@@ -336,17 +333,17 @@ mod tests {
             (SeccompFeatures::BLOCK, vec![1, 2, 3]),
             (SeccompFeatures::all(), vec![1, 2, 10, 11, 20, 3]),
         ] {
-            assert_eq!(filter.compose(enabled), expected, "{enabled}");
+            assert_eq!(filter.compose(enabled), program(&expected), "{enabled}");
         }
     }
 
     #[test]
     fn test_thread_filters() {
-        let map = |categories: &[(&str, BpfInstruction)]| -> BpfThreadMap {
+        let map = |categories: &[(&str, u32)]| -> BpfThreadMap {
             categories
                 .iter()
                 .map(|&(name, instruction)| {
-                    let filter = SeccompFilter(vec![untagged(vec![instruction])]);
+                    let filter = SeccompFilter(vec![untagged(program(&[instruction]))]);
                     (name.to_string(), filter)
                 })
                 .collect()
@@ -362,17 +359,17 @@ mod tests {
         .unwrap();
         assert_eq!(
             filters.compose(SeccompThread::Vcpu, SeccompFeatures::all()),
-            [1]
+            program(&[1])
         );
         assert_eq!(
             filters.compose(SeccompThread::Vmm, SeccompFeatures::all()),
-            [2]
+            program(&[2])
         );
         assert_eq!(
             filters.compose(SeccompThread::Api, SeccompFeatures::all()),
-            [3]
+            program(&[3])
         );
-        assert_eq!(filters.blk_worker(), Some(Arc::new(vec![4])));
+        assert_eq!(filters.blk_worker(), Some(Arc::new(program(&[4]))));
 
         // The block workers' category is optional.
         let filters = ThreadFilters::try_from(map(&[("vcpu", 1), ("vmm", 2), ("api", 3)])).unwrap();
@@ -405,7 +402,7 @@ mod tests {
     fn test_filter_apply() {
         // Test filter too large.
         thread::spawn(|| {
-            let filter: BpfProgram = vec![0; 5000];
+            let filter: BpfProgram = vec![BpfInstruction::default(); 5000];
 
             // Apply seccomp filter.
             assert!(matches!(
@@ -436,7 +433,7 @@ mod tests {
 
         // Test invalid BPF code.
         thread::spawn(|| {
-            let filter = vec![0xFF; 1];
+            let filter = vec![BpfInstruction::stmt(0xff, 0)];
 
             let seccomp_level = unsafe { libc::prctl(libc::PR_GET_SECCOMP) };
             assert_eq!(seccomp_level, 0);
