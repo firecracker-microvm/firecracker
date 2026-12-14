@@ -286,13 +286,16 @@ fn libseccomp_program(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
     use std::io::Write;
 
     use libc::{SECCOMP_RET_ALLOW, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_TRAP};
     use utils::seccomp::bpf::decode;
     use vmm_sys_util::tempfile::TempFile;
 
-    use super::bpf::tests::{SeccompData, X32_SYSCALL_BIT, simulate};
+    use super::bpf::tests::{
+        AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, SeccompData, X32_SYSCALL_BIT, simulate,
+    };
     use super::*;
 
     /// Compiles a filter allowing `exit_group` and `lseek` with `cond`, and
@@ -511,5 +514,117 @@ mod tests {
             compile(&json, "x86_64"),
             Err(CompilationError::SameActions)
         ));
+    }
+
+    /// The default filter of `arch` as JSON text.
+    fn default_filter_json(arch: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/../../resources/seccomp/{arch}-unknown-linux-musl.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    /// `json` with every feature tag removed, so that every rule ends up in one program.
+    fn untagged(json: &str) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
+        for filter in value.as_object_mut().unwrap().values_mut() {
+            for rule in filter["filter"].as_array_mut().unwrap() {
+                rule.as_object_mut().unwrap().remove("features");
+            }
+        }
+        value.to_string()
+    }
+
+    /// The syscall number of `name` on `arch`.
+    fn resolve_syscall_for_arch(arch: &TargetArch, name: &CString) -> i32 {
+        // SAFETY: Safe as all args are correct.
+        unsafe { seccomp_syscall_resolve_name_arch(arch.to_scmp_type(), name.as_ptr()) }
+    }
+
+    /// Every syscall and argument combination the default filters mention, plus the awkward
+    /// cases: values next to the ones in the rules, garbage in the upper half of an argument,
+    /// the x32 bit, `nr == -1` and a foreign architecture.
+    fn default_filter_corpus(json: &str, arch: &TargetArch, audit_arch: u32) -> Vec<SeccompData> {
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let mut corpus = vec![
+            SeccompData::new(audit_arch, -1, [0; 6]),
+            SeccompData::new(audit_arch, NR_WRITE | X32_SYSCALL_BIT, [0; 6]),
+            SeccompData::new(AUDIT_ARCH_I386, NR_WRITE, [0; 6]),
+            SeccompData::new(AUDIT_ARCH_I386, NR_IOCTL, [3, KVM_RUN, 0, 0, 0, 0]),
+        ];
+        for filter in value.as_object().unwrap().values() {
+            for rule in filter["filter"].as_array().unwrap() {
+                let name = CString::new(rule["syscall"].as_str().unwrap()).unwrap();
+                let nr = resolve_syscall_for_arch(arch, &name);
+                let mut args = [0u64; 6];
+                let conditions = rule["args"].as_array().cloned().unwrap_or_default();
+                for condition in &conditions {
+                    let index = usize::try_from(condition["index"].as_u64().unwrap()).unwrap();
+                    args[index] = condition["val"].as_u64().unwrap();
+                }
+                corpus.push(SeccompData::new(audit_arch, nr, args));
+                corpus.push(SeccompData::new(audit_arch, nr, [u64::MAX; 6]));
+                for condition in &conditions {
+                    let index = usize::try_from(condition["index"].as_u64().unwrap()).unwrap();
+                    for variant in [
+                        args[index].wrapping_add(1),
+                        args[index].wrapping_sub(1),
+                        args[index] | 0xdead_beef << 32,
+                        args[index] ^ 1 << 31,
+                    ] {
+                        let mut args = args;
+                        args[index] = variant;
+                        corpus.push(SeccompData::new(audit_arch, nr, args));
+                    }
+                }
+            }
+        }
+        corpus
+    }
+
+    /// With every part included, a default filter behaves exactly like the single libseccomp
+    /// program of the same rules; with no fragment included it is never more permissive.
+    #[test]
+    fn test_default_filters_match_monolithic_programs() {
+        for (arch_name, arch, audit_arch) in [
+            ("x86_64", TargetArch::X86_64, AUDIT_ARCH_X86_64),
+            ("aarch64", TargetArch::Aarch64, AUDIT_ARCH_AARCH64),
+        ] {
+            let json = default_filter_json(arch_name);
+            let tagged = compile(&json, arch_name).unwrap();
+            // Without a tagged rule, the comparison would be of a program with itself.
+            assert!(tagged.values().any(|filter| filter.len() > 1));
+            let monolithic = compile(&untagged(&json), arch_name).unwrap();
+            let corpus = default_filter_corpus(&json, &arch, audit_arch);
+            assert!(corpus.len() > 100);
+
+            for (thread, filter) in &tagged {
+                let [monolithic] = &monolithic[thread][..] else {
+                    panic!("{arch_name}/{thread}: more than one part without tags");
+                };
+                let everything = compose(filter, SeccompFeatures::all());
+                let nothing = compose(filter, SeccompFeatures::empty());
+
+                for data in &corpus {
+                    let expected = simulate(&monolithic.code, data);
+                    assert_eq!(
+                        simulate(&everything, data),
+                        expected,
+                        "{arch_name}/{thread}: nr {} args {:x?}",
+                        data.nr,
+                        data.args
+                    );
+                    let restricted = simulate(&nothing, data);
+                    assert!(
+                        restricted == expected || restricted == SECCOMP_RET_TRAP,
+                        "{arch_name}/{thread}: nr {} args {:x?} gave {restricted:#x} without \
+                         fragments but {expected:#x} with all of them",
+                        data.nr,
+                        data.args
+                    );
+                }
+            }
+        }
     }
 }
