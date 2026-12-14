@@ -42,11 +42,36 @@ To view the library documentation, navigate to the seccompiler source code, in
 ### Output format
 
 Seccompiler-bin generates binary BPF filters serialized using the bitcode
-format. The output file contains a bitcode-serialized map of thread names to
-their corresponding BPF instruction sequences.
+format. The output file starts with an 8-byte header, the magic `FCSF` followed
+by the version of the file format as a little-endian 32-bit integer, and
+continues with a bitcode-serialized map of thread names to their compiled
+filters. A compiled filter is a list of parts, each a piece of BPF code together
+with the features it is needed for:
+
+- the libseccomp program of the rules without `features`, which is always
+  installed;
+- a *fragment* for every distinct set of features the other rules are tagged
+  with: the libseccomp program of the rules tagged with that set;
+- an epilogue returning the default action, which is always installed.
+
+When the filter has tagged rules, every libseccomp program in it falls through
+to the next part instead of returning the default action, and checks the
+architecture itself. Firecracker installs the untagged parts and the fragments
+of the enabled features, in order; see
+[seccomp.md](seccomp.md#feature-tagged-rules) for how the enabled features are
+determined. A filter without tagged rules is a single part, its libseccomp
+program, exactly as before tags existed.
+
+The file format did change, though, so a filter compiled by an older
+seccompiler-bin, which wrote no header, must be recompiled: Firecracker refuses
+a file that does not start with the header of the format it reads, with an error
+saying so. Firecracker also refuses to start with a filter whose parts do not
+have this layout, for instance a fragment jumping past its own end or returning
+the default action.
 
 When using the `--split-output` flag, seccompiler-bin will generate individual
-`.bpf` files for each thread containing raw BPF bytecode (useful for testing)
+`.bpf` files for each thread containing raw BPF bytecode, with every fragment
+included (useful for testing).
 
 The individual thread files are named `<thread_name>.bpf` and placed in the same
 directory as the main output file.
@@ -127,7 +152,8 @@ one of them matches, the corresponding action gets triggered).
 The **SyscallRule** object is used for adding a rule to a syscall. It has an
 optional `args` property that is used to specify a vector of and-bound
 conditions that the syscall arguments must satisfy in order for the rule to
-match.
+match, and an optional `features` property listing the microVM features the rule
+is needed for.
 
 In the absence of the `args` property, the corresponding action will get
 triggered by any call that matches that name, irrespective of the argument
@@ -138,14 +164,29 @@ Here is the structure of the object:
 ```
 {
     "syscall": "accept4", // mandatory, the syscall name
-    "comment": "Used by vsock & api thread", // optional, for adding meaningful comments
+    "comment": "Used by the vsock device", // optional, for adding meaningful comments
+    "features": ["vsock"], // optional, the features the rule is needed for
     "args": [...] // optional, vector of and-bound conditions for the parameters
 }
 ```
 
+A rule without `features` is always part of the filter. A rule with them is
+compiled, together with the rules tagged with the same features, into a separate
+fragment that Firecracker only installs when one of the features is in use by
+the microVM: a rule tagged `"features": ["pmem", "memory-hotplug"]` is installed
+for a microVM with either device. The feature names Firecracker understands are
+listed in [seccomp.md](seccomp.md#feature-tagged-rules), and seccompiler-bin
+rejects a rule tagged with any other name. Since the fragments return the
+filter's `filter_action` and are followed by its `default_action`, a filter with
+tagged rules must use two different actions for those.
+
 Note that the file format expects syscall names, not arch-specific numbers, for
 increased usability. This is not true, however for the syscall arguments, which
 are expected as base-10 integers.
+
+Keys other than the ones described here (and `comment`, on rules and conditions)
+are rejected, so that a misspelled key such as `featrues` is reported instead of
+silently turning a tagged rule into an always installed one.
 
 In order to allow a syscall with multiple alternatives for the same parameters,
 you can write multiple syscall rule objects at the filter-level, each with its
