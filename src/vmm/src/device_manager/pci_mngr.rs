@@ -180,7 +180,9 @@ impl PciDevices {
         Ok(())
     }
 
-    fn next_sbdf(&self, placement: PciPlacement) -> Result<PciSBDF, PciManagerError> {
+    /// The address that `placement` gives the next device. Nothing is reserved: it stays the next
+    /// address until a device is attached at it.
+    pub(crate) fn next_sbdf(&self, placement: PciPlacement) -> Result<PciSBDF, PciManagerError> {
         match placement {
             PciPlacement::PrimaryBus => Ok(self.pci_segment.next_device_sbdf()?),
             PciPlacement::SecondaryBus => {
@@ -191,6 +193,7 @@ impl PciDevices {
         }
     }
 
+    /// Attach `device` at the address that `placement` gives it.
     pub(crate) fn attach_pci_virtio_device(
         &mut self,
         vm: &Arc<KvmVm>,
@@ -198,6 +201,41 @@ impl PciDevices {
         device: Arc<Mutex<dyn VirtioDevice>>,
         event_manager: &mut EventManager,
         placement: PciPlacement,
+    ) -> Result<(), PciManagerError> {
+        let sbdf = self.next_sbdf(placement)?;
+        self.attach_pci_virtio_device_at(vm, id, device, event_manager, sbdf)
+    }
+
+    /// Attach `device` behind a root port and notify the guest about it. `sbdf` is the address
+    /// that [`Self::next_sbdf`] gave for [`PciPlacement::SecondaryBus`], with no device attached
+    /// since.
+    pub(crate) fn hotplug_virtio_device_at(
+        &mut self,
+        vm: &Arc<KvmVm>,
+        id: String,
+        device: Arc<Mutex<dyn VirtioDevice>>,
+        event_manager: &mut EventManager,
+        sbdf: PciSBDF,
+    ) -> Result<(), PciManagerError> {
+        self.attach_pci_virtio_device_at(vm, id, device, event_manager, sbdf)?;
+
+        // Notify the guest that a device has been attached
+        if let Some(port) = self.pci_segment.root_port_for_bus(sbdf.bus()) {
+            port.lock().expect("Poisoned lock").plug();
+        }
+
+        Ok(())
+    }
+
+    /// Attach `device` at `sbdf`, an address from [`Self::next_sbdf`] that no device has been
+    /// attached at since.
+    fn attach_pci_virtio_device_at(
+        &mut self,
+        vm: &Arc<KvmVm>,
+        id: String,
+        device: Arc<Mutex<dyn VirtioDevice>>,
+        event_manager: &mut EventManager,
+        sbdf: PciSBDF,
     ) -> Result<(), PciManagerError> {
         if device
             .lock()
@@ -208,7 +246,6 @@ impl PciDevices {
             return Err(PciManagerError::DmbNotSupported(id));
         }
 
-        let sbdf = self.next_sbdf(placement)?;
         debug!("Allocating SBDF: {sbdf:?} for device");
 
         let device_type = device.lock().expect("Poisoned lock").device_type();

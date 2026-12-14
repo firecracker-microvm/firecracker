@@ -575,6 +575,14 @@ impl DeviceManager {
             ));
         }
 
+        // Settle where the device goes before building it: a device that no root port can take
+        // is not worth building. The port stays free until the device is attached, as nothing
+        // else has access to the device manager meanwhile.
+        let sbdf = self
+            .pci_devices()
+            .map(|pci_devices| pci_devices.next_sbdf(PciPlacement::SecondaryBus))
+            .transpose()?;
+
         let device = match config {
             HotplugDeviceConfig::Block(cfg) => self.hotplug_make_block(cfg)?,
             HotplugDeviceConfig::Pmem(cfg) => {
@@ -591,30 +599,10 @@ impl DeviceManager {
         match &mut self.virtio_devices {
             VirtioDevices::Pci(pci_devices) => {
                 let kvm_vm = vm.as_kvm().expect("PCI virtio transport requires KVM VM");
+                let sbdf = sbdf.expect("PCI virtio transport chose the address of the device");
                 pci_devices
-                    .attach_pci_virtio_device(
-                        kvm_vm,
-                        dev_id,
-                        device,
-                        event_manager,
-                        PciPlacement::SecondaryBus,
-                    )
-                    .map_err(VmmActionError::PciManager)?;
-
-                let bus = pci_devices
-                    .get_virtio_device(device_id.0, &device_id.1)
-                    .expect("device was just attached")
-                    .lock()
-                    .expect("Poisoned lock")
-                    .sbdf
-                    .bus();
-
-                // Notify the guest that a device has been attached
-                if let Some(port) = pci_devices.pci_segment().root_port_for_bus(bus) {
-                    port.lock().expect("Poisoned lock").plug();
-                }
-
-                Ok(())
+                    .hotplug_virtio_device_at(kvm_vm, dev_id, device, event_manager, sbdf)
+                    .map_err(VmmActionError::PciManager)
             }
             VirtioDevices::Enclave(ne_devices) => {
                 let enclave_vm = vm
@@ -1249,6 +1237,20 @@ pub(crate) mod tests {
             socket: None,
             dmb_size_mib: None,
         }
+    }
+
+    #[test]
+    fn test_hotplug_without_free_port() {
+        let mut evt_manager = EventManager::new().unwrap();
+        let mut vmm = default_vmm_with_pci();
+        let f = TempFile::new().unwrap();
+
+        // The request fails before its device is built, which would reject a root device.
+        let cfg = HotplugDeviceConfig::Block(make_hotplug_block_cfg("block0", &f, true));
+        assert!(matches!(
+            vmm.hotplug_device(cfg, &mut evt_manager),
+            Err(VmmActionError::PciManager(PciManagerError::NoFreeRootPort))
+        ));
     }
 
     #[test]
