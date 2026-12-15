@@ -52,6 +52,13 @@ from such memory. Cortex-A710 has FWB but not DIC. The patch asks for DIC
 whether or not the I-cache aliases. It belongs in `10-direct-map-removal/0031`,
 which adds the check: fold it in when that group is next refreshed.
 
+`93-pfncache-fixes/` fixes the pfncaches of `11-kvm-clock`. Fold each fix into
+the patch that it names when that group is next refreshed:
+
+- `0001` keeps `gpc_map()` from taking the `anon_vma` of an anonymous folio for
+  an `address_space` and reading beyond it, as it did for every kvmclock in
+  anonymous memory. It belongs in `0042`.
+
 `95-gmem-unbind-fix/` restores upstream commit ae431059e75d ("KVM: guest_memfd:
 Remove bindings on memslot deletion when gmem is dying"). `05-numa/0008` reverts
 it, as the guest_memfd NUMA series was written for a tree without it, and
