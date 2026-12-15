@@ -95,3 +95,4 @@ patch that it names when that group is next refreshed:
   is enabled, as `0053` says it does. It mapped a block wherever the host mapped
   the memory with one, as it does THP and HugeTLB memory, and a vCPU then read
   the rest of the block without an exit to userspace. It belongs in `0053`.
+- `0002` tests that a vCPU exits for each page.
