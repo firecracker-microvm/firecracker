@@ -9,11 +9,13 @@ use serde::{Deserialize, Serialize};
 use vm_memory::GuestAddress;
 
 use crate::cpu_config::templates::CustomCpuTemplate;
+use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::VirtioDevice;
 use crate::logger::{LoggerConfig, info};
 use crate::mmds;
 use crate::mmds::data_store::{Mmds, MmdsVersion};
 use crate::mmds::ns::MmdsNetworkStack;
+use crate::seccomp::{SeccompFeature, SeccompFeatures};
 use crate::utils::net::ipv4addr::is_link_local_valid;
 use crate::utils::{mib_to_bytes, u32_mib_to_bytes};
 use crate::vmm_config::TokenBucketConfig;
@@ -156,6 +158,12 @@ pub struct VmResources {
     pub boot_timer: bool,
     /// Whether or not to use PCIe transport for VirtIO devices.
     pub pci_enabled: bool,
+    /// Whether the API server is running. Only then can the microVM be controlled at runtime:
+    /// paused, snapshotted, or have devices hot-plugged.
+    pub api_enabled: bool,
+    /// Seccomp features enabled by the command line, in addition to the ones the microVM
+    /// configuration needs.
+    pub cmd_line_seccomp_features: SeccompFeatures,
     /// Where serial console output should be written to
     pub serial_out_path: Option<PathBuf>,
     /// Optional rate limiter config for serial output.
@@ -176,6 +184,73 @@ impl VmResources {
                 cfg.refill_time,
             )
         })
+    }
+
+    /// Whether the microVM described by these resources needs `feature` at runtime.
+    ///
+    /// With the API running and root ports reserved for hot-plugging, a device of any hot-pluggable
+    /// type can be added after boot, so the rules of all those device types are kept. The io_uring
+    /// rules that hot-plugged drives using the Async io engine need are kept only when the machine
+    /// configuration allows such drives.
+    fn needs_seccomp_feature(&self, feature: SeccompFeature) -> bool {
+        // The gdb stub pauses the vCPUs, which issues the same ioctls as pausing through the API.
+        #[cfg(feature = "gdb")]
+        let gdb = self.machine_config.gdb_socket_path.is_some();
+        #[cfg(not(feature = "gdb"))]
+        let gdb = false;
+        // Only the PCI transport has the root ports that `pcie_hotplug_ports` reserves.
+        let hotplug = self.api_enabled && self.machine_config.pcie_hotplug_ports > 0;
+        let hotplug_async = hotplug && self.machine_config.hotplug_async_drives;
+
+        match feature {
+            SeccompFeature::Api => self.api_enabled || gdb,
+            SeccompFeature::Pci => self.pci_enabled,
+            SeccompFeature::Hotplug => hotplug,
+            SeccompFeature::Block => hotplug || !self.block.devices.is_empty(),
+            SeccompFeature::AsyncIo => hotplug_async || self.has_async_drive(),
+            SeccompFeature::Net => hotplug || self.net_builder.iter().next().is_some(),
+            SeccompFeature::Vsock => self.vsock.get().is_some(),
+            SeccompFeature::Pmem => hotplug || !self.pmem.configs.is_empty(),
+            SeccompFeature::MemoryHotplug => self.memory_hotplug.is_some(),
+        }
+    }
+
+    /// Whether a configured drive uses the Async io engine.
+    fn has_async_drive(&self) -> bool {
+        self.block.devices.iter().any(|block| {
+            matches!(
+                &*block.lock().expect("Poisoned lock"),
+                Block::Virtio(drive) if drive.file_engine_type() == FileEngineType::Async
+            )
+        })
+    }
+
+    /// The seccomp features derived from the transport, the configured devices and whether the API
+    /// is running, without the ones the command line enables.
+    ///
+    /// Nitro Enclaves and passthrough devices are not described by features, so a microVM that
+    /// uses them keeps the rules of every feature.
+    fn derived_seccomp_features(&self) -> SeccompFeatures {
+        if self.enclave.is_some() || !self.device_passthrough.configs.is_empty() {
+            return SeccompFeatures::all();
+        }
+        SeccompFeature::ALL
+            .iter()
+            .copied()
+            .filter(|&feature| self.needs_seccomp_feature(feature))
+            .collect()
+    }
+
+    /// The seccomp features to compose the filters of the microVM with: the ones its configuration
+    /// needs and the ones the command line adds, logged apart to tell why a rule is installed.
+    pub fn enabled_seccomp_features(&self) -> SeccompFeatures {
+        let derived = self.derived_seccomp_features();
+        let added = self.cmd_line_seccomp_features;
+        info!("Seccomp features required by the microVM: [{derived}]");
+        if !added.is_empty() {
+            info!("Seccomp features added by the command line: [{added}]");
+        }
+        derived | added
     }
 
     /// Configures Vmm resources as described by the `config_json` param.
@@ -385,6 +460,9 @@ impl VmResources {
 
         if updated.pcie_hotplug_ports > 0 && !self.pci_enabled {
             return Err(MachineConfigError::PcieHotplugPortsRequirePci);
+        }
+        if updated.hotplug_async_drives && updated.pcie_hotplug_ports == 0 {
+            return Err(MachineConfigError::HotplugAsyncDrivesRequirePorts);
         }
 
         for config in self.block.configs() {
@@ -856,6 +934,8 @@ mod tests {
             entropy: Default::default(),
             pmem: Default::default(),
             pci_enabled: false,
+            api_enabled: false,
+            cmd_line_seccomp_features: SeccompFeatures::empty(),
             serial_out_path: None,
             serial_rate_limiter_cfg: None,
             memory_hotplug: Default::default(),
@@ -1805,6 +1885,7 @@ mod tests {
             track_dirty_pages: Some(false),
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
+            hotplug_async_drives: Some(false),
             mem_backend: Some(None),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
@@ -1965,6 +2046,38 @@ mod tests {
         assert_eq!(
             vm_resources.machine_config.pcie_hotplug_ports,
             MAX_PCIE_HOTPLUG_PORTS
+        );
+    }
+
+    #[test]
+    fn test_update_machine_config_hotplug_async_drives() {
+        let mut vm_resources = default_vm_resources();
+        vm_resources.pci_enabled = true;
+        let mut update = MachineConfigUpdate::from(vm_resources.machine_config.clone());
+
+        // Off by default.
+        assert!(!vm_resources.machine_config.hotplug_async_drives);
+
+        // Nothing can be hot-plugged without hot-plug ports.
+        update.hotplug_async_drives = Some(true);
+        assert_eq!(
+            vm_resources.update_machine_config(&update).unwrap_err(),
+            MachineConfigError::HotplugAsyncDrivesRequirePorts
+        );
+        assert!(!vm_resources.machine_config.hotplug_async_drives);
+
+        update.pcie_hotplug_ports = Some(1);
+        vm_resources.update_machine_config(&update).unwrap();
+        assert!(vm_resources.machine_config.hotplug_async_drives);
+
+        // An update that does not mention the option leaves it alone, so the ports have to stay.
+        update.hotplug_async_drives = None;
+        vm_resources.update_machine_config(&update).unwrap();
+        assert!(vm_resources.machine_config.hotplug_async_drives);
+        update.pcie_hotplug_ports = Some(0);
+        assert_eq!(
+            vm_resources.update_machine_config(&update).unwrap_err(),
+            MachineConfigError::HotplugAsyncDrivesRequirePorts
         );
     }
 
@@ -2177,5 +2290,112 @@ mod tests {
         assert_eq!(vm_resources.pmem.configs.len(), 0);
         vm_resources.build_pmem_device(cfg).unwrap();
         assert_eq!(vm_resources.pmem.configs.len(), 1);
+    }
+
+    #[test]
+    fn test_derived_seccomp_features() {
+        let hotplug = SeccompFeatures::HOTPLUG
+            | SeccompFeatures::BLOCK
+            | SeccompFeatures::NET
+            | SeccompFeatures::PMEM;
+        for (api_enabled, pci_enabled, pcie_hotplug_ports, expected) in [
+            (false, false, 0, SeccompFeatures::empty()),
+            // Runtime control through the API.
+            (true, false, 0, SeccompFeatures::API),
+            (true, true, 0, SeccompFeatures::API | SeccompFeatures::PCI),
+            // Without the API nothing can be hot-plugged.
+            (false, true, 1, SeccompFeatures::PCI),
+            // With it and a root port, any hot-pluggable device type may show up later. That
+            // does not keep the io_uring rules.
+            (
+                true,
+                true,
+                1,
+                SeccompFeatures::API | SeccompFeatures::PCI | hotplug,
+            ),
+        ] {
+            let mut vm_resources = VmResources {
+                api_enabled,
+                pci_enabled,
+                ..Default::default()
+            };
+            vm_resources.machine_config.pcie_hotplug_ports = pcie_hotplug_ports;
+            assert_eq!(vm_resources.derived_seccomp_features(), expected);
+        }
+
+        // Drives using the Async io engine may only show up if the machine configuration allows
+        // them.
+        let mut vm_resources = VmResources {
+            api_enabled: true,
+            pci_enabled: true,
+            ..Default::default()
+        };
+        vm_resources.machine_config.pcie_hotplug_ports = 1;
+        vm_resources.machine_config.hotplug_async_drives = true;
+        assert_eq!(
+            vm_resources.derived_seccomp_features(),
+            SeccompFeatures::API | SeccompFeatures::PCI | hotplug | SeccompFeatures::ASYNC_IO
+        );
+
+        // Devices configured for the MMIO transport.
+        let mut vm_resources = default_vm_resources();
+        assert_eq!(
+            vm_resources.derived_seccomp_features(),
+            SeccompFeatures::BLOCK | SeccompFeatures::NET
+        );
+        let mut tmp_sock_file = TempFile::new().unwrap();
+        tmp_sock_file.remove().unwrap();
+        vm_resources
+            .set_vsock_device(default_config(&tmp_sock_file))
+            .unwrap();
+        vm_resources.memory_hotplug = Some(HOTPLUG_CONFIG);
+        vm_resources.pmem.configs.push(PmemConfig {
+            id: "pmem0".to_string(),
+            path_on_host: "/dev/null".to_string(),
+            root_device: false,
+            read_only: false,
+            rate_limiter: None,
+        });
+        assert_eq!(
+            vm_resources.derived_seccomp_features(),
+            SeccompFeatures::BLOCK
+                | SeccompFeatures::NET
+                | SeccompFeatures::VSOCK
+                | SeccompFeatures::PMEM
+                | SeccompFeatures::MEMORY_HOTPLUG
+        );
+
+        // A block device using the asynchronous file engine.
+        let (mut block_cfg, _file) = default_block_cfg();
+        block_cfg.drive_id = "async_block".to_string();
+        block_cfg.file_engine_type = Some(FileEngineType::Async);
+        let mut vm_resources = VmResources::default();
+        match vm_resources.set_block_device(block_cfg) {
+            Ok(()) => assert_eq!(
+                vm_resources.derived_seccomp_features(),
+                SeccompFeatures::BLOCK | SeccompFeatures::ASYNC_IO
+            ),
+            // Hosts without io_uring support cannot create the async engine.
+            Err(DriveError::CreateBlockDevice(BlockError::VirtioBackend(
+                VirtioBlockError::FileEngine(_),
+            ))) => {}
+            Err(err) => panic!("unexpected error: {err}"),
+        }
+
+        // Nitro Enclaves and passthrough devices keep every rule.
+        let mut vm_resources = VmResources::default();
+        vm_resources.set_enclave_config(EnclaveConfig::default());
+        assert_eq!(
+            vm_resources.derived_seccomp_features(),
+            SeccompFeatures::all()
+        );
+        let mut vm_resources = VmResources::default();
+        vm_resources
+            .set_passthrough_device(DevicePassthroughConfig::default())
+            .unwrap();
+        assert_eq!(
+            vm_resources.derived_seccomp_features(),
+            SeccompFeatures::all()
+        );
     }
 }

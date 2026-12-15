@@ -136,7 +136,7 @@ pub fn build_microvm_from_config(
     let seccomp_filters = get_empty_filters();
 
     // Build a microVM.
-    let vmm = build_microvm_for_boot(
+    let (vmm, _) = build_microvm_for_boot(
         &instance_info,
         &vm_resources,
         &mut event_manager,

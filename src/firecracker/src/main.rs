@@ -35,7 +35,7 @@ use vmm::logger::{
 };
 use vmm::persist::SNAPSHOT_VERSION;
 use vmm::resources::VmResources;
-use vmm::seccomp::BpfThreadMap;
+use vmm::seccomp::{SeccompFeatures, SeccompThread, ThreadFilters, UnknownSeccompFeature};
 use vmm::signal_handler::register_signal_handlers;
 use vmm::snapshot::{SnapshotError, get_format_version};
 use vmm::vmm_config::instance_info::{InstanceInfo, VmState};
@@ -74,6 +74,8 @@ enum MainError {
     MetricsInitialization(MetricsConfigError),
     /// Seccomp error: {0}
     SeccompFilter(FilterError),
+    /// Invalid value for seccomp-features: {0}. Expected `all`, `none` or a comma-separated list of feature names
+    SeccompFeatures(UnknownSeccompFeature),
     /// Failed to resize fd table: {0}
     ResizeFdtable(ResizeFdTableError),
     /// RunWithApiError error: {0}
@@ -96,7 +98,9 @@ impl From<MainError> for FcExitCode {
     fn from(value: MainError) -> Self {
         match value {
             MainError::ParseArguments(_) => FcExitCode::ArgParsing,
-            MainError::InvalidLogLevel(_) => FcExitCode::BadConfiguration,
+            MainError::InvalidLogLevel(_) | MainError::SeccompFeatures(_) => {
+                FcExitCode::BadConfiguration
+            }
             MainError::RunWithApi(ApiServerError::MicroVMStoppedWithError(code)) => code,
             MainError::RunWithoutApiError(RunWithoutApiError::Shutdown(code)) => code,
             _ => FcExitCode::GenericError,
@@ -180,10 +184,21 @@ fn main_exec() -> Result<(), MainError> {
             .arg(
                 Argument::new("no-seccomp")
                     .takes_value(false)
-                    .forbids(vec!["seccomp-filter"])
+                    .forbids(vec!["seccomp-filter", "seccomp-features"])
                     .help(
                         "Optional parameter which allows starting and using a microVM without \
                          seccomp filtering. Not recommended.",
+                    ),
+            )
+            .arg(
+                Argument::new("seccomp-features")
+                    .takes_value(true)
+                    .forbids(vec!["no-seccomp"])
+                    .help(
+                        "Optional parameter which enables the seccomp rules of additional \
+                         features, on top of the ones the microVM configuration needs. Takes \
+                         `all`, `none` or a comma-separated list of feature names. For advanced \
+                         users.",
                     ),
             )
             .arg(
@@ -377,7 +392,7 @@ fn main_exec() -> Result<(), MainError> {
         init_metrics(metrics_config).map_err(MainError::MetricsInitialization)?;
     }
 
-    let mut seccomp_filters: BpfThreadMap = SeccompConfig::from_args(
+    let seccomp_filters: ThreadFilters = SeccompConfig::from_args(
         arguments.flag_present("no-seccomp"),
         arguments.single_value("seccomp-filter"),
     )
@@ -397,6 +412,12 @@ fn main_exec() -> Result<(), MainError> {
     let boot_timer_enabled = arguments.flag_present("boot-timer");
     let pci_enabled = arguments.flag_present("enable-pci");
     let api_enabled = !arguments.flag_present("no-api");
+    let cmd_line_seccomp_features = arguments
+        .single_value("seccomp-features")
+        .map(|list| list.parse())
+        .transpose()
+        .map_err(MainError::SeccompFeatures)?
+        .unwrap_or_default();
     let api_payload_limit = arg_parser
         .arguments()
         .single_value("http-api-max-payload-size")
@@ -443,29 +464,27 @@ fn main_exec() -> Result<(), MainError> {
             ProcessTimeReporter::new(start_time_us, start_time_cpu_us, parent_cpu_time_us);
 
         api_server_adapter::run_with_api(
-            &mut seccomp_filters,
+            &seccomp_filters,
             vmm_config_json,
             bind_path,
             instance_info,
             process_time_reporter,
             boot_timer_enabled,
             pci_enabled,
+            cmd_line_seccomp_features,
             api_payload_limit,
             mmds_size_limit,
             metadata_json.as_deref(),
         )
         .map_err(MainError::RunWithApi)
     } else {
-        let seccomp_filters: BpfThreadMap = seccomp_filters
-            .into_iter()
-            .filter(|(k, _)| k != "api")
-            .collect();
         run_without_api(
             &seccomp_filters,
             vmm_config_json,
             instance_info,
             boot_timer_enabled,
             pci_enabled,
+            cmd_line_seccomp_features,
             mmds_size_limit,
             metadata_json.as_deref(),
         )
@@ -585,15 +604,17 @@ pub enum BuildFromJsonError {
 // Configure and start a microVM as described by the command-line JSON.
 #[allow(clippy::too_many_arguments)]
 fn build_microvm_from_json(
-    seccomp_filters: &BpfThreadMap,
+    seccomp_filters: &ThreadFilters,
     event_manager: &mut EventManager,
     config_json: String,
     instance_info: InstanceInfo,
     boot_timer_enabled: bool,
     pci_enabled: bool,
+    api_enabled: bool,
+    cmd_line_seccomp_features: SeccompFeatures,
     mmds_size_limit: usize,
     metadata_json: Option<&str>,
-) -> Result<Arc<Mutex<vmm::Vmm>>, BuildFromJsonError> {
+) -> Result<(Arc<Mutex<vmm::Vmm>>, SeccompFeatures), BuildFromJsonError> {
     let vmm_config = serde_json::from_slice(config_json.as_bytes())
         .map_err(|err| BuildFromJsonError::ParseFromJson(err.into()))?;
     let mut vm_resources = VmResources::from_config(
@@ -605,7 +626,9 @@ fn build_microvm_from_json(
     )
     .map_err(BuildFromJsonError::ParseFromJson)?;
     vm_resources.boot_timer = boot_timer_enabled;
-    let vmm = if let Some(enclave_config) = &vm_resources.enclave {
+    vm_resources.api_enabled = api_enabled;
+    vm_resources.cmd_line_seccomp_features = cmd_line_seccomp_features;
+    let built = if let Some(enclave_config) = &vm_resources.enclave {
         vmm::nitro_enclave::enclave_builder::build_and_boot_enclave(
             &instance_info,
             &vm_resources,
@@ -626,7 +649,7 @@ fn build_microvm_from_json(
 
     info_unrestricted!("Successfully started microvm that was configured from one single json");
 
-    Ok(vmm)
+    Ok(built)
 }
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -635,18 +658,18 @@ enum RunWithoutApiError {
     Shutdown(FcExitCode),
     /// Failed to build MicroVM from Json: {0}
     BuildMicroVMFromJson(BuildFromJsonError),
-    /// Missing vmm seccomp filter
-    MissingSeccompFilter,
     /// Failed to install vmm seccomp filter: {0}
     SeccompFilter(vmm::seccomp::InstallationError),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_without_api(
-    seccomp_filters: &BpfThreadMap,
+    seccomp_filters: &ThreadFilters,
     config_json: Option<String>,
     instance_info: InstanceInfo,
     bool_timer_enabled: bool,
     pci_enabled: bool,
+    cmd_line_seccomp_features: SeccompFeatures,
     mmds_size_limit: usize,
     metadata_json: Option<&str>,
 ) -> Result<(), RunWithoutApiError> {
@@ -657,7 +680,7 @@ fn run_without_api(
     event_manager.add_subscriber(firecracker_metrics.clone());
 
     // Build the microVm. We can ignore VmResources since it's not used without api.
-    let vmm = build_microvm_from_json(
+    let (vmm, seccomp_features) = build_microvm_from_json(
         seccomp_filters,
         &mut event_manager,
         // Safe to unwrap since '--no-api' requires this to be set.
@@ -665,18 +688,16 @@ fn run_without_api(
         instance_info,
         bool_timer_enabled,
         pci_enabled,
+        false,
+        cmd_line_seccomp_features,
         mmds_size_limit,
         metadata_json,
     )
     .map_err(RunWithoutApiError::BuildMicroVMFromJson)?;
 
     // INVARIANT: seccomp must be applied before entering the event loop.
-    vmm::seccomp::apply_filter(
-        seccomp_filters
-            .get("vmm")
-            .ok_or(RunWithoutApiError::MissingSeccompFilter)?,
-    )
-    .map_err(RunWithoutApiError::SeccompFilter)?;
+    let vmm_seccomp_filter = seccomp_filters.compose(SeccompThread::Vmm, seccomp_features);
+    vmm::seccomp::apply_filter(&vmm_seccomp_filter).map_err(RunWithoutApiError::SeccompFilter)?;
 
     // Start the metrics.
     firecracker_metrics

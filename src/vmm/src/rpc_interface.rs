@@ -21,7 +21,7 @@ use crate::logger::{LoggerConfig, info, warn, *};
 use crate::mmds::data_store::{self, Mmds, MmdsDatastoreError};
 use crate::persist::{CreateSnapshotError, RestoreFromSnapshotError, VmInfo};
 use crate::resources::VmmConfig;
-use crate::seccomp::BpfThreadMap;
+use crate::seccomp::{SeccompFeatures, ThreadFilters};
 use crate::vmm_config::balloon::{
     BalloonConfigError, BalloonDeviceConfig, BalloonStats, BalloonUpdateConfig,
     BalloonUpdateStatsConfig,
@@ -235,6 +235,8 @@ pub enum VmmActionError {
     DeviceNotRemovable(String),
     /// PCI is not enabled
     PciNotEnabled,
+    /// Hot-plugging drives that use the Async io engine requires `hotplug_async_drives`
+    AsyncDriveHotplugNotEnabled,
     /// PCI manager error: {0}
     PciManager(#[from] PciManagerError),
     /// Enclave device error: {0}
@@ -308,12 +310,13 @@ fn mmds_put_data(
 
 /// Enables pre-boot setup and instantiation of a Firecracker VMM.
 pub struct PrebootApiController<'a> {
-    seccomp_filters: &'a BpfThreadMap,
+    seccomp_filters: &'a ThreadFilters,
     instance_info: InstanceInfo,
     vm_resources: &'a mut VmResources,
     event_manager: &'a mut EventManager,
-    /// The [`Vmm`] object constructed through requests
-    pub built_vmm: Option<Arc<Mutex<Vmm>>>,
+    /// The [`Vmm`] object constructed through requests, with the seccomp features that the
+    /// filters of its vCPU threads were composed with
+    pub built_vmm: Option<(Arc<Mutex<Vmm>>, SeccompFeatures)>,
     // Configuring boot specific resources will set this to true.
     // Loading from snapshot will not be allowed once this is true.
     boot_path: bool,
@@ -369,7 +372,7 @@ pub enum BuildMicrovmFromRequestsError {
 impl<'a> PrebootApiController<'a> {
     /// Constructor for the PrebootApiController.
     pub fn new(
-        seccomp_filters: &'a BpfThreadMap,
+        seccomp_filters: &'a ThreadFilters,
         instance_info: InstanceInfo,
         vm_resources: &'a mut VmResources,
         event_manager: &'a mut EventManager,
@@ -387,10 +390,11 @@ impl<'a> PrebootApiController<'a> {
 
     /// Default implementation for the function that builds and starts a microVM.
     ///
-    /// Returns a populated `VmResources` object and a running `Vmm` object.
+    /// Returns a running `Vmm` object with the seccomp features that the filters of its vCPU
+    /// threads were composed with, for the calling thread to compose its own filter with.
     #[allow(clippy::too_many_arguments)]
     pub fn build_microvm_from_requests(
-        seccomp_filters: &BpfThreadMap,
+        seccomp_filters: &ThreadFilters,
         event_manager: &mut EventManager,
         instance_info: InstanceInfo,
         from_api: &std::sync::mpsc::Receiver<ApiRequest>,
@@ -398,13 +402,16 @@ impl<'a> PrebootApiController<'a> {
         api_event_fd: &vmm_sys_util::eventfd::EventFd,
         boot_timer_enabled: bool,
         pci_enabled: bool,
+        cmd_line_seccomp_features: SeccompFeatures,
         mmds_size_limit: usize,
         metadata_json: Option<&str>,
-    ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromRequestsError> {
+    ) -> Result<(Arc<Mutex<Vmm>>, SeccompFeatures), BuildMicrovmFromRequestsError> {
         let mut vm_resources = VmResources {
             boot_timer: boot_timer_enabled,
             mmds_size_limit,
             pci_enabled,
+            api_enabled: true,
+            cmd_line_seccomp_features,
             ..Default::default()
         };
 
@@ -452,8 +459,8 @@ impl<'a> PrebootApiController<'a> {
         }
 
         // Safe to unwrap because previous loop cannot end on None.
-        let vmm = preboot_controller.built_vmm.unwrap();
-        Ok(vmm)
+        let built = preboot_controller.built_vmm.unwrap();
+        Ok(built)
     }
 
     /// Handles the incoming preboot request and provides a response for it.
@@ -702,8 +709,8 @@ impl<'a> PrebootApiController<'a> {
                 self.event_manager,
                 self.seccomp_filters,
             )
-            .map(|vmm| {
-                self.built_vmm = Some(vmm);
+            .map(|built| {
+                self.built_vmm = Some(built);
                 VmmData::Empty
             })
             .map_err(|e| VmmActionError::StartMicrovm(StartMicrovmError::from(e)))
@@ -714,8 +721,8 @@ impl<'a> PrebootApiController<'a> {
                 self.event_manager,
                 self.seccomp_filters,
             )
-            .map(|vmm| {
-                self.built_vmm = Some(vmm);
+            .map(|built| {
+                self.built_vmm = Some(built);
                 VmmData::Empty
             })
             .inspect_err(|err| {
@@ -745,7 +752,7 @@ impl<'a> PrebootApiController<'a> {
         }
 
         // Restore VM from snapshot
-        let vmm = restore_from_snapshot(
+        let (vmm, seccomp_features) = restore_from_snapshot(
             &self.instance_info,
             self.event_manager,
             self.seccomp_filters,
@@ -767,7 +774,7 @@ impl<'a> PrebootApiController<'a> {
                 })?;
         }
         // Set the VM
-        self.built_vmm = Some(vmm);
+        self.built_vmm = Some((vmm, seccomp_features));
 
         debug!(
             "'load snapshot' VMM action took {} us.",
@@ -1160,7 +1167,7 @@ mod tests {
     use crate::HTTP_MAX_PAYLOAD_SIZE;
     use crate::builder::tests::default_vmm;
     use crate::mmds::data_store::MmdsVersion;
-    use crate::seccomp::BpfThreadMap;
+    use crate::seccomp::{ThreadFilters, get_empty_filters};
     use crate::vmm_config::snapshot::{
         MemBackendConfig, MemBackendType, SnapshotLoadHugePageConfig,
     };
@@ -1168,7 +1175,7 @@ mod tests {
     fn default_preboot<'a>(
         vm_resources: &'a mut VmResources,
         event_manager: &'a mut EventManager,
-        seccomp_filters: &'a BpfThreadMap,
+        seccomp_filters: &'a ThreadFilters,
     ) -> PrebootApiController<'a> {
         let instance_info = InstanceInfo::default();
         PrebootApiController::new(seccomp_filters, instance_info, vm_resources, event_manager)
@@ -1177,7 +1184,7 @@ mod tests {
     fn preboot_request(request: VmmAction) -> Result<VmmData, VmmActionError> {
         let mut vm_resources = VmResources::default();
         let mut evmgr = EventManager::new().unwrap();
-        let seccomp_filters = BpfThreadMap::new();
+        let seccomp_filters = get_empty_filters();
         let mut preboot = default_preboot(&mut vm_resources, &mut evmgr, &seccomp_filters);
         preboot.handle_preboot_request(request)
     }
@@ -1192,7 +1199,7 @@ mod tests {
             ..Default::default()
         };
         let mut evmgr = EventManager::new().unwrap();
-        let seccomp_filters = BpfThreadMap::new();
+        let seccomp_filters = get_empty_filters();
         let mut preboot = default_preboot(&mut vm_resources, &mut evmgr, &seccomp_filters);
         preboot.handle_preboot_request(request)
     }
@@ -1480,6 +1487,7 @@ mod tests {
                 pmem_overrides: vec![],
                 clock_realtime: false,
                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+                hotplug_async_drives: false,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetEntropyDevice(

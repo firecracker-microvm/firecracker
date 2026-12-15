@@ -22,7 +22,7 @@ use crate::nitro_enclave::ne_ioctl;
 use crate::nitro_enclave::ne_ioctl::NitroEnclavesDevFd;
 use crate::nitro_enclave::serial_console::ConsoleReader;
 use crate::resources::VmResources;
-use crate::seccomp::BpfThreadMap;
+use crate::seccomp::{SeccompFeatures, SeccompThread, ThreadFilters};
 use crate::utils::mib_to_bytes;
 use crate::vmm_config::boot_source::{
     BootConfig, DEFAULT_ENCLAVE_KERNEL_CMDLINE, append_root_device_cmdline, build_cmdline,
@@ -104,8 +104,6 @@ pub enum EnclaveBuilderError {
     AttachVsock(AttachDeviceError),
     /// Failed to start CPU-accounting threads: {0}
     Accounting(#[from] crate::nitro_enclave::cpu_accounting::AccountingError),
-    /// Required "vcpu" seccomp filter not found
-    MissingSeccompFilters,
     /// Invalid numa_nodes config: {0}
     NumaValidationError(String),
     /// A Nitro Enclave does not support a {0} device
@@ -191,6 +189,8 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
         track_dirty_pages,
         huge_pages,
         pcie_hotplug_ports,
+        // Only accepted along with `pcie_hotplug_ports`, which is rejected below.
+        hotplug_async_drives: _,
         mem_backend,
         #[cfg(feature = "gdb")]
         gdb_socket_path,
@@ -251,13 +251,16 @@ fn validate_supported_devices(vm_resources: &VmResources) -> Result<(), EnclaveB
 /// If `kernel_image_path` points to a pre-built EIF file (detected by magic bytes),
 /// it is loaded directly. Otherwise, an EIF is built from `kernel_image_path` +
 /// `initrd_path` + `boot_args`.
+///
+/// Returns the enclave with the seccomp features that the filters of its CPU accounting threads
+/// were composed with, for the thread that will run the enclave to compose its own filter with.
 pub fn build_and_boot_enclave(
     instance_info: &InstanceInfo,
     vm_resources: &VmResources,
     enclave_config: &EnclaveConfig,
     event_manager: &mut EventManager,
-    seccomp_filters: &BpfThreadMap,
-) -> Result<Arc<Mutex<Vmm>>, EnclaveBuilderError> {
+    seccomp_filters: &ThreadFilters,
+) -> Result<(Arc<Mutex<Vmm>>, SeccompFeatures), EnclaveBuilderError> {
     debug!("event_start: build microvm for boot");
     let boot_config = vm_resources
         .boot_source
@@ -421,7 +424,7 @@ pub fn build_and_boot_enclave(
     // Device attachment must happen before the VM is started.
     let mut device_manager = DeviceManager {
         virtio_devices: VirtioDevices::Enclave(NeDevices::default()),
-        blk_worker_filter: seccomp_filters.get("blk_worker").cloned(),
+        blk_worker_filter: seccomp_filters.blk_worker(),
         ..Default::default()
     };
     attach_enclave_devices(
@@ -470,6 +473,8 @@ pub fn build_and_boot_enclave(
         info!("Serial console reader started");
     }
 
+    let seccomp_features = vm_resources.enabled_seccomp_features();
+
     // CPU accounting (Parent-PID visibility): spawn one thread per enclave vCPU
     // that binds itself via NE_ACCOUNT_VCPU so the NE driver attributes that
     // vCPU's guest time to it. Gated strictly on cpu_accounting (NOT
@@ -477,16 +482,18 @@ pub fn build_and_boot_enclave(
     // Failures are fatal: the threads' handshake reports per-vCPU binding
     // errors and `?` aborts the launch.
     if enclave_config.cpu_accounting {
-        let vcpu_filter = seccomp_filters
-            .get("vcpu")
-            .ok_or(EnclaveBuilderError::MissingSeccompFilters)?
-            .clone();
-        let threads =
-            AccountingThreads::spawn(enclave_vm.enclave_fd(), vcpu_count as u32, vcpu_filter)?;
+        let vcpu_filter = seccomp_filters.compose(SeccompThread::Vcpu, seccomp_features);
+        let threads = AccountingThreads::spawn(
+            enclave_vm.enclave_fd(),
+            vcpu_count as u32,
+            Arc::new(vcpu_filter),
+        )?;
         info!("Spawned {vcpu_count} CPU-accounting threads");
         // Owned by the EnclaveVm so they are stopped + joined on its drop.
         enclave_vm.set_accounting_threads(threads);
     }
+
+    device_manager.async_io_allowed = seccomp_filters.allows_async_io(seccomp_features);
 
     let vmm = Vmm {
         instance_info: instance_info.clone(),
@@ -504,7 +511,7 @@ pub fn build_and_boot_enclave(
     event_manager.add_subscriber(vmm.clone());
     info!("Enclave boot complete");
 
-    Ok(vmm)
+    Ok((vmm, seccomp_features))
 }
 
 /// Attach enclave virtio devices to the enclave via the NE transport.

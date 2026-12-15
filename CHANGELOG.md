@@ -77,6 +77,26 @@ and this project adheres to
   [#6537](https://github.com/firecracker-microvm/firecracker/pull/6537): Added
   support for PCI device passthrough with VFIO. See
   [Device Passthrough](docs/device-passthrough.md) for details.
+- [#6287](https://github.com/firecracker-microvm/firecracker/pull/6287): Seccomp
+  rules can be tagged with the microVM features they are needed for (`api`,
+  `pci`, `hotplug`, `block`, `async-io`, `net`, `vsock`, `pmem`,
+  `memory-hotplug`). Firecracker now installs only the rules of the features a
+  microVM uses, derived from its configuration when the filters are installed;
+  when devices can be hot-plugged (`pcie_hotplug_ports` with the API), the rules
+  of all hot-pluggable device types are kept, apart from `async-io` (see
+  `hotplug_async_drives` below). Nitro Sandboxes and microVMs with passthrough
+  devices keep the rules of every feature. The device and API specific rules of
+  the default filters are tagged. The new optional `--seccomp-features`
+  parameter enables the rules of additional features (`all` or a comma-separated
+  list) on top of the derived ones. If a microVM is killed by seccomp after
+  upgrading, `--seccomp-features all` restores the untrimmed filters. See
+  [docs/seccomp.md](docs/seccomp.md#feature-tagged-rules).
+- [#6287](https://github.com/firecracker-microvm/firecracker/pull/6287): Added
+  the `hotplug_async_drives` machine-config option, also accepted when loading a
+  snapshot. It allows hot-plugging drives that use the `Async` io engine, which
+  is otherwise rejected because the seccomp filters of a microVM without such a
+  drive do not allow `io_uring` any more. The option is saved in snapshots. See
+  [docs/device-hotplug.md](docs/device-hotplug.md#hotplugging-drives-that-use-the-async-io-engine).
 
 ### Changed
 
@@ -178,6 +198,14 @@ and this project adheres to
   x86_64.
 - [#6548](https://github.com/firecracker-microvm/firecracker/pull/6548): Guests
   on AMD hosts no longer have a PMU, so `perf` falls back to software events.
+- [#6287](https://github.com/firecracker-microvm/firecracker/pull/6287): The
+  format of the binary filters produced by `seccompiler-bin` and consumed by
+  `--seccomp-filter` changed to carry the feature-tagged rules separately.
+  Custom filters must be recompiled with the `seccompiler-bin` of this release:
+  Firecracker refuses a filter in the older format with an error asking to
+  recompile it. `seccompiler-bin` now also rejects unknown keys in JSON filters
+  instead of ignoring them, so JSON filters with keys other than the documented
+  ones must drop them; rules and conditions may still carry a `comment`.
 
 ### Deprecated
 

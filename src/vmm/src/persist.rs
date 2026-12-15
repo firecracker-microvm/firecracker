@@ -31,7 +31,7 @@ use crate::devices::virtio::block::persist::BlockState;
 use crate::logger::{info, warn};
 use crate::mem_backend::{Handshake, HandshakeError};
 use crate::resources::VmResources;
-use crate::seccomp::BpfThreadMap;
+use crate::seccomp::{SeccompFeatures, ThreadFilters};
 use crate::snapshot::Snapshot;
 use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
@@ -62,6 +62,8 @@ pub struct VmInfo {
     pub huge_pages: HugePageConfig,
     /// Number of PCIe hot-plug ports
     pub pcie_hotplug_ports: u8,
+    /// Whether drives using the Async io engine can be hot-plugged
+    pub hotplug_async_drives: bool,
 }
 
 impl From<&VmResources> for VmInfo {
@@ -73,6 +75,7 @@ impl From<&VmResources> for VmInfo {
             boot_source: value.boot_source.config.clone(),
             huge_pages: value.machine_config.huge_pages,
             pcie_hotplug_ports: value.machine_config.pcie_hotplug_ports,
+            hotplug_async_drives: value.machine_config.hotplug_async_drives,
         }
     }
 }
@@ -87,6 +90,7 @@ impl From<&Vmm> for VmInfo {
             boot_source: value.boot_source_config.clone(),
             huge_pages: machine_config.huge_pages,
             pcie_hotplug_ports: machine_config.pcie_hotplug_ports,
+            hotplug_async_drives: machine_config.hotplug_async_drives,
         }
     }
 }
@@ -394,14 +398,15 @@ pub enum RestoreFromSnapshotGuestMemoryError {
     SharedMemfd(GuestMemoryFromUffdError),
 }
 
-/// Loads a Microvm snapshot producing a 'paused' Microvm.
+/// Loads a Microvm snapshot producing a 'paused' Microvm, returned with its seccomp features as
+/// [`builder::build_microvm_from_snapshot`] returns them.
 pub fn restore_from_snapshot(
     instance_info: &InstanceInfo,
     event_manager: &mut EventManager,
-    seccomp_filters: &BpfThreadMap,
+    seccomp_filters: &ThreadFilters,
     params: &LoadSnapshotParams,
     vm_resources: &mut VmResources,
-) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
+) -> Result<(Arc<Mutex<Vmm>>, SeccompFeatures), RestoreFromSnapshotError> {
     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
     match &mut microvm_state.device_states.virtio_state {
         VirtioDevicesState::Mmio(devices) => apply_device_overrides(devices, params)?,
@@ -442,6 +447,9 @@ pub fn restore_from_snapshot(
             track_dirty_pages: Some(track_dirty_pages),
             huge_pages: Some(params.huge_pages.resolve(microvm_state.vm_info.huge_pages)),
             pcie_hotplug_ports: Some(microvm_state.vm_info.pcie_hotplug_ports),
+            hotplug_async_drives: Some(
+                microvm_state.vm_info.hotplug_async_drives || params.hotplug_async_drives,
+            ),
             mem_backend: Some(None),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
@@ -858,6 +866,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            hotplug_async_drives: false,
         }
     }
 

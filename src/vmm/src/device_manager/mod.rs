@@ -60,7 +60,7 @@ use crate::snapshot::Persist;
 use crate::utils::{open_file_nonblock, set_stdout_nonblocking};
 use crate::vmm_config::HotplugDeviceConfig;
 use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
-use crate::vmm_config::drive::{BlockDeviceConfig, DriveError};
+use crate::vmm_config::drive::{BlockDeviceConfig, DriveError, FileEngineType};
 use crate::vmm_config::mmds::MmdsConfigError;
 use crate::vmm_config::net::{NetBuilder, NetworkInterfaceConfig, NetworkInterfaceError};
 use crate::vmm_config::pmem::{PmemConfig, PmemConfigError};
@@ -142,6 +142,11 @@ pub struct DeviceManager {
     pub virtio_devices: VirtioDevices,
     /// Seccomp filter installed on block worker threads
     pub blk_worker_filter: Option<Arc<BpfProgram>>,
+    /// Whether a drive that uses the Async io engine can be hot-plugged: the seccomp filters have
+    /// to allow the io_uring it needs, as they also do with `--no-seccomp` and when they are
+    /// custom ones that do not tag their io_uring rules. It is for the builder to say, once it
+    /// knows the seccomp features of the microVM. No such drive is accepted before that.
+    pub async_io_allowed: bool,
 }
 
 fn device_passthrough_incompatibility_error(dev_type: VirtioDeviceType) -> Option<ResourcesError> {
@@ -267,6 +272,7 @@ impl DeviceManager {
             acpi_devices: ACPIDeviceManager::default(),
             virtio_devices: Self::create_virtio_devices(pci_enabled, vm, pcie_hotplug_ports)?,
             blk_worker_filter,
+            async_io_allowed: false,
         })
     }
 
@@ -575,6 +581,14 @@ impl DeviceManager {
             ));
         }
 
+        // Settle where the device goes before building it: a device that no root port can take
+        // is not worth building. The port stays free until the device is attached, as nothing
+        // else has access to the device manager meanwhile.
+        let sbdf = self
+            .pci_devices()
+            .map(|pci_devices| pci_devices.next_sbdf(PciPlacement::SecondaryBus))
+            .transpose()?;
+
         let device = match config {
             HotplugDeviceConfig::Block(cfg) => self.hotplug_make_block(cfg)?,
             HotplugDeviceConfig::Pmem(cfg) => {
@@ -591,30 +605,10 @@ impl DeviceManager {
         match &mut self.virtio_devices {
             VirtioDevices::Pci(pci_devices) => {
                 let kvm_vm = vm.as_kvm().expect("PCI virtio transport requires KVM VM");
+                let sbdf = sbdf.expect("PCI virtio transport chose the address of the device");
                 pci_devices
-                    .attach_pci_virtio_device(
-                        kvm_vm,
-                        dev_id,
-                        device,
-                        event_manager,
-                        PciPlacement::SecondaryBus,
-                    )
-                    .map_err(VmmActionError::PciManager)?;
-
-                let bus = pci_devices
-                    .get_virtio_device(device_id.0, &device_id.1)
-                    .expect("device was just attached")
-                    .lock()
-                    .expect("Poisoned lock")
-                    .sbdf
-                    .bus();
-
-                // Notify the guest that a device has been attached
-                if let Some(port) = pci_devices.pci_segment().root_port_for_bus(bus) {
-                    port.lock().expect("Poisoned lock").plug();
-                }
-
-                Ok(())
+                    .hotplug_virtio_device_at(kvm_vm, dev_id, device, event_manager, sbdf)
+                    .map_err(VmmActionError::PciManager)
             }
             VirtioDevices::Enclave(ne_devices) => {
                 let enclave_vm = vm
@@ -657,6 +651,9 @@ impl DeviceManager {
     ) -> Result<Arc<Mutex<dyn VirtioDevice>>, VmmActionError> {
         if config.is_root_device {
             return Err(DriveError::RootBlockDeviceAlreadyAdded.into());
+        }
+        if !self.async_io_allowed && config.file_engine_type == Some(FileEngineType::Async) {
+            return Err(VmmActionError::AsyncDriveHotplugNotEnabled);
         }
 
         let mut block = Block::new(config).map_err(DriveError::CreateBlockDevice)?;
@@ -1069,6 +1066,7 @@ impl<'a> Persist<'a> for DeviceManager {
             acpi_devices,
             virtio_devices,
             blk_worker_filter: constructor_args.blk_worker_filter,
+            async_io_allowed: false,
         })
     }
 }
@@ -1085,10 +1083,11 @@ pub(crate) mod tests {
     use crate::devices::acpi::vmclock::VmClock;
     use crate::devices::acpi::vmgenid::VmGenId;
     use crate::devices::virtio::block::CacheType;
+    use crate::devices::virtio::block::virtio::VirtioBlockError;
     use crate::pci::PciSBDF;
     use crate::rpc_interface::VmmActionError;
     use crate::vmm_config::HotplugDeviceConfig;
-    use crate::vmm_config::drive::{BlockDeviceConfig, DriveError};
+    use crate::vmm_config::drive::{BlockDeviceConfig, DriveError, FileEngineType};
     use crate::vmm_config::machine_config::MachineConfigError;
     use crate::vmm_config::net::{NetworkInterfaceConfig, NetworkInterfaceError};
     use crate::vmm_config::pmem::{PmemConfig, PmemConfigError};
@@ -1120,6 +1119,7 @@ pub(crate) mod tests {
             acpi_devices,
             virtio_devices,
             blk_worker_filter: None,
+            async_io_allowed: false,
         }
     }
 
@@ -1252,6 +1252,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_hotplug_without_free_port() {
+        let mut evt_manager = EventManager::new().unwrap();
+        let mut vmm = default_vmm_with_pci();
+        let f = TempFile::new().unwrap();
+
+        // The request fails before its device is built, which would reject a root device.
+        let cfg = HotplugDeviceConfig::Block(make_hotplug_block_cfg("block0", &f, true));
+        assert!(matches!(
+            vmm.hotplug_device(cfg, &mut evt_manager),
+            Err(VmmActionError::PciManager(PciManagerError::NoFreeRootPort))
+        ));
+    }
+
+    #[test]
     fn test_hotplug_block() {
         let mut evt_manager = EventManager::new().unwrap();
         let mut vmm = default_vmm_with_hotplug_ports(2);
@@ -1308,6 +1322,51 @@ pub(crate) mod tests {
                 .virtio_devices
                 .contains_key(&device_id)
         );
+    }
+
+    #[test]
+    fn test_hotplug_async_block() {
+        let mut evt_manager = EventManager::new().unwrap();
+        let mut vmm = default_vmm_with_hotplug_ports(1);
+        let f = TempFile::new().unwrap();
+        let device_id = (VirtioDeviceType::Block, "block0".to_string());
+        let async_drive = || {
+            let mut cfg = make_hotplug_block_cfg("block0", &f, false);
+            cfg.file_engine_type = Some(FileEngineType::Async);
+            HotplugDeviceConfig::Block(cfg)
+        };
+
+        // No builder has said that the seccomp filters allow io_uring.
+        assert!(matches!(
+            vmm.hotplug_device(async_drive(), &mut evt_manager),
+            Err(VmmActionError::AsyncDriveHotplugNotEnabled)
+        ));
+        assert!(
+            !pci_devices(&vmm.device_manager)
+                .virtio_devices
+                .contains_key(&device_id)
+        );
+        // That is not what stops a microVM that cannot hot-plug at all.
+        let mut mmio_vmm = default_vmm();
+        assert!(matches!(
+            mmio_vmm.hotplug_device(async_drive(), &mut evt_manager),
+            Err(VmmActionError::PciNotEnabled)
+        ));
+
+        // They allow it, or there are no filters at all.
+        vmm.device_manager.async_io_allowed = true;
+        match vmm.hotplug_device(async_drive(), &mut evt_manager) {
+            Ok(()) => assert!(
+                pci_devices(&vmm.device_manager)
+                    .virtio_devices
+                    .contains_key(&device_id)
+            ),
+            // Hosts without io_uring support cannot create the async engine.
+            Err(VmmActionError::DriveConfig(DriveError::CreateBlockDevice(
+                BlockError::VirtioBackend(VirtioBlockError::FileEngine(_)),
+            ))) => {}
+            Err(err) => panic!("unexpected error: {err}"),
+        }
     }
 
     #[test]

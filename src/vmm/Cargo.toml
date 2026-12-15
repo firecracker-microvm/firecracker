@@ -48,7 +48,7 @@ serde_json = "1.0.150"
 slab = "0.4.12"
 thiserror = "2.0.18"
 userfaultfd = "0.9.0"
-utils = { path = "../utils" }
+utils = { path = "../utils", features = ["seccomp"] }
 vfio-bindings = "0.7.0"
 vfio-ioctls = { version = "0.10.1", default-features = false, features = ["kvm"] }
 vhost = { version = "0.18.0", features = ["vhost-user-frontend"] }

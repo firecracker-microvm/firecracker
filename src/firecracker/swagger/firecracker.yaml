@@ -1858,6 +1858,13 @@ definitions:
           hot-plugged device, so this is the maximum number of devices that
           can be hot-plugged into the VM. Requires PCI to be enabled with the
           --enable-pci command line flag.
+      hotplug_async_drives:
+        type: boolean
+        default: false
+        description: >-
+          Allows hot-plugging drives that use the Async io engine. Enabling it
+          keeps the io_uring system calls in the seccomp filters. Requires
+          pcie_hotplug_ports to reserve hot-plug ports.
       mem_backend:
         $ref: "#/definitions/MemoryBackend"
         x-nullable: true
@@ -2237,6 +2244,14 @@ definitions:
           memory-mapping behavior. Explicit hugetlbfs (`2M`) pages require the
           `Uffd` or `SharedMemfd` memory backend. With either of them, the
           effectiveness of transparent huge pages may be limited.
+      hotplug_async_drives:
+        type: boolean
+        default: false
+        description:
+          Allows hot-plugging drives that use the Async io engine into the
+          restored microVM. A snapshot of a microVM that allowed it keeps
+          allowing it; this option can only enable it. Requires a snapshot of a
+          microVM with PCIe hot-plug ports.
 
 
   TokenBucket:
