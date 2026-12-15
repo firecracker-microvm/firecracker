@@ -50,7 +50,7 @@ mod ioctls {
     ioctl_iow_nr!(KVM_HAS_DEVICE_ATTR, KVMIO, 0xe3, kvm_device_attr);
 }
 
-/// A set of MSRs that should be restored separately after all other MSRs have already been restored
+/// Keep these MSRs last for older readers that restore the chunks in order.
 const DEFERRED_MSRS: [u32; 1] = [
     // MSR_IA32_TSC_DEADLINE must be restored after MSR_IA32_TSC, otherwise we risk "losing" timer
     // interrupts across the snapshot restore boundary (due to KVM querying MSR_IA32_TSC upon
@@ -489,7 +489,7 @@ impl KvmVcpu {
     }
 
     /// Restores the guest clock of this vCPU: moves its TSC back to its value in a snapshot, and
-    /// arms the TSC deadline timer again from there.
+    /// arms the TSC deadline timer from there.
     ///
     /// Returns the resulting TSC offset where KVM exposes it. The vCPU must not be running.
     pub fn restore_clock(&self, restore: &TscRestore) -> Result<Option<i64>, KvmVcpuError> {
@@ -524,11 +524,18 @@ impl KvmVcpu {
                 (offset, state.deadline)
             }
         };
-        // KVM arms the deadline timer from the value the TSC has when the deadline is written.
+        self.restore_tsc_deadline(deadline)?;
+        Ok(offset)
+    }
+
+    /// Arms the saved LAPIC timer once this vCPU is on its final TSC.
+    pub(crate) fn restore_tsc_deadline(&self, deadline: Option<u64>) -> Result<(), KvmVcpuError> {
         if let Some(deadline) = deadline {
             self.set_msr(MSR_IA32_TSC_DEADLINE, deadline)?;
+        } else {
+            warn!("No saved TSC deadline for vCPU {}", self.index);
         }
-        Ok(offset)
+        Ok(())
     }
 
     /// Reads the guest's shadow stack pointer (SSP). KVM only has it if the guest CPUID has SHSTK.
@@ -877,7 +884,8 @@ impl KvmVcpu {
         self.fd.set_tsc_khz(tsc_freq).map_err(SetTscError)
     }
 
-    /// Use provided state to populate KVM internal state.
+    /// Restores the vCPU except for its TSC deadline. The caller must restore the deadline
+    /// after synchronizing the TSCs, or leave it to [`Self::restore_clock`] on first resume.
     pub fn restore_state(&mut self, state: &VcpuState) -> Result<(), KvmVcpuError> {
         // Ordering requirements:
         //
@@ -932,8 +940,15 @@ impl KvmVcpu {
         self.fd
             .set_lapic(&state.lapic)
             .map_err(KvmVcpuError::VcpuSetLapic)?;
+        // KVM arms the timer against the TSC at the time of the write. Moving the TSC back
+        // afterwards cannot retract an interrupt already posted to the LAPIC. Filter by index
+        // rather than assuming the deadline is in a chunk of its own.
         for msrs in &state.saved_msrs {
-            self.set_msrs(msrs)?;
+            let mut msrs = msrs.clone();
+            msrs.retain(|msr| msr.index != MSR_IA32_TSC_DEADLINE);
+            if !msrs.as_slice().is_empty() {
+                self.set_msrs(&msrs)?;
+            }
         }
         // After CPUID: KVM only has the register if the guest CPUID has SHSTK.
         if let Some(guest_ssp) = state.guest_ssp {
@@ -1149,6 +1164,38 @@ pub(crate) mod tests {
         vm.setup_irqchip().unwrap();
         let vcpu = KvmVcpu::new(0, &vm).unwrap();
         (vm, vcpu)
+    }
+
+    #[test]
+    fn test_restore_tsc_deadline() {
+        use zerocopy::IntoBytes;
+
+        use crate::utils::byte_order;
+
+        // Older kernels rely on userspace to advertise deadline mode in CPUID.
+        let (vm, source) = setup_vcpu(0x1000);
+        let cpuid = Cpuid::try_from(vm.kvm().supported_cpuid.clone()).unwrap();
+        source.configure_cpuid(&cpuid, 1, false).unwrap();
+        let mut state = source.save_state().unwrap();
+        let regs = state.lapic.regs.as_mut_bytes();
+        byte_order::write_le_u32(&mut regs[0xf0..], 0x1ff); // Enable the LAPIC.
+        byte_order::write_le_u32(&mut regs[0x320..], (2 << 17) | 0xec); // TSC deadline mode.
+
+        // Put both MSRs in the same chunk. Only the deadline should wait for resume.
+        let tsc = 1 << 50;
+        let deadline = 1 << 62;
+        state.saved_msrs = vec![msrs_from_entries(&[
+            (MSR_IA32_TSC, tsc),
+            (MSR_IA32_TSC_DEADLINE, deadline),
+        ])];
+        let (_vm, mut vcpu) = setup_vcpu(0x1000);
+        vcpu.restore_state(&state).unwrap();
+        assert!(vcpu.get_msr(MSR_IA32_TSC).unwrap().wrapping_sub(tsc) < 1 << 40);
+        assert_eq!(vcpu.get_msr(MSR_IA32_TSC_DEADLINE).unwrap(), 0);
+
+        let saved = state.tsc_state().unwrap();
+        vcpu.restore_clock(&TscRestore::Rewind(saved)).unwrap();
+        assert_eq!(vcpu.get_msr(MSR_IA32_TSC_DEADLINE).unwrap(), deadline);
     }
 
     #[test]
