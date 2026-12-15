@@ -7,9 +7,10 @@
 
 use std::ffi::CString;
 use std::fmt::Debug;
+use std::num::TryFromIntError;
 
 use aws_lc_rs::rand;
-use vm_fdt::{Error as VmFdtError, FdtWriter, FdtWriterNode};
+use vm_fdt::{Error as VmFdtError, FdtWriter};
 use vm_memory::{GuestMemoryBackend, GuestMemoryError, GuestMemoryRegion};
 
 use super::cache_info::{CacheEntry, read_cache_config};
@@ -41,6 +42,12 @@ const GPIO_PL061_PHANDLE: u32 = 4;
 // So, we start the indexing of the phandles used from a really big number and then subtract from
 // it as we need more and more phandle for each cache representation.
 const LAST_CACHE_PHANDLE: u32 = 4000;
+
+// Phandle base for cpu@N nodes.  Placed above LAST_CACHE_PHANDLE so the cpu
+// phandle range never collides with the cache phandles (which count DOWN
+// from LAST_CACHE_PHANDLE).  Used by /cpus/cpu-map/cluster*/core*/thread*/cpu
+// references for per-core distinct CPUs visible in the guest.
+const CPU_PHANDLE_BASE: u32 = 4001;
 // Read the documentation specified when appending the root node to the FDT.
 const ADDRESS_CELLS: u32 = 0x2;
 const SIZE_CELLS: u32 = 0x2;
@@ -65,6 +72,8 @@ pub enum FdtError {
     CreateFdt(#[from] VmFdtError),
     /// Guest memory region of {0} bytes is smaller than the reserved system memory size of {1} bytes.
     GuestMemoryTooSmall(u64, u64),
+    /// Integer conversion error: {0}
+    IntConversion(#[from] TryFromIntError),
     /// Read cache info error: {0}
     ReadCacheInfo(String),
     /// Failure in writing FDT in memory: {0}
@@ -76,6 +85,7 @@ pub enum FdtError {
 pub fn create_fdt(
     guest_mem: &GuestMemoryMmap,
     vcpu_mpidr: Vec<u64>,
+    smt: bool,
     cmdline: CString,
     device_manager: &DeviceManager,
     gic_device: &GICDevice,
@@ -98,7 +108,7 @@ pub fn create_fdt(
     // This is not mandatory but we use it to point the root node to the node
     // containing description of the interrupt controller for this VM.
     fdt_writer.property_u32("interrupt-parent", GIC_PHANDLE)?;
-    create_cpu_nodes(&mut fdt_writer, &vcpu_mpidr)?;
+    create_cpu_nodes(&mut fdt_writer, &vcpu_mpidr, smt)?;
     create_memory_node(&mut fdt_writer, guest_mem)?;
     create_chosen_node(&mut fdt_writer, cmdline, initrd)?;
     create_gic_node(&mut fdt_writer, gic_device)?;
@@ -121,7 +131,7 @@ pub fn create_fdt(
 }
 
 // Following are the auxiliary function for creating the different nodes that we append to our FDT.
-fn create_cpu_nodes(fdt: &mut FdtWriter, vcpu_mpidr: &[u64]) -> Result<(), FdtError> {
+fn create_cpu_nodes(fdt: &mut FdtWriter, vcpu_mpidr: &[u64], smt: bool) -> Result<(), FdtError> {
     // Since the L1 caches are not shareable among CPUs and they are direct attributes of the
     // cpu in the device tree, we process the L1 and non-L1 caches separately.
     // We use sysfs for extracting the cache information.
@@ -130,13 +140,34 @@ fn create_cpu_nodes(fdt: &mut FdtWriter, vcpu_mpidr: &[u64]) -> Result<(), FdtEr
     // We use sysfs for extracting the cache information.
     read_cache_config(&mut l1_caches, &mut non_l1_caches)
         .map_err(|err| FdtError::ReadCacheInfo(err.to_string()))?;
+    create_cpu_nodes_with_caches(fdt, vcpu_mpidr, smt, &l1_caches, non_l1_caches)
+}
 
+fn create_cpu_nodes_with_caches(
+    fdt: &mut FdtWriter,
+    vcpu_mpidr: &[u64],
+    smt: bool,
+    l1_caches: &[CacheEntry],
+    mut non_l1_caches: Vec<CacheEntry>,
+) -> Result<(), FdtError> {
     // See https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/arm/cpus.yaml.
     let cpus = fdt.begin_node("cpus")?;
     // As per documentation, on ARM v8 64-bit systems value should be set to 2.
     fdt.property_u32("#address-cells", 0x02)?;
     fdt.property_u32("#size-cells", 0x0)?;
     let num_cpus = vcpu_mpidr.len();
+    let threads_per_core = if smt && num_cpus > 1 { 2 } else { 1 };
+
+    // A non-L1 cache must cover whole cores, otherwise thread siblings in the cpu-map would
+    // see separate caches, which no physical machine has. Round the host-derived count up
+    // instead of overwriting it so that caches shared by more than one core on the host
+    // (e.g. a cluster-wide L2) keep their wider sharing.
+    for cache in non_l1_caches.iter_mut() {
+        cache.cpus_per_unit = cache
+            .cpus_per_unit
+            .next_multiple_of(u16::try_from(threads_per_core)?);
+    }
+
     for (cpu_index, mpidr) in vcpu_mpidr.iter().enumerate() {
         let cpu = fdt.begin_node(&format!("cpu@{:x}", cpu_index))?;
         fdt.property_string("device_type", "cpu")?;
@@ -147,6 +178,14 @@ fn create_cpu_nodes(fdt: &mut FdtWriter, vcpu_mpidr: &[u64]) -> Result<(), FdtEr
         // Set the field to first 24 bits of the MPIDR - Multiprocessor Affinity Register.
         // See http://infocenter.arm.com/help/index.jsp?topic=/com.arm.doc.ddi0488c/BABHBJCI.html.
         fdt.property_u64("reg", mpidr & 0x7FFFFF)?;
+        // Phandle so the /cpus/cpu-map nodes (emitted after this loop) can
+        // reference this cpu via `cpu = <&cpuN>`.  Without an explicit
+        // phandle, the cpu-map references would not resolve and the Linux
+        // FDT topology parser would skip the cpu-map entirely.
+        if threads_per_core > 1 {
+            let cpu_phandle = CPU_PHANDLE_BASE + u32::try_from(cpu_index)?;
+            fdt.property_u32("phandle", cpu_phandle)?;
+        }
 
         for cache in l1_caches.iter() {
             // Please check out
@@ -166,62 +205,84 @@ fn create_cpu_nodes(fdt: &mut FdtWriter, vcpu_mpidr: &[u64]) -> Result<(), FdtEr
         // Some of the non-l1 caches can be shared amongst CPUs. You can see an example of a shared
         // scenario in https://github.com/devicetree-org/devicetree-specification/releases/download/v0.3/devicetree-specification-v0.3.pdf,
         // 3.8.1 Example.
-        let mut prev_level = 1;
-        let mut cache_node: Option<FdtWriterNode> = None;
-        for cache in non_l1_caches.iter() {
-            // We append the next-level-cache node (the node that specifies the cache hierarchy)
-            // in the next iteration. For example,
-            // L2-cache {
-            //      cache-size = <0x8000> ----> first iteration
-            //      next-level-cache = <&l3-cache> ---> second iteration
-            // }
-            // The cpus per unit cannot be 0 since the sysfs will also include the current cpu
-            // in the list of shared cpus so it needs to be at least 1. Firecracker trusts the host.
-            // The operation is safe since we already checked when creating cache attributes that
-            // cpus_per_unit is not 0 (.e look for mask_str2bit_count function).
-            let cache_phandle = LAST_CACHE_PHANDLE
+        // The cpus per unit cannot be 0 since the sysfs will also include the current cpu
+        // in the list of shared cpus so it needs to be at least 1. Firecracker trusts the host.
+        // The operation is safe since we already checked when creating cache attributes that
+        // cpus_per_unit is not 0 (.e look for mask_str2bit_count function).
+        let cache_phandle = |cache: &CacheEntry| {
+            LAST_CACHE_PHANDLE
                 - u32::try_from(
                     num_cpus * (cache.level - 2) as usize
                         + cpu_index / cache.cpus_per_unit as usize,
                 )
-                .unwrap(); // Safe because the number of CPUs is bounded
+                .unwrap() // Safe because the number of CPUs is bounded
+        };
 
-            if prev_level != cache.level {
-                fdt.property_u32("next-level-cache", cache_phandle)?;
-                if prev_level > 1 && cache_node.is_some() {
-                    fdt.end_node(cache_node.take().unwrap())?;
-                }
-            }
-
-            if cpu_index % cache.cpus_per_unit as usize == 0 {
-                cache_node = Some(fdt.begin_node(&format!(
-                    "l{}-{}-cache",
-                    cache.level,
-                    cpu_index / cache.cpus_per_unit as usize
-                ))?);
-                fdt.property_u32("phandle", cache_phandle)?;
-                fdt.property_string("compatible", "cache")?;
-                fdt.property_u32("cache-level", u32::from(cache.level))?;
-                if let Some(size) = cache.size_ {
-                    fdt.property_u32(cache.type_.of_cache_size(), size)?;
-                }
-                if let Some(line_size) = cache.line_size {
-                    fdt.property_u32(cache.type_.of_cache_line_size(), u32::from(line_size))?;
-                }
-                if let Some(number_of_sets) = cache.number_of_sets {
-                    fdt.property_u32(cache.type_.of_cache_sets(), number_of_sets)?;
-                }
-                if let Some(cache_type) = cache.type_.of_cache_type() {
-                    fdt.property_null(cache_type)?;
-                }
-                prev_level = cache.level;
-            }
+        // The cpu links to its first non-L1 cache and each cache node links to the next level
+        // up, written once by the first cpu sharing the cache, so that a node never carries
+        // more than one next-level-cache.
+        if let Some(cache) = non_l1_caches.first() {
+            fdt.property_u32("next-level-cache", cache_phandle(cache))?;
         }
-        if let Some(node) = cache_node {
-            fdt.end_node(node)?;
+        for (index, cache) in non_l1_caches.iter().enumerate() {
+            if cpu_index % cache.cpus_per_unit as usize != 0 {
+                continue;
+            }
+            let cache_node = fdt.begin_node(&format!(
+                "l{}-{}-cache",
+                cache.level,
+                cpu_index / cache.cpus_per_unit as usize
+            ))?;
+            fdt.property_u32("phandle", cache_phandle(cache))?;
+            fdt.property_string("compatible", "cache")?;
+            fdt.property_u32("cache-level", u32::from(cache.level))?;
+            if let Some(size) = cache.size_ {
+                fdt.property_u32(cache.type_.of_cache_size(), size)?;
+            }
+            if let Some(line_size) = cache.line_size {
+                fdt.property_u32(cache.type_.of_cache_line_size(), u32::from(line_size))?;
+            }
+            if let Some(number_of_sets) = cache.number_of_sets {
+                fdt.property_u32(cache.type_.of_cache_sets(), number_of_sets)?;
+            }
+            if let Some(cache_type) = cache.type_.of_cache_type() {
+                fdt.property_null(cache_type)?;
+            }
+            if let Some(next) = non_l1_caches[index + 1..]
+                .iter()
+                .find(|next| next.level > cache.level)
+            {
+                fdt.property_u32("next-level-cache", cache_phandle(next))?;
+            }
+            fdt.end_node(cache_node)?;
         }
 
         fdt.end_node(cpu)?;
+    }
+    // Emit /cpus/cpu-map only when there are thread siblings to describe, so that
+    // guests without SMT keep the topology Linux derives on its own.
+    // Minimal viable shape: single cluster containing N cores. Mirrors
+    // crosvm/aarch64/src/fdt.rs::create_cpu_nodes. A real multi-cluster layout
+    // (matching host SoC topology) can be a follow-up once a config knob exists.
+    //
+    // Binding: Linux Documentation/devicetree/bindings/cpu/cpu-topology.txt
+    if threads_per_core > 1 {
+        let num_cores = num_cpus / threads_per_core;
+
+        let cpu_map = fdt.begin_node("cpu-map")?;
+        let cluster0 = fdt.begin_node("cluster0")?;
+        for core_index in 0..num_cores {
+            let core = fdt.begin_node(&format!("core{core_index}"))?;
+            for thread_index in 0..threads_per_core {
+                let cpu_index = core_index * threads_per_core + thread_index;
+                let thread = fdt.begin_node(&format!("thread{thread_index}"))?;
+                fdt.property_u32("cpu", CPU_PHANDLE_BASE + u32::try_from(cpu_index)?)?;
+                fdt.end_node(thread)?;
+            }
+            fdt.end_node(core)?;
+        }
+        fdt.end_node(cluster0)?;
+        fdt.end_node(cpu_map)?;
     }
     fdt.end_node(cpus)?;
 
@@ -650,6 +711,138 @@ mod tests {
     }
 
     #[test]
+    fn test_create_cpu_nodes_without_smt() {
+        // MPIDR values as KVM defaults them: Aff0 holds the vcpu index.
+        let mpidrs = [0x8000_0000, 0x8000_0001];
+        let mut fdt = FdtWriter::new().unwrap();
+        let root = fdt.begin_node("").unwrap();
+        create_cpu_nodes(&mut fdt, &mpidrs, false).unwrap();
+        fdt.end_node(root).unwrap();
+
+        let generated_fdt = device_tree::DeviceTree::load(&fdt.finish().unwrap()).unwrap();
+
+        // Without SMT the cpus node is left as it was before cpu-map support.
+        assert!(generated_fdt.find("/cpus/cpu-map").is_none());
+        for cpu_index in 0..mpidrs.len() {
+            let cpu = generated_fdt
+                .find(&format!("/cpus/cpu@{cpu_index:x}"))
+                .unwrap();
+            assert_eq!(cpu.prop_u32("phandle").ok(), None);
+        }
+    }
+
+    #[test]
+    fn test_create_cpu_nodes_with_smt() {
+        let mpidrs = [0x8000_0000, 0x8000_0001, 0x8000_0002, 0x8000_0003];
+        let mut fdt = FdtWriter::new().unwrap();
+        let root = fdt.begin_node("").unwrap();
+        create_cpu_nodes(&mut fdt, &mpidrs, true).unwrap();
+        fdt.end_node(root).unwrap();
+
+        let generated_fdt = device_tree::DeviceTree::load(&fdt.finish().unwrap()).unwrap();
+
+        // Consecutive vCPUs are the two thread siblings of a core.
+        for cpu_index in 0..mpidrs.len() {
+            let phandle = CPU_PHANDLE_BASE + u32::try_from(cpu_index).unwrap();
+            let cpu = generated_fdt
+                .find(&format!("/cpus/cpu@{cpu_index:x}"))
+                .unwrap();
+            assert_eq!(cpu.prop_u32("phandle").unwrap(), phandle);
+
+            let thread = generated_fdt
+                .find(&format!(
+                    "/cpus/cpu-map/cluster0/core{}/thread{}",
+                    cpu_index / 2,
+                    cpu_index % 2
+                ))
+                .unwrap();
+            assert_eq!(thread.prop_u32("cpu").unwrap(), phandle);
+        }
+
+        // Thread siblings share their non-L1 caches, whatever the host cache layout is.
+        for core_index in 0..mpidrs.len() / 2 {
+            let next_level_cache = |cpu_index: usize| {
+                generated_fdt
+                    .find(&format!("/cpus/cpu@{cpu_index:x}"))
+                    .unwrap()
+                    .prop_u32("next-level-cache")
+                    .ok()
+            };
+            assert_eq!(
+                next_level_cache(2 * core_index),
+                next_level_cache(2 * core_index + 1)
+            );
+        }
+    }
+
+    // Builds the cpus node for four vCPUs over an L2 shared by `l2_cpus` host CPUs and an L3
+    // shared by all of them, and checks that every cpu and cache node carries exactly the one
+    // next-level-cache link the hierarchy calls for.
+    fn assert_single_cache_links(smt: bool, l2_cpus: u16, guest_l2_cpus: usize) {
+        let mpidrs = [0x8000_0000, 0x8000_0001, 0x8000_0002, 0x8000_0003];
+        let non_l1_caches = vec![
+            CacheEntry {
+                level: 2,
+                cpus_per_unit: l2_cpus,
+                ..CacheEntry::default()
+            },
+            CacheEntry {
+                level: 3,
+                cpus_per_unit: 8,
+                ..CacheEntry::default()
+            },
+        ];
+        let mut fdt = FdtWriter::new().unwrap();
+        let root = fdt.begin_node("").unwrap();
+        create_cpu_nodes_with_caches(&mut fdt, &mpidrs, smt, &[], non_l1_caches).unwrap();
+        fdt.end_node(root).unwrap();
+
+        let generated_fdt = device_tree::DeviceTree::load(&fdt.finish().unwrap()).unwrap();
+        let links = |path: &str| -> Vec<u32> {
+            generated_fdt
+                .find(path)
+                .unwrap()
+                .props
+                .iter()
+                .filter(|(name, _)| name == "next-level-cache")
+                .map(|(_, value)| u32::from_be_bytes(value.as_slice().try_into().unwrap()))
+                .collect()
+        };
+        let phandle = |path: &str| {
+            generated_fdt
+                .find(path)
+                .unwrap()
+                .prop_u32("phandle")
+                .unwrap()
+        };
+
+        let l3_path = "/cpus/cpu@0/l3-0-cache";
+        for cpu_index in 0..mpidrs.len() {
+            let l2_index = cpu_index / guest_l2_cpus;
+            let l2_path = format!(
+                "/cpus/cpu@{:x}/l2-{l2_index}-cache",
+                l2_index * guest_l2_cpus
+            );
+            assert_eq!(
+                links(&format!("/cpus/cpu@{cpu_index:x}")),
+                [phandle(&l2_path)]
+            );
+            assert_eq!(links(&l2_path), [phandle(l3_path)]);
+        }
+        assert!(links(l3_path).is_empty());
+    }
+
+    #[test]
+    fn test_create_cpu_nodes_cache_links() {
+        // Private L2 under a shared L3.
+        assert_single_cache_links(false, 1, 1);
+        // L2 shared by two host CPUs: the second CPU does not write the L2 node itself.
+        assert_single_cache_links(false, 2, 2);
+        // With SMT a private host L2 is shared by both threads of a core.
+        assert_single_cache_links(true, 1, 2);
+    }
+
+    #[test]
     fn test_create_fdt() {
         let mem = arch_mem(FDT_MAX_SIZE + 0x1000);
         let mut event_manager = EventManager::new().unwrap();
@@ -683,6 +876,7 @@ mod tests {
         let dtb_bytes = create_fdt(
             &mem,
             vec![0],
+            false,
             CString::new("console=tty0").unwrap(),
             &device_manager,
             &gic,
