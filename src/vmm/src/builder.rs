@@ -541,6 +541,25 @@ fn synchronize_tsc_offsets(vcpus: &[crate::Vcpu]) {
     }
 }
 
+/// Restore the TSCs before arming any LAPIC timer. Offset synchronization is best effort,
+/// but the deadline must also be restored on hosts without the offset attribute.
+#[cfg(target_arch = "x86_64")]
+fn restore_tscs(
+    vcpus: &[crate::Vcpu],
+    states: &[crate::vstate::vcpu::VcpuState],
+    defer_clocks: bool,
+) -> Result<(), VcpuError> {
+    synchronize_tsc_offsets(vcpus);
+    if !defer_clocks {
+        for (vcpu, state) in vcpus.iter().zip(states) {
+            vcpu.kvm_vcpu
+                .restore_tsc_deadline(state.tsc_state().and_then(|tsc| tsc.deadline))
+                .map_err(VcpuError::VcpuResponse)?;
+        }
+    }
+    Ok(())
+}
+
 /// Builds and starts a microVM based on the provided MicrovmState.
 ///
 /// An `Arc` reference of the built `Vmm` is also plugged in the `EventManager`, while another
@@ -608,11 +627,10 @@ pub fn build_microvm_from_snapshot(
             .map_err(BuildMicrovmFromSnapshotError::RestoreVcpus)?;
     }
 
-    // Restoring TSC MSRs separately can leave different offsets on each vCPU.
-    // Preserve vCPU0's restored timeline while preventing time from going backwards
-    // when the guest migrates between vCPUs.
+    // A paused, non-realtime load arms its timers when it restores the clocks on first resume.
+    let defer_clocks = !resume_vm && !clock_realtime;
     #[cfg(target_arch = "x86_64")]
-    synchronize_tsc_offsets(&vcpus);
+    restore_tscs(&vcpus, &microvm_state.vcpu_states, defer_clocks)?;
 
     #[cfg(target_arch = "aarch64")]
     {
@@ -630,7 +648,7 @@ pub fn build_microvm_from_snapshot(
 
     // KVM runs the guest clocks from the moment they are restored. Unless the microVM is resumed
     // right away, or is asked to catch up with real time, restore them again on resume.
-    if !resume_vm && !clock_realtime {
+    if defer_clocks {
         kvm_vm.defer_clock_restore(&microvm_state.vm_state, &microvm_state.vcpu_states);
     }
 
