@@ -1,0 +1,54 @@
+From 067b0d01d24ace4e832325c6956c1c23a6689bba Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 17:48:20 +0000
+Subject: [PATCH 09/13] KVM: Look the memslots up under slots_lock when setting
+ attributes
+
+kvm_vm_set_mem_attributes() looks up the memslots, which it walks to
+invalidate the pfncaches, where it declares its variables.  That is
+before it takes kvm->slots_lock, and lockdep complains when a selftest
+sets memory attributes, e.g. x86/private_mem_conversions_test:
+
+  WARNING: suspicious RCU usage
+  ./include/linux/kvm_host.h:1164 suspicious rcu_dereference_check() usage!
+
+  rcu_scheduler_active = 2, debug_locks = 1
+  no locks held by private_mem_con/2430.
+
+  Call Trace:
+   lockdep_rcu_suspicious.cold+0x4e/0x96
+   kvm_vm_ioctl+0x29c3/0x3c00
+   __x64_sys_ioctl+0x137/0x1c0
+
+Look the memslots up where they are walked, with the lock held.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ virt/kvm/kvm_main.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index d9c0feaf2..7826b6759 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -2600,8 +2600,8 @@ static int kvm_vm_set_mem_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
+ 		.on_lock = kvm_mmu_invalidate_end,
+ 		.may_block = true,
+ 	};
+-	struct kvm_memslots *slots = kvm_memslots(kvm);
+ 	struct kvm_memory_slot *slot;
++	struct kvm_memslots *slots;
+ 	unsigned long i;
+ 	void *entry;
+ 	int r = 0, bkt;
+@@ -2644,6 +2644,7 @@ static int kvm_vm_set_mem_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
+ 	 * while HVA-based pfncaches do not have gpa/memslot info.  Thus,
+ 	 * using GFN ranges would miss invalidating HVA-based ones.
+ 	 */
++	slots = kvm_memslots(kvm);
+ 	kvm_for_each_memslot(slot, bkt, slots) {
+ 		gfn_t gfn_start = max(start, slot->base_gfn);
+ 		gfn_t gfn_end = min(end, slot->base_gfn + slot->npages);
+-- 
+2.53.0
+

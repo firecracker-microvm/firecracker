@@ -45,6 +45,8 @@ itself, in KVM as well as in the selftests that the series adds or extends:
   guest_memfd backing sources had a page size of one byte and lost
   `KVM_MEM_GUEST_MEMFD` when KVM Userfault was turned on, and faults on HugeTLB
   memory were resolved at an address inside the huge page.
+- `0009` makes `KVM_SET_MEMORY_ATTRIBUTES` look the memslots up with
+  `kvm->slots_lock` held, which lockdep complained about.
 
 Three of the patches differ in `6.18-amazon-linux`. KVM does not unbind the old
 memslot of such an update on its v6.18.36 base, so its `0002` leaves that code

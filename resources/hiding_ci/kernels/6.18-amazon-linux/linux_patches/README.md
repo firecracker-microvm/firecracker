@@ -29,3 +29,5 @@ itself, in KVM as well as in the selftests that the series adds or extends:
   memory were resolved at an address inside the huge page. `0008` makes the
   helper that turns KVM Userfault on keep the other flags of a memslot, which
   the port left to the test.
+- `0009` makes `KVM_SET_MEMORY_ATTRIBUTES` look the memslots up with
+  `kvm->slots_lock` held, which lockdep complained about.
