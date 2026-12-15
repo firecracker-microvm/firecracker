@@ -28,7 +28,7 @@ Suggested-by: David Hildenbrand (Red Hat) <david@kernel.org>
  3 files changed, 98 insertions(+), 3 deletions(-)
 
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index 68396333586f..116d9346e87b 100644
+index 9c03dd5bd679..8f9cc59b4463 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
 @@ -208,6 +208,33 @@ static void __kvm_gmem_invalidate_start(struct gmem_file *f, pgoff_t start,
@@ -65,7 +65,7 @@ index 68396333586f..116d9346e87b 100644
  	xa_for_each_range(&f->bindings, index, slot, start, end - 1) {
  		pgoff_t pgoff = slot->gmem.pgoff;
  
-@@ -252,12 +279,35 @@ static void __kvm_gmem_invalidate_end(struct gmem_file *f, pgoff_t start,
+@@ -256,12 +283,35 @@ static void __kvm_gmem_invalidate_end(struct gmem_file *f, pgoff_t start,
  				      pgoff_t end)
  {
  	struct kvm *kvm = f->kvm;
@@ -102,10 +102,10 @@ index 68396333586f..116d9346e87b 100644
  
  static void kvm_gmem_invalidate_end(struct inode *inode, pgoff_t start,
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
-index 8d83957b9f07..867cf777d266 100644
+index 15c18ad898a5..377f4506a3d3 100644
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
-@@ -2564,9 +2564,11 @@ static int kvm_vm_set_mem_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
+@@ -2645,9 +2645,11 @@ static int kvm_vm_set_mem_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
  		.on_lock = kvm_mmu_invalidate_end,
  		.may_block = true,
  	};
@@ -118,7 +118,7 @@ index 8d83957b9f07..867cf777d266 100644
  
  	entry = attributes ? xa_mk_value(attributes) : NULL;
  
-@@ -2590,6 +2592,34 @@ static int kvm_vm_set_mem_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
+@@ -2671,6 +2673,34 @@ static int kvm_vm_set_mem_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
  		cond_resched();
  	}
  
@@ -153,7 +153,7 @@ index 8d83957b9f07..867cf777d266 100644
  	kvm_handle_gfn_range(kvm, &pre_set_range);
  
  	for (i = start; i < end; i++) {
-@@ -2601,6 +2631,21 @@ static int kvm_vm_set_mem_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
+@@ -2682,6 +2712,21 @@ static int kvm_vm_set_mem_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
  
  	kvm_handle_gfn_range(kvm, &post_set_range);
  
@@ -176,10 +176,10 @@ index 8d83957b9f07..867cf777d266 100644
  	mutex_unlock(&kvm->slots_lock);
  
 diff --git a/virt/kvm/pfncache.c b/virt/kvm/pfncache.c
-index 63e08fbac16d..42b3b849f78b 100644
+index 02fdb02eed5b..dbce7be0d98d 100644
 --- a/virt/kvm/pfncache.c
 +++ b/virt/kvm/pfncache.c
-@@ -144,7 +144,7 @@ static void gpc_unmap(kvm_pfn_t pfn, void *khva)
+@@ -156,7 +156,7 @@ static void gpc_unmap(kvm_pfn_t pfn, void *khva)
  #endif
  }
  
@@ -188,7 +188,7 @@ index 63e08fbac16d..42b3b849f78b 100644
  {
  	/*
  	 * active_invalidate_count acts for all intents and purposes like
-@@ -274,7 +274,7 @@ static kvm_pfn_t gpc_to_pfn_retry(struct gfn_to_pfn_cache *gpc)
+@@ -286,7 +286,7 @@ static kvm_pfn_t gpc_to_pfn_retry(struct gfn_to_pfn_cache *gpc)
  		 * attempting to refresh.
  		 */
  		WARN_ON_ONCE(gpc->valid);

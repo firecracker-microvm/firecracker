@@ -33,10 +33,10 @@ Signed-off-by: Sean Christopherson <seanjc@google.com>
  3 files changed, 16 insertions(+)
 
 diff --git a/include/linux/srcutiny.h b/include/linux/srcutiny.h
-index d99d296ecde1..f3bbf072bbf7 100644
+index 7314780f5bab..675d2cabea98 100644
 --- a/include/linux/srcutiny.h
 +++ b/include/linux/srcutiny.h
-@@ -101,6 +101,13 @@ static inline void srcu_barrier(struct srcu_struct *ssp)
+@@ -105,6 +105,13 @@ static inline void srcu_barrier(struct srcu_struct *ssp)
  	synchronize_srcu(ssp);
  }
  

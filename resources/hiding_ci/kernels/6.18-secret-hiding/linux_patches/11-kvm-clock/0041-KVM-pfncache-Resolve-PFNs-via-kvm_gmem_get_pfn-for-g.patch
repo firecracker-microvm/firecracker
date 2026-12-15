@@ -32,10 +32,10 @@ Signed-off-by: Takahiro Itazuri <itazur@amazon.com>
  1 file changed, 33 insertions(+), 12 deletions(-)
 
 diff --git a/virt/kvm/pfncache.c b/virt/kvm/pfncache.c
-index 728d2c1b488a..5d16e2b8a6eb 100644
+index 57f53fe6f583..0b64d8ef70e4 100644
 --- a/virt/kvm/pfncache.c
 +++ b/virt/kvm/pfncache.c
-@@ -152,7 +152,36 @@ static inline bool mmu_notifier_retry_cache(struct kvm *kvm, unsigned long mmu_s
+@@ -164,7 +164,36 @@ static inline bool mmu_notifier_retry_cache(struct kvm *kvm, unsigned long mmu_s
  	return kvm->mmu_invalidate_seq != mmu_seq;
  }
  
@@ -73,7 +73,7 @@ index 728d2c1b488a..5d16e2b8a6eb 100644
  {
  	/* Note, the new page offset may be different than the old! */
  	void *old_khva = (void *)PAGE_ALIGN_DOWN((uintptr_t)gpc->khva);
-@@ -161,14 +190,6 @@ static kvm_pfn_t hva_to_pfn_retry(struct gfn_to_pfn_cache *gpc)
+@@ -173,14 +202,6 @@ static kvm_pfn_t hva_to_pfn_retry(struct gfn_to_pfn_cache *gpc)
  	unsigned long mmu_seq;
  	struct page *page;
  
@@ -88,7 +88,7 @@ index 728d2c1b488a..5d16e2b8a6eb 100644
  	lockdep_assert_held(&gpc->refresh_lock);
  
  	lockdep_assert_held_write(&gpc->lock);
-@@ -206,7 +227,7 @@ static kvm_pfn_t hva_to_pfn_retry(struct gfn_to_pfn_cache *gpc)
+@@ -218,7 +239,7 @@ static kvm_pfn_t hva_to_pfn_retry(struct gfn_to_pfn_cache *gpc)
  			cond_resched();
  		}
  
@@ -97,7 +97,7 @@ index 728d2c1b488a..5d16e2b8a6eb 100644
  		if (is_error_noslot_pfn(new_pfn))
  			goto out_error;
  
-@@ -319,7 +340,7 @@ static int __kvm_gpc_refresh(struct gfn_to_pfn_cache *gpc, gpa_t gpa, unsigned l
+@@ -331,7 +352,7 @@ static int __kvm_gpc_refresh(struct gfn_to_pfn_cache *gpc, gpa_t gpa, unsigned l
  		}
  	}
  
@@ -106,7 +106,7 @@ index 728d2c1b488a..5d16e2b8a6eb 100644
  	gpc->uhva += page_offset;
  
  	/*
-@@ -327,7 +348,7 @@ static int __kvm_gpc_refresh(struct gfn_to_pfn_cache *gpc, gpa_t gpa, unsigned l
+@@ -339,7 +360,7 @@ static int __kvm_gpc_refresh(struct gfn_to_pfn_cache *gpc, gpa_t gpa, unsigned l
  	 * drop the lock and do the HVA to PFN lookup again.
  	 */
  	if (!gpc->valid || hva_change) {

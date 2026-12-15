@@ -22,7 +22,7 @@ Signed-off-by: Sean Christopherson <seanjc@google.com>
  1 file changed, 5 insertions(+), 4 deletions(-)
 
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index 2989c5fe426f..5cce20ff418d 100644
+index 98c1c1f631e8..4977489f4ba3 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
 @@ -22,6 +22,9 @@ struct gmem_file {
@@ -35,7 +35,7 @@ index 2989c5fe426f..5cce20ff418d 100644
  /**
   * folio_file_pfn - like folio_file_page, but return a pfn.
   * @folio: The folio which contains this index.
-@@ -164,13 +167,12 @@ static void __kvm_gmem_invalidate_begin(struct gmem_file *f, pgoff_t start,
+@@ -168,13 +171,12 @@ static void __kvm_gmem_invalidate_begin(struct gmem_file *f, pgoff_t start,
  static void kvm_gmem_invalidate_begin(struct inode *inode, pgoff_t start,
  				      pgoff_t end)
  {
@@ -50,7 +50,7 @@ index 2989c5fe426f..5cce20ff418d 100644
  		__kvm_gmem_invalidate_begin(f, start, end, attr_filter);
  }
  
-@@ -189,10 +191,9 @@ static void __kvm_gmem_invalidate_end(struct gmem_file *f, pgoff_t start,
+@@ -193,10 +195,9 @@ static void __kvm_gmem_invalidate_end(struct gmem_file *f, pgoff_t start,
  static void kvm_gmem_invalidate_end(struct inode *inode, pgoff_t start,
  				    pgoff_t end)
  {

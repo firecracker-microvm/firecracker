@@ -15,7 +15,7 @@ Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
  1 file changed, 24 deletions(-)
 
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
-index 9e76df7ba923..4ebadd7ba84a 100644
+index cb1a942d9a42..3fef7fbc53cf 100644
 --- a/mm/userfaultfd.c
 +++ b/mm/userfaultfd.c
 @@ -29,7 +29,6 @@ struct mfill_state {
@@ -26,7 +26,7 @@ index 9e76df7ba923..4ebadd7ba84a 100644
  	pmd_t *pmd;
  };
  
-@@ -891,7 +890,6 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+@@ -894,7 +893,6 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
  	VM_WARN_ON_ONCE(src_start + len <= src_start);
  	VM_WARN_ON_ONCE(dst_start + len <= dst_start);
  
@@ -34,7 +34,7 @@ index 9e76df7ba923..4ebadd7ba84a 100644
  	err = mfill_get_vma(&state);
  	if (err)
  		goto out;
-@@ -918,26 +916,6 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+@@ -921,26 +919,6 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
  		err = mfill_atomic_pte(&state);
  		cond_resched();
  
@@ -61,7 +61,7 @@ index 9e76df7ba923..4ebadd7ba84a 100644
  		if (!err) {
  			state.dst_addr += PAGE_SIZE;
  			state.src_addr += PAGE_SIZE;
-@@ -952,8 +930,6 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+@@ -955,8 +933,6 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
  
  	mfill_put_vma(&state);
  out:

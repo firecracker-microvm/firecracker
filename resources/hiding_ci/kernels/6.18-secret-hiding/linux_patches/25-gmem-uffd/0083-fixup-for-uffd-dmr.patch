@@ -9,10 +9,10 @@ Signed-off-by: Nikita Kalyazin <kalyazin@amazon.com>
  1 file changed, 8 insertions(+)
 
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index eda34a3e6a98..7bd90e91c3bd 100644
+index a30280e2ed2b..28ab22781e27 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
-@@ -621,6 +621,14 @@ static int kvm_gmem_filemap_add(struct folio *folio,
+@@ -625,6 +625,14 @@ static int kvm_gmem_filemap_add(struct folio *folio,
  		return err;
  	}
  

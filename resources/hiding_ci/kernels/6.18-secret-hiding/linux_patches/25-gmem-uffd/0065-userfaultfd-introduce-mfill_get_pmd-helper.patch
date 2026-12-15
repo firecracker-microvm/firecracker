@@ -17,10 +17,10 @@ Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
  1 file changed, 53 insertions(+), 50 deletions(-)
 
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
-index 386e71339acc..e8677f2e3a20 100644
+index 84354d8904bd..aedd80cb1f5c 100644
 --- a/mm/userfaultfd.c
 +++ b/mm/userfaultfd.c
-@@ -157,6 +157,57 @@ static void uffd_mfill_unlock(struct vm_area_struct *vma)
+@@ -156,6 +156,57 @@ static void uffd_mfill_unlock(struct vm_area_struct *vma)
  }
  #endif
  
@@ -78,7 +78,7 @@ index 386e71339acc..e8677f2e3a20 100644
  /* Check if dst_addr is outside of file's size. Must be called with ptl held. */
  static bool mfill_file_over_size(struct vm_area_struct *dst_vma,
  				 unsigned long dst_addr)
-@@ -485,27 +536,6 @@ static int mfill_atomic_pte_poison(struct mfill_state *state)
+@@ -488,27 +539,6 @@ static int mfill_atomic_pte_poison(struct mfill_state *state)
  	return ret;
  }
  
@@ -106,7 +106,7 @@ index 386e71339acc..e8677f2e3a20 100644
  #ifdef CONFIG_HUGETLB_PAGE
  /*
   * mfill_atomic processing for HUGETLB vmas.  Note that this routine is
-@@ -735,7 +765,6 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+@@ -738,7 +768,6 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
  	struct vm_area_struct *dst_vma;
  	long copied = 0;
  	ssize_t err;
@@ -114,7 +114,7 @@ index 386e71339acc..e8677f2e3a20 100644
  
  	/*
  	 * Sanitize the command parameters:
-@@ -802,41 +831,15 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+@@ -805,41 +834,15 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
  	while (state.src_addr < src_start + len) {
  		VM_WARN_ON_ONCE(state.dst_addr >= dst_start + len);
  

@@ -30,7 +30,7 @@ Signed-off-by: Nikita Kalyazin <nikita.kalyazin@linux.dev>
  1 file changed, 13 insertions(+)
 
 diff --git a/arch/arm64/include/asm/kvm_host.h b/arch/arm64/include/asm/kvm_host.h
-index 64302c438355..3b06e0dc3caf 100644
+index 2c5a573d708d..75157329066b 100644
 --- a/arch/arm64/include/asm/kvm_host.h
 +++ b/arch/arm64/include/asm/kvm_host.h
 @@ -19,6 +19,7 @@
@@ -41,7 +41,7 @@ index 64302c438355..3b06e0dc3caf 100644
  #include <asm/arch_gicv3.h>
  #include <asm/barrier.h>
  #include <asm/cpufeature.h>
-@@ -1651,5 +1652,17 @@ static __always_inline enum fgt_group_id __fgt_reg_to_group_id(enum vcpu_sysreg
+@@ -1648,5 +1649,17 @@ static __always_inline enum fgt_group_id __fgt_reg_to_group_id(enum vcpu_sysreg
  									\
  		p;							\
  	})

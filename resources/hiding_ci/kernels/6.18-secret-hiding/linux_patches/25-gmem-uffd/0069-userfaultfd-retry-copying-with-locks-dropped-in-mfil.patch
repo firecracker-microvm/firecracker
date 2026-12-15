@@ -29,10 +29,10 @@ Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
  1 file changed, 54 insertions(+), 24 deletions(-)
 
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
-index 78d29499c5a9..391a27b7b9b7 100644
+index 3ba4b1100902..66b41a1889f8 100644
 --- a/mm/userfaultfd.c
 +++ b/mm/userfaultfd.c
-@@ -159,6 +159,9 @@ static void uffd_mfill_unlock(struct vm_area_struct *vma)
+@@ -158,6 +158,9 @@ static void uffd_mfill_unlock(struct vm_area_struct *vma)
  
  static void mfill_put_vma(struct mfill_state *state)
  {
@@ -42,7 +42,7 @@ index 78d29499c5a9..391a27b7b9b7 100644
  	up_read(&state->ctx->map_changing_lock);
  	uffd_mfill_unlock(state->vma);
  	state->vma = NULL;
-@@ -400,35 +403,63 @@ static int mfill_copy_folio_locked(struct folio *folio, unsigned long src_addr)
+@@ -403,35 +406,63 @@ static int mfill_copy_folio_locked(struct folio *folio, unsigned long src_addr)
  	return ret;
  }
  
@@ -125,7 +125,7 @@ index 78d29499c5a9..391a27b7b9b7 100644
  	}
  
  	/*
-@@ -438,17 +469,16 @@ static int mfill_atomic_pte_copy(struct mfill_state *state)
+@@ -441,17 +472,16 @@ static int mfill_atomic_pte_copy(struct mfill_state *state)
  	 */
  	__folio_mark_uptodate(folio);
  

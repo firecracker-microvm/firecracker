@@ -1,0 +1,39 @@
+From b337840780f713333f8a5432be89807983e739e0 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 22:20:00 +0000
+Subject: [PATCH 10/13] KVM: selftests: Give the mapping of a guest_memfd
+ memory source its own fd
+
+For a guest_memfd memory source, vm_mem_add() maps the memory of the
+region from the guest_memfd that it binds to the memslot, and records
+that file descriptor twice: as the fd of the mapping and as the
+guest_memfd of the memslot.  __vm_mem_region_delete() closes both, and so
+closes a descriptor that is closed already, or that another thread has
+opened since:
+
+  close(11)                         = -1 EBADF (Bad file descriptor)
+
+Duplicate the descriptor for the mapping, as vm_mem_add() does with a
+guest_memfd that its caller passes in, so that each is closed once.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ tools/testing/selftests/kvm/lib/kvm_util.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/testing/selftests/kvm/lib/kvm_util.c b/tools/testing/selftests/kvm/lib/kvm_util.c
+index 017590264..660fb7d7a 100644
+--- a/tools/testing/selftests/kvm/lib/kvm_util.c
++++ b/tools/testing/selftests/kvm/lib/kvm_util.c
+@@ -1054,7 +1054,7 @@ void vm_mem_add(struct kvm_vm *vm, enum vm_mem_backing_src_type src_type,
+ 		region->mmap_size += alignment;
+ 
+ 	if (backing_src_is_guest_memfd(src_type))
+-		region->fd = guest_memfd;
++		region->fd = kvm_dup(guest_memfd);
+ 	else if (backing_src_is_shared(src_type))
+ 		region->fd = kvm_memfd_alloc(region->mmap_size,
+ 					     src_type == VM_MEM_SRC_SHARED_HUGETLB);
+-- 
+2.53.0
+

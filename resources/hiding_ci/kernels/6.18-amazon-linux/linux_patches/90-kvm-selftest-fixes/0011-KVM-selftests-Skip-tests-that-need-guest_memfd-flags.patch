@@ -1,0 +1,44 @@
+From 662c8a5045f83fb8ddb5056a7b6016c59b98d970 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 22:30:00 +0000
+Subject: [PATCH 11/13] KVM: selftests: Skip tests that need guest_memfd flags
+ the VM lacks
+
+vm_mem_add() creates the guest_memfd of a guest_memfd memory source with
+the flags that the source stands for, and fails the test if KVM rejects
+them.  Not every host offers every flag, though.  arm64 only supports
+GUEST_MEMFD_FLAG_NO_DIRECT_MAP if the kernel can change the direct map a
+page at a time and the CPUs have stage-2 FWB, and on other hosts:
+
+  $ ./demand_paging_test -s guest_memfd_no_direct_map
+  ...
+  ==== Test Assertion Failure ====
+    include/kvm_util.h:679: fd >= 0
+    KVM_CREATE_GUEST_MEMFD failed, rc: -1 errno: 22 (Invalid argument)
+
+Skip the test if the VM does not support the flags, the way a test is
+skipped that asks for HugeTLB memory on a host without any.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ tools/testing/selftests/kvm/lib/kvm_util.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/tools/testing/selftests/kvm/lib/kvm_util.c b/tools/testing/selftests/kvm/lib/kvm_util.c
+index 660fb7d7a..4928bd426 100644
+--- a/tools/testing/selftests/kvm/lib/kvm_util.c
++++ b/tools/testing/selftests/kvm/lib/kvm_util.c
+@@ -1017,6 +1017,10 @@ void vm_mem_add(struct kvm_vm *vm, enum vm_mem_backing_src_type src_type,
+ 
+ 			TEST_ASSERT(!guest_memfd_offset,
+ 				    "Offset must be zero when creating new guest_memfd");
++			__TEST_REQUIRE(!(guest_memfd_flags &
++					 ~vm_check_cap(vm, KVM_CAP_GUEST_MEMFD_FLAGS)),
++				       "'%s' memory needs guest_memfd flags that the VM does not support",
++				       vm_mem_backing_src_alias(src_type)->name);
+ 			guest_memfd = vm_create_guest_memfd(vm, mem_size, guest_memfd_flags);
+ 		}
+ 	} else {
+-- 
+2.53.0
+

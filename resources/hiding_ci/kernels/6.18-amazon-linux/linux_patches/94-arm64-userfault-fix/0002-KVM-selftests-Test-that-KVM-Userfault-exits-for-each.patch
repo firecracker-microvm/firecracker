@@ -1,0 +1,205 @@
+From 2216a9203bf0c580807570ab95e645a39effd56a Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Tue, 15 Dec 2026 14:55:35 +0000
+Subject: [PATCH 2/2] KVM: selftests: Test that KVM Userfault exits for each
+ page
+
+With KVM_MEM_USERFAULT, a vCPU has to exit to userspace for each page
+whose bit is set in the userfault bitmap, whatever the size of the pages
+with which the host maps the memory.  Have the guest read pages of a
+memslot for which the test asks for THP, or for the memory source that
+-s selects, and userspace resolve one page at each exit.  Test that no
+page is read before its exit.
+
+Before the previous patch, arm64 mapped a block at the first page that
+userspace resolved, and the guest read the next page without an exit.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ tools/testing/selftests/kvm/Makefile.kvm      |   1 +
+ .../kvm/userfault_granularity_test.c          | 161 ++++++++++++++++++
+ 2 files changed, 162 insertions(+)
+ create mode 100644 tools/testing/selftests/kvm/userfault_granularity_test.c
+
+diff --git a/tools/testing/selftests/kvm/Makefile.kvm b/tools/testing/selftests/kvm/Makefile.kvm
+index 3a786a27c..ba3fdc1e3 100644
+--- a/tools/testing/selftests/kvm/Makefile.kvm
++++ b/tools/testing/selftests/kvm/Makefile.kvm
+@@ -64,6 +64,7 @@ TEST_GEN_PROGS_COMMON += kvm_binary_stats_test
+ TEST_GEN_PROGS_COMMON += kvm_create_max_vcpus
+ TEST_GEN_PROGS_COMMON += kvm_page_table_test
+ TEST_GEN_PROGS_COMMON += set_memory_region_test
++TEST_GEN_PROGS_COMMON += userfault_granularity_test
+ 
+ # Compiled test targets
+ TEST_GEN_PROGS_x86 = $(TEST_GEN_PROGS_COMMON)
+diff --git a/tools/testing/selftests/kvm/userfault_granularity_test.c b/tools/testing/selftests/kvm/userfault_granularity_test.c
+new file mode 100644
+index 000000000..a5dfb5e74
+--- /dev/null
++++ b/tools/testing/selftests/kvm/userfault_granularity_test.c
+@@ -0,0 +1,161 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * With KVM_MEM_USERFAULT, a vCPU has to exit to userspace for each page whose
++ * bit is set in the userfault bitmap of its memslot, however large the pages
++ * are with which the host maps the memory.  Userspace resolves one page at each
++ * exit here, and the guest must read no page before its exit.
++ */
++#include <getopt.h>
++#include <stdio.h>
++#include <linux/bitmap.h>
++#include <linux/sizes.h>
++
++#include "kvm_util.h"
++#include "test_util.h"
++#include "ucall_common.h"
++
++#define TEST_SLOT	10
++#define TEST_GPA	0xc0000000ul
++
++static void guest_code(uint8_t *mem, uint64_t nr_pages, uint64_t page_size)
++{
++	uint64_t i;
++
++	for (i = 0; i < nr_pages; i++)
++		GUEST_SYNC2(i, READ_ONCE(mem[i * page_size]));
++
++	GUEST_DONE();
++}
++
++/* The kB of transparent huge pages in the mapping that holds @addr. */
++static long anon_huge_kb(void *addr)
++{
++	unsigned long start, end, target = (unsigned long)addr;
++	bool in_vma = false;
++	char line[256];
++	long kb = -1;
++	FILE *f;
++
++	f = fopen("/proc/self/smaps", "r");
++	TEST_ASSERT(f, "Failed to open /proc/self/smaps");
++
++	while (fgets(line, sizeof(line), f)) {
++		if (sscanf(line, "%lx-%lx ", &start, &end) == 2)
++			in_vma = target >= start && target < end;
++		else if (in_vma && sscanf(line, "AnonHugePages: %ld kB", &kb) == 1)
++			break;
++	}
++	fclose(f);
++
++	return kb;
++}
++
++static void help(const char *name)
++{
++	printf("usage: %s [-n pages] [-s mem-type]\n", name);
++	printf(" -n: number of pages that the guest reads (default: 8)\n");
++	backing_src_help("-s");
++	exit(0);
++}
++
++int main(int argc, char *argv[])
++{
++	enum vm_mem_backing_src_type src_type = VM_MEM_SRC_ANONYMOUS_THP;
++	uint64_t nr_test_pages = 8, nr_exits = 0;
++	uint64_t size, nr_pages, page;
++	unsigned long *bitmap;
++	struct kvm_vcpu *vcpu;
++	struct kvm_run *run;
++	struct kvm_vm *vm;
++	struct ucall uc;
++	uint8_t *mem;
++	int opt;
++
++	while ((opt = getopt(argc, argv, "hn:s:")) != -1) {
++		switch (opt) {
++		case 'n':
++			nr_test_pages = atoi_positive("Number of pages", optarg);
++			break;
++		case 's':
++			src_type = parse_backing_src_type(optarg);
++			break;
++		case 'h':
++		default:
++			help(argv[0]);
++		}
++	}
++
++	TEST_REQUIRE(kvm_has_cap(KVM_CAP_USERFAULT));
++	__TEST_REQUIRE(src_type != VM_MEM_SRC_ANONYMOUS_THP || thp_configured(),
++		       "Transparent huge pages are not configured");
++
++	vm = vm_create_with_one_vcpu(&vcpu, guest_code);
++	run = vcpu->run;
++	__TEST_REQUIRE(vm->page_size == getpagesize(),
++		       "The userfault bitmap has a bit per host page");
++
++	/* Room for a huge page of the memory source, for KVM to map. */
++	size = max_t(uint64_t, SZ_2M, get_backing_src_pagesz(src_type));
++	nr_pages = size / vm->page_size;
++	TEST_ASSERT(nr_test_pages <= nr_pages, "The memslot has %lu pages",
++		    nr_pages);
++
++	vm_userspace_mem_region_add(vm, src_type, TEST_GPA, TEST_SLOT, nr_pages, 0);
++	virt_map(vm, TEST_GPA, TEST_GPA, nr_pages);
++
++	/* Fill the memory in, so that the host maps it as large as it can. */
++	mem = addr_gpa2hva(vm, TEST_GPA);
++	memset(mem, 0xaa, size);
++	if (src_type == VM_MEM_SRC_ANONYMOUS_THP)
++		pr_info("%ld of %lu kB are transparent huge pages\n",
++			anon_huge_kb(mem), size / SZ_1K);
++
++	bitmap = bitmap_zalloc(nr_pages);
++	bitmap_fill(bitmap, nr_pages);
++	vm_mem_region_enable_userfault(vm, TEST_SLOT, bitmap);
++
++	vcpu_args_set(vcpu, 3, TEST_GPA, nr_test_pages, vm->page_size);
++
++	for (;;) {
++		if (_vcpu_run(vcpu)) {
++			TEST_ASSERT(errno == EFAULT, "KVM_RUN failed, errno %d", errno);
++			TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_MEMORY_FAULT);
++			TEST_ASSERT(run->memory_fault.flags & KVM_MEMORY_EXIT_FLAG_USERFAULT,
++				    "Wanted a userfault exit, got flags 0x%llx",
++				    run->memory_fault.flags);
++
++			page = (run->memory_fault.gpa - TEST_GPA) / vm->page_size;
++			TEST_ASSERT(page < nr_pages && test_bit(page, bitmap),
++				    "Userfault exit for page %lu, which is resolved",
++				    page);
++
++			__clear_bit(page, bitmap);
++			nr_exits++;
++			continue;
++		}
++
++		switch (get_ucall(vcpu, &uc)) {
++		case UCALL_SYNC:
++			page = uc.args[0];
++			TEST_ASSERT_EQ(uc.args[1], 0xaa);
++			TEST_ASSERT(!test_bit(page, bitmap),
++				    "The guest read page %lu without a userfault exit",
++				    page);
++			break;
++		case UCALL_DONE:
++			goto done;
++		case UCALL_ABORT:
++			REPORT_GUEST_ASSERT(uc);
++		default:
++			TEST_FAIL("Unexpected ucall %lu", uc.cmd);
++		}
++	}
++
++done:
++	TEST_ASSERT_EQ(nr_exits, nr_test_pages);
++
++	kvm_vm_free(vm);
++	free(bitmap);
++
++	return 0;
++}
+-- 
+2.53.0
+

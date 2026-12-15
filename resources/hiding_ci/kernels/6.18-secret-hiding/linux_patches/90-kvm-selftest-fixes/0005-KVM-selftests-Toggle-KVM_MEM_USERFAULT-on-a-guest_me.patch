@@ -1,0 +1,161 @@
+From 99189e41d4fb70d502b308983991f294efd39dbc Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 17:29:51 +0000
+Subject: [PATCH 05/13] KVM: selftests: Toggle KVM_MEM_USERFAULT on a
+ guest_memfd memslot in use
+
+Run a guest on a guest_memfd memslot while KVM_MEM_USERFAULT is turned
+on and off again.  Check that the guest faults on each page until the
+page is marked as ready, and that the memslot stays bound to the file
+across both updates: the guest must get at its memory, a hole punched
+into the file must reach the guest, and the file's range must be free
+for a new memslot once this one has been deleted.
+
+Turn the flag on twice, as KVM must also accept an update that changes
+nothing.
+
+set_memory_region_test toggles the flag as well, but only for private
+memory, which takes KVM_X86_SW_PROTECTED_VM, and on a memslot that no
+vCPU ever touches.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ .../testing/selftests/kvm/guest_memfd_test.c  | 117 ++++++++++++++++++
+ 1 file changed, 117 insertions(+)
+
+diff --git a/tools/testing/selftests/kvm/guest_memfd_test.c b/tools/testing/selftests/kvm/guest_memfd_test.c
+index 4d21de19b..240cb9051 100644
+--- a/tools/testing/selftests/kvm/guest_memfd_test.c
++++ b/tools/testing/selftests/kvm/guest_memfd_test.c
+@@ -731,6 +731,122 @@ static void test_guest_memfd_guest(void)
+ 	kvm_vm_free(vm);
+ }
+ 
++static void guest_read_pages(uint8_t *mem, uint64_t size, uint64_t page_size)
++{
++	uint64_t i;
++
++	for (;;)
++		for (i = 0; i < size; i += page_size)
++			GUEST_SYNC(READ_ONCE(mem[i]));
++}
++
++/* Run the guest until it reports what it read from its next page. */
++static uint8_t vcpu_read_page(struct kvm_vcpu *vcpu)
++{
++	struct ucall uc;
++
++	vcpu_run(vcpu);
++	TEST_ASSERT_EQ(get_ucall(vcpu, &uc), UCALL_SYNC);
++
++	return uc.args[1];
++}
++
++static void test_guest_memfd_userfault(void)
++{
++	const uint64_t gpa = SZ_4G;
++	const int nr_pages = 5;
++	/*
++	 * The memslot neither starts at the beginning of the file nor spans a
++	 * power of two pages, so that the file tracks its binding in pieces.
++	 */
++	const int gmem_pgoff = 3;
++
++	unsigned long userfault_bitmap = BIT(nr_pages) - 1;
++	struct kvm_userspace_memory_region2 region = {
++		.slot = 1,
++		.flags = KVM_MEM_GUEST_MEMFD,
++		.guest_phys_addr = gpa,
++		.userfault_bitmap = (uintptr_t)&userfault_bitmap,
++	};
++	struct kvm_vcpu *vcpu;
++	struct kvm_run *run;
++	struct kvm_vm *vm;
++	off_t offset;
++	uint8_t *mem;
++	size_t size;
++	int fd, i;
++
++	if (!kvm_check_cap(KVM_CAP_GUEST_MEMFD_FLAGS) ||
++	    !kvm_has_cap(KVM_CAP_USERFAULT))
++		return;
++
++	vm = __vm_create_shape_with_one_vcpu(VM_SHAPE_DEFAULT, &vcpu, nr_pages,
++					     guest_read_pages);
++	run = vcpu->run;
++
++	size = nr_pages * vm->page_size;
++	offset = gmem_pgoff * vm->page_size;
++	fd = vm_create_guest_memfd(vm, offset + size, guest_memfd_guest_flags(vm));
++	region.memory_size = size;
++	region.guest_memfd = fd;
++	region.guest_memfd_offset = offset;
++	vm_ioctl(vm, KVM_SET_USER_MEMORY_REGION2, &region);
++
++	mem = __kvm_mmap(size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset);
++	memset(mem, 0xaa, size);
++
++	virt_map(vm, gpa, gpa, nr_pages);
++	vcpu_args_set(vcpu, 3, gpa, size, vm->page_size);
++
++	/*
++	 * Turn userfault on for the memslot, twice, as an update that changes
++	 * nothing must go through as well.  The guest then faults on each
++	 * page until userspace says that the page is ready.
++	 */
++	region.flags |= KVM_MEM_USERFAULT;
++	vm_ioctl(vm, KVM_SET_USER_MEMORY_REGION2, &region);
++	vm_ioctl(vm, KVM_SET_USER_MEMORY_REGION2, &region);
++
++	for (i = 0; i < nr_pages; i++) {
++		TEST_ASSERT(_vcpu_run(vcpu) == -1 && errno == EFAULT,
++			    "KVM_RUN should fail with EFAULT on userfault page %d", i);
++		TEST_ASSERT_KVM_EXIT_REASON(vcpu, KVM_EXIT_MEMORY_FAULT);
++		TEST_ASSERT(run->memory_fault.flags & KVM_MEMORY_EXIT_FLAG_USERFAULT,
++			    "Wanted a userfault exit, got flags 0x%llx",
++			    run->memory_fault.flags);
++		TEST_ASSERT_EQ(run->memory_fault.gpa, gpa + i * vm->page_size);
++
++		__clear_bit(i, &userfault_bitmap);
++		TEST_ASSERT_EQ(vcpu_read_page(vcpu), 0xaa);
++	}
++
++	/*
++	 * Turn userfault off again.  The memslot must still be bound to the
++	 * file, both to drop its pages when a hole is punched and to fault in
++	 * new ones.
++	 */
++	region.flags &= ~KVM_MEM_USERFAULT;
++	vm_ioctl(vm, KVM_SET_USER_MEMORY_REGION2, &region);
++
++	kvm_fallocate(fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, offset, size);
++	for (i = 0; i < nr_pages; i++)
++		TEST_ASSERT_EQ(vcpu_read_page(vcpu), 0);
++
++	/* Deleting the memslot must free the file's range for another one. */
++	region.memory_size = 0;
++	vm_ioctl(vm, KVM_SET_USER_MEMORY_REGION2, &region);
++	region.memory_size = size;
++	vm_ioctl(vm, KVM_SET_USER_MEMORY_REGION2, &region);
++
++	memset(mem, 0xbb, size);
++	for (i = 0; i < nr_pages; i++)
++		TEST_ASSERT_EQ(vcpu_read_page(vcpu), 0xbb);
++
++	kvm_munmap(mem, size);
++	close(fd);
++	kvm_vm_free(vm);
++}
++
+ int main(int argc, char *argv[])
+ {
+ 	unsigned long vm_types, vm_type;
+@@ -751,4 +867,5 @@ int main(int argc, char *argv[])
+ 		test_guest_memfd(vm_type);
+ 
+ 	test_guest_memfd_guest();
++	test_guest_memfd_userfault();
+ }
+-- 
+2.53.0
+

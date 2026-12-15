@@ -23,10 +23,10 @@ Signed-off-by: Sean Christopherson <seanjc@google.com>
  1 file changed, 6 insertions(+)
 
 diff --git a/mm/mempolicy.c b/mm/mempolicy.c
-index eb83cff7db8c..3d797d47a040 100644
+index 7fc443fea08a..05843025a4b4 100644
 --- a/mm/mempolicy.c
 +++ b/mm/mempolicy.c
-@@ -354,6 +354,7 @@ struct mempolicy *get_task_policy(struct task_struct *p)
+@@ -361,6 +361,7 @@ struct mempolicy *get_task_policy(struct task_struct *p)
  
  	return &default_policy;
  }
@@ -34,15 +34,15 @@ index eb83cff7db8c..3d797d47a040 100644
  
  static const struct mempolicy_operations {
  	int (*create)(struct mempolicy *pol, const nodemask_t *nodes);
-@@ -487,6 +488,7 @@ void __mpol_put(struct mempolicy *pol)
- 		return;
- 	kmem_cache_free(policy_cache, pol);
+@@ -500,6 +501,7 @@ void __mpol_put(struct mempolicy *pol)
+ 	 */
+ 	kfree_rcu(pol, rcu);
  }
 +EXPORT_SYMBOL_FOR_MODULES(__mpol_put, "kvm");
  
  static void mpol_rebind_default(struct mempolicy *pol, const nodemask_t *nodes)
  {
-@@ -2885,6 +2887,7 @@ struct mempolicy *mpol_shared_policy_lookup(struct shared_policy *sp,
+@@ -2900,6 +2902,7 @@ struct mempolicy *mpol_shared_policy_lookup(struct shared_policy *sp,
  	read_unlock(&sp->lock);
  	return pol;
  }
@@ -50,7 +50,7 @@ index eb83cff7db8c..3d797d47a040 100644
  
  static void sp_free(struct sp_node *n)
  {
-@@ -3170,6 +3173,7 @@ void mpol_shared_policy_init(struct shared_policy *sp, struct mempolicy *mpol)
+@@ -3185,6 +3188,7 @@ void mpol_shared_policy_init(struct shared_policy *sp, struct mempolicy *mpol)
  		mpol_put(mpol);	/* drop our incoming ref on sb mpol */
  	}
  }
@@ -58,7 +58,7 @@ index eb83cff7db8c..3d797d47a040 100644
  
  int mpol_set_shared_policy(struct shared_policy *sp,
  			struct vm_area_struct *vma, struct mempolicy *pol)
-@@ -3188,6 +3192,7 @@ int mpol_set_shared_policy(struct shared_policy *sp,
+@@ -3203,6 +3207,7 @@ int mpol_set_shared_policy(struct shared_policy *sp,
  		sp_free(new);
  	return err;
  }
@@ -66,7 +66,7 @@ index eb83cff7db8c..3d797d47a040 100644
  
  /* Free a backing policy store on inode delete. */
  void mpol_free_shared_policy(struct shared_policy *sp)
-@@ -3206,6 +3211,7 @@ void mpol_free_shared_policy(struct shared_policy *sp)
+@@ -3221,6 +3226,7 @@ void mpol_free_shared_policy(struct shared_policy *sp)
  	}
  	write_unlock(&sp->lock);
  }

@@ -9,10 +9,10 @@ Make sure the two work together.
  1 file changed, 8 insertions(+)
 
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index d60be4b52555..b5732e2299cd 100644
+index cf1f1cdb200a..251fe4d8f383 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
-@@ -667,6 +667,12 @@ static int kvm_gmem_write_begin(const struct kiocb *kiocb,
+@@ -671,6 +671,12 @@ static int kvm_gmem_write_begin(const struct kiocb *kiocb,
  	if (IS_ERR(*folio))
  		return PTR_ERR(*folio);
  
@@ -25,7 +25,7 @@ index d60be4b52555..b5732e2299cd 100644
  	return 0;
  }
  
-@@ -678,6 +684,8 @@ static int kvm_gmem_write_end(const struct kiocb *kiocb,
+@@ -682,6 +688,8 @@ static int kvm_gmem_write_end(const struct kiocb *kiocb,
  {
  	if (!folio_test_uptodate(folio)) {
  		folio_zero_range(folio, copied, len - copied);

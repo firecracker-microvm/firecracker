@@ -21,10 +21,10 @@ Signed-off-by: Jack Thomson <jackabt@amazon.com>
  2 files changed, 39 insertions(+), 21 deletions(-)
 
 diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
-index 7faa83d3d306..12274080cc32 100644
+index fa547a1a15ec..1169eb3e1f45 100644
 --- a/include/linux/kvm_host.h
 +++ b/include/linux/kvm_host.h
-@@ -363,7 +363,7 @@ struct kvm_vcpu {
+@@ -364,7 +364,7 @@ struct kvm_vcpu {
  
  #ifdef CONFIG_KVM_ASYNC_PF
  	struct {

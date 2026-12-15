@@ -1,0 +1,196 @@
+From 8078de7e813331db4b25d63f9295cda2ddf8a478 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 22:35:00 +0000
+Subject: [PATCH 12/13] KVM: selftests: Skip what guest_memfd memory cannot
+ back
+
+With a guest_memfd memory source, KVM takes the memory of a memslot from
+the guest_memfd rather than through the mapping of the host.  It supports
+neither dirty logging nor read-only memslots for such memory, and tests
+that let the user pick the memory source fail in ways that do not say so,
+or do not do what they were asked for:
+
+ - dirty_log_perf_test, dirty_log_page_splitting_test and
+   kvm_page_table_test turn on dirty logging.  They replace the flags of
+   the memslot to do so, which KVM rejects already for taking
+   KVM_MEM_GUEST_MEMFD away:
+
+     KVM_SET_USER_MEMORY_REGION2 IOCTL failed,
+       rc: -1 errno: 22 slot: 1 flags: 0x1
+
+ - private_mem_conversions_test takes its private memory from a
+   guest_memfd, which the library then maps for the shared memory, too.
+   The test does not create a guest_memfd that can be mapped, and one
+   that can would not do: the host can only use the mapping if the memory
+   of the guest_memfd starts out shared, which x86 rules out for a VM
+   with private memory:
+
+     mmap() failed, rc: -1 errno: 19 (No such device)
+
+ - arm64's page_fault_test has cases that wait for the faults of the
+   guest with userfaultfd on the mapping of the host, and cases with
+   read-only and dirty logged memslots.  The first of these cases punches
+   a hole into the page tables of the guest, which nothing brings back,
+   and the test never finishes.
+
+ - demand_paging_test -u registers the mapping of the host with
+   userfaultfd, too, which sees no fault of the guest unless KVM Userfault
+   (-k) hands the faults to userspace.  The test finishes, at the rate of
+   a run without userfaultfd.
+
+Skip the two dirty logging tests and private_mem_conversions_test if they
+are asked for a guest_memfd memory source, and demand_paging_test if it
+is to use userfaultfd without KVM Userfault on one, and say why.  The
+other two tests keep what works: kvm_page_table_test runs the stage that
+creates the mappings, which needs no dirty logging, and page_fault_test
+leaves out the cases above, as it does where one of its other memory
+sources cannot do what a case needs.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ .../selftests/kvm/arm64/page_fault_test.c       | 17 +++++++++++++++++
+ .../testing/selftests/kvm/demand_paging_test.c  |  8 ++++++++
+ .../testing/selftests/kvm/dirty_log_perf_test.c |  2 ++
+ tools/testing/selftests/kvm/include/test_util.h |  6 ++++++
+ .../testing/selftests/kvm/kvm_page_table_test.c |  7 +++++++
+ .../kvm/x86/dirty_log_page_splitting_test.c     |  2 ++
+ .../kvm/x86/private_mem_conversions_test.c      |  3 +++
+ 7 files changed, 45 insertions(+)
+
+diff --git a/tools/testing/selftests/kvm/arm64/page_fault_test.c b/tools/testing/selftests/kvm/arm64/page_fault_test.c
+index 4ccbd389d..dfbc144de 100644
+--- a/tools/testing/selftests/kvm/arm64/page_fault_test.c
++++ b/tools/testing/selftests/kvm/arm64/page_fault_test.c
+@@ -1094,11 +1094,28 @@ static struct test_desc tests[] = {
+ static void for_each_test_and_guest_mode(enum vm_mem_backing_src_type src_type)
+ {
+ 	struct test_desc *t;
++	uint32_t memslot_flags;
+ 
+ 	for (t = &tests[0]; t->name; t++) {
+ 		if (t->skip)
+ 			continue;
+ 
++		memslot_flags = t->pt_memslot_flags | t->data_memslot_flags;
++
++		if ((memslot_flags & KVM_MEM_LOG_DIRTY_PAGES) &&
++		    !backing_src_can_dirty_log(src_type))
++			continue;
++
++		/*
++		 * KVM faults guest_memfd memory in without the mapping of the
++		 * host, on which userfaultfd waits for the fault, and has no
++		 * read-only memslots of it.
++		 */
++		if (backing_src_is_guest_memfd(src_type) &&
++		    (t->uffd_pt_handler || t->uffd_data_handler ||
++		     (memslot_flags & KVM_MEM_READONLY)))
++			continue;
++
+ 		struct test_params p = {
+ 			.src_type = src_type,
+ 			.test_desc = t,
+diff --git a/tools/testing/selftests/kvm/demand_paging_test.c b/tools/testing/selftests/kvm/demand_paging_test.c
+index 08dc1a15b..ca09c6195 100644
+--- a/tools/testing/selftests/kvm/demand_paging_test.c
++++ b/tools/testing/selftests/kvm/demand_paging_test.c
+@@ -474,6 +474,14 @@ int main(int argc, char *argv[])
+ 		TEST_FAIL("userfaultfd MINOR mode requires shared memory; pick a different -s");
+ 	}
+ 
++	/*
++	 * KVM faults guest_memfd memory in without the mapping of the host, on
++	 * which userfaultfd waits for the fault.
++	 */
++	if (p.uffd_mode && !p.kvm_userfault)
++		__TEST_REQUIRE(!backing_src_is_guest_memfd(p.src_type),
++			       "userfaultfd sees no vCPU faults on guest_memfd memory without KVM Userfault (-k)");
++
+ 	if (cpulist) {
+ 		kvm_parse_vcpu_pinning(cpulist, memstress_args.vcpu_to_pcpu,
+ 				       nr_vcpus);
+diff --git a/tools/testing/selftests/kvm/dirty_log_perf_test.c b/tools/testing/selftests/kvm/dirty_log_perf_test.c
+index 0a1ea1d1e..9cf05682e 100644
+--- a/tools/testing/selftests/kvm/dirty_log_perf_test.c
++++ b/tools/testing/selftests/kvm/dirty_log_perf_test.c
+@@ -381,6 +381,8 @@ int main(int argc, char *argv[])
+ 		}
+ 	}
+ 
++	TEST_REQUIRE(backing_src_can_dirty_log(p.backing_src));
++
+ 	if (pcpu_list) {
+ 		kvm_parse_vcpu_pinning(pcpu_list, memstress_args.vcpu_to_pcpu,
+ 				       nr_vcpus);
+diff --git a/tools/testing/selftests/kvm/include/test_util.h b/tools/testing/selftests/kvm/include/test_util.h
+index 2c38cda8d..2db5e7011 100644
+--- a/tools/testing/selftests/kvm/include/test_util.h
++++ b/tools/testing/selftests/kvm/include/test_util.h
+@@ -191,6 +191,12 @@ static inline bool backing_src_is_guest_memfd(enum vm_mem_backing_src_type t)
+ 	return t == VM_MEM_SRC_GUEST_MEMFD || t == VM_MEM_SRC_GUEST_MEMFD_NO_DIRECT_MAP;
+ }
+ 
++/* KVM does not dirty log memslots whose memory it takes from guest_memfd. */
++static inline bool backing_src_can_dirty_log(enum vm_mem_backing_src_type t)
++{
++	return !backing_src_is_guest_memfd(t);
++}
++
+ static inline bool backing_src_can_be_huge(enum vm_mem_backing_src_type t)
+ {
+ 	return t != VM_MEM_SRC_ANONYMOUS && t != VM_MEM_SRC_SHMEM &&
+diff --git a/tools/testing/selftests/kvm/kvm_page_table_test.c b/tools/testing/selftests/kvm/kvm_page_table_test.c
+index dd8b12f62..b3acc54ff 100644
+--- a/tools/testing/selftests/kvm/kvm_page_table_test.c
++++ b/tools/testing/selftests/kvm/kvm_page_table_test.c
+@@ -372,6 +372,12 @@ static void run_test(enum vm_guest_mode mode, void *arg)
+ 	pr_info("KVM_CREATE_MAPPINGS: total execution time: %ld.%.9lds\n\n",
+ 		ts_diff.tv_sec, ts_diff.tv_nsec);
+ 
++	/* The other two stages turn dirty logging on and off again. */
++	if (!backing_src_can_dirty_log(test_args.src_type)) {
++		pr_info("Skipping KVM_UPDATE_MAPPINGS and KVM_ADJUST_MAPPINGS, which need dirty logging\n\n");
++		goto quit;
++	}
++
+ 	/* Test the stage of KVM updating mappings */
+ 	vm_mem_region_set_flags(vm, TEST_MEM_SLOT_INDEX,
+ 				KVM_MEM_LOG_DIRTY_PAGES);
+@@ -397,6 +403,7 @@ static void run_test(enum vm_guest_mode mode, void *arg)
+ 	pr_info("KVM_ADJUST_MAPPINGS: total execution time: %ld.%.9lds\n\n",
+ 		ts_diff.tv_sec, ts_diff.tv_nsec);
+ 
++quit:
+ 	/* Tell the vcpu thread to quit */
+ 	host_quit = true;
+ 	for (i = 0; i < nr_vcpus; i++) {
+diff --git a/tools/testing/selftests/kvm/x86/dirty_log_page_splitting_test.c b/tools/testing/selftests/kvm/x86/dirty_log_page_splitting_test.c
+index b0d2b04a7..96ff9e9c1 100644
+--- a/tools/testing/selftests/kvm/x86/dirty_log_page_splitting_test.c
++++ b/tools/testing/selftests/kvm/x86/dirty_log_page_splitting_test.c
+@@ -238,6 +238,8 @@ int main(int argc, char *argv[])
+ 		}
+ 	}
+ 
++	TEST_REQUIRE(backing_src_can_dirty_log(backing_src));
++
+ 	if (!is_backing_src_hugetlb(backing_src)) {
+ 		pr_info("This test will only work reliably with HugeTLB memory. "
+ 			"It can work with THP, but that is best effort.\n");
+diff --git a/tools/testing/selftests/kvm/x86/private_mem_conversions_test.c b/tools/testing/selftests/kvm/x86/private_mem_conversions_test.c
+index 8767cb4a0..6fbfe5bc9 100644
+--- a/tools/testing/selftests/kvm/x86/private_mem_conversions_test.c
++++ b/tools/testing/selftests/kvm/x86/private_mem_conversions_test.c
+@@ -474,6 +474,9 @@ int main(int argc, char *argv[])
+ 		}
+ 	}
+ 
++	__TEST_REQUIRE(!backing_src_is_guest_memfd(src_type),
++		       "Shared memory cannot come from the guest_memfd of the private memory");
++
+ 	test_mem_conversions(src_type, nr_vcpus, nr_memslots, 0);
+ 	test_mem_conversions(src_type, nr_vcpus, nr_memslots, GUEST_MEMFD_FLAG_NO_DIRECT_MAP);
+ 
+-- 
+2.53.0
+

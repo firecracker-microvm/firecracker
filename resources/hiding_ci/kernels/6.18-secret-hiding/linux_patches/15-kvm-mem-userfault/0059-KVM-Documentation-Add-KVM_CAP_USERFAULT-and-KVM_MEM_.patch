@@ -13,7 +13,7 @@ Signed-off-by: James Houghton <jthoughton@google.com>
  1 file changed, 32 insertions(+), 1 deletion(-)
 
 diff --git a/Documentation/virt/kvm/api.rst b/Documentation/virt/kvm/api.rst
-index 3286e003decc..b0c8d47f8217 100644
+index 33b8c26c87d8..b87aa350b6f7 100644
 --- a/Documentation/virt/kvm/api.rst
 +++ b/Documentation/virt/kvm/api.rst
 @@ -6338,7 +6338,8 @@ bounds checks apply (use common sense).
@@ -52,7 +52,7 @@ index 3286e003decc..b0c8d47f8217 100644
  S390:
  ^^^^^
  
-@@ -8706,6 +8726,17 @@ This capability indicate to the userspace whether a PFNMAP memory region
+@@ -8744,6 +8764,17 @@ This capability indicate to the userspace whether a PFNMAP memory region
  can be safely mapped as cacheable. This relies on the presence of
  force write back (FWB) feature support on the hardware.
  

@@ -10,14 +10,14 @@ changed is KVM_MEM_USERFAULT.
 
 Signed-off-by: James Houghton <jthoughton@google.com>
 ---
- virt/kvm/kvm_main.c | 15 +++++++++++----
- 1 file changed, 11 insertions(+), 4 deletions(-)
+ virt/kvm/kvm_main.c | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
 
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
-index da7ec2527a3d..7959018ae504 100644
+index 5750cffe1466..cd1e89d4a47d 100644
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
-@@ -2092,9 +2092,6 @@ static int kvm_set_memory_region(struct kvm *kvm,
+@@ -2142,9 +2142,6 @@ static int kvm_set_memory_region(struct kvm *kvm,
  		if ((kvm->nr_memslot_pages + npages) < kvm->nr_memslot_pages)
  			return -EINVAL;
  	} else { /* Modify an existing slot. */
@@ -26,8 +26,8 @@ index da7ec2527a3d..7959018ae504 100644
 -			return -EINVAL;
  		if ((mem->userspace_addr != old->userspace_addr) ||
  		    (npages != old->npages) ||
- 		    ((mem->flags ^ old->flags) & KVM_MEM_READONLY))
-@@ -2108,6 +2105,16 @@ static int kvm_set_memory_region(struct kvm *kvm,
+ 		    ((mem->flags ^ old->flags) & (KVM_MEM_READONLY | KVM_MEM_GUEST_MEMFD)))
+@@ -2158,6 +2155,16 @@ static int kvm_set_memory_region(struct kvm *kvm,
  			return 0;
  	}
  
@@ -44,15 +44,6 @@ index da7ec2527a3d..7959018ae504 100644
  	if ((change == KVM_MR_CREATE || change == KVM_MR_MOVE) &&
  	    kvm_check_memslot_overlap(slots, id, base_gfn, base_gfn + npages))
  		return -EEXIST;
-@@ -2123,7 +2130,7 @@ static int kvm_set_memory_region(struct kvm *kvm,
- 	new->npages = npages;
- 	new->flags = mem->flags;
- 	new->userspace_addr = mem->userspace_addr;
--	if (mem->flags & KVM_MEM_GUEST_MEMFD) {
-+	if (mem->flags & KVM_MEM_GUEST_MEMFD && change == KVM_MR_CREATE) {
- 		r = kvm_gmem_bind(kvm, new, mem->guest_memfd, mem->guest_memfd_offset);
- 		if (r)
- 			goto out;
 -- 
 2.50.1
 

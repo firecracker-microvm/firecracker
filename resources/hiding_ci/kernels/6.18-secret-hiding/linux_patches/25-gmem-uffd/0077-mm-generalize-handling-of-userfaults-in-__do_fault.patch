@@ -32,10 +32,10 @@ Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
  3 files changed, 51 insertions(+), 12 deletions(-)
 
 diff --git a/mm/memory.c b/mm/memory.c
-index 5b07a6ac5027..823a64791476 100644
+index a44b878cb56a..551bceb9040c 100644
 --- a/mm/memory.c
 +++ b/mm/memory.c
-@@ -5247,6 +5247,41 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+@@ -5322,6 +5322,41 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
  	return VM_FAULT_OOM;
  }
  
@@ -75,9 +75,9 @@ index 5b07a6ac5027..823a64791476 100644
 +#endif
 +
  /*
-  * The mmap_lock must have been held on entry, and may have been
-  * released depending on flags and vma->vm_ops->fault() return value.
-@@ -5279,6 +5314,14 @@ static vm_fault_t __do_fault(struct vm_fault *vmf)
+  * Either the VMA lock or the mmap_lock must have been held on entry
+  * (see FAULT_FLAG_VMA_LOCK) and may have been released depending on
+@@ -5355,6 +5390,14 @@ static vm_fault_t __do_fault(struct vm_fault *vmf)
  			return VM_FAULT_OOM;
  	}
  
@@ -93,10 +93,10 @@ index 5b07a6ac5027..823a64791476 100644
  	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY |
  			    VM_FAULT_DONE_COW)))
 diff --git a/mm/shmem.c b/mm/shmem.c
-index 0c64e3a9265d..e7ba1aa3a513 100644
+index da5647281276..f4a9e162d8cf 100644
 --- a/mm/shmem.c
 +++ b/mm/shmem.c
-@@ -2457,13 +2457,6 @@ static int shmem_get_folio_gfp(struct inode *inode, pgoff_t index,
+@@ -2544,13 +2544,6 @@ static int shmem_get_folio_gfp(struct inode *inode, pgoff_t index,
  	fault_mm = vma ? vma->vm_mm : NULL;
  
  	folio = filemap_get_entry(inode->i_mapping, index);
@@ -110,7 +110,7 @@ index 0c64e3a9265d..e7ba1aa3a513 100644
  	if (xa_is_value(folio)) {
  		error = shmem_swapin_folio(inode, index, &folio,
  					   sgp, gfp, vma, fault_type);
-@@ -2508,11 +2501,6 @@ static int shmem_get_folio_gfp(struct inode *inode, pgoff_t index,
+@@ -2595,11 +2588,6 @@ static int shmem_get_folio_gfp(struct inode *inode, pgoff_t index,
  	 * Fast cache lookup and swap lookup did not find it: allocate.
  	 */
  
@@ -123,10 +123,10 @@ index 0c64e3a9265d..e7ba1aa3a513 100644
  	orders = shmem_allowable_huge_orders(inode, vma, index, write_end, false);
  	if (orders > 0) {
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
-index 4ebadd7ba84a..1a1a633848d2 100644
+index 3fef7fbc53cf..2aebc1257f2d 100644
 --- a/mm/userfaultfd.c
 +++ b/mm/userfaultfd.c
-@@ -2084,6 +2084,14 @@ bool vma_can_userfault(struct vm_area_struct *vma, vm_flags_t vm_flags,
+@@ -2075,6 +2075,14 @@ bool vma_can_userfault(struct vm_area_struct *vma, vm_flags_t vm_flags,
  	    !vma_is_anonymous(vma))
  		return false;
  

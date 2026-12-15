@@ -97,10 +97,10 @@ Signed-off-by: Edward Adam Davis <eadavis@qq.com>
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
-index 1d1a226f1126..78d29499c5a9 100644
+index a0d47d8a6cae..3ba4b1100902 100644
 --- a/mm/userfaultfd.c
 +++ b/mm/userfaultfd.c
-@@ -179,6 +179,7 @@ static int mfill_get_vma(struct mfill_state *state)
+@@ -178,6 +178,7 @@ static int mfill_get_vma(struct mfill_state *state)
  	if (IS_ERR(dst_vma))
  		return PTR_ERR(dst_vma);
  
@@ -108,7 +108,7 @@ index 1d1a226f1126..78d29499c5a9 100644
  	/*
  	 * If memory mappings are changing because of non-cooperative
  	 * operation (e.g. mremap) running in parallel, bail out and
-@@ -216,7 +217,6 @@ static int mfill_get_vma(struct mfill_state *state)
+@@ -215,7 +216,6 @@ static int mfill_get_vma(struct mfill_state *state)
  		goto out_unlock;
  
  out:

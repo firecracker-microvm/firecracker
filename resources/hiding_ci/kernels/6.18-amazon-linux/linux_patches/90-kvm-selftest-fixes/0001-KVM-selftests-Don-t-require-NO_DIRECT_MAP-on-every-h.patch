@@ -1,0 +1,83 @@
+From e7a3d8ff69bf1003b579a479a4f1657618b30dd5 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 17:47:52 +0000
+Subject: [PATCH 01/13] KVM: selftests: Don't require NO_DIRECT_MAP on every
+ host
+
+guest_memfd_test asserts that a VM of the default type supports
+GUEST_MEMFD_FLAG_NO_DIRECT_MAP.  That holds on x86.  On arm64, KVM only
+offers the flag if the direct map is mapped with pages and the CPUs have
+stage-2 FWB, and the test fails on every other host:
+
+  guest_memfd_test.c:696: vm_check_cap(vm, KVM_CAP_GUEST_MEMFD_FLAGS) & GUEST_MEMFD_FLAG_NO_DIRECT_MAP
+  Default VM type should support NO_DIRECT_MAP, supported flags = 0xb
+
+Keep the assertion for x86.  Elsewhere, run the guest on memory that is
+removed from the direct map if the VM supports that, and on ordinary
+guest_memfd memory if it does not.  Check the flags that the test
+cannot do without in one go, so that they are named once.  Do so in a
+helper, as a test that is about to be added runs a guest on guest_memfd
+memory as well.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ .../testing/selftests/kvm/guest_memfd_test.c  | 35 ++++++++++++-------
+ 1 file changed, 22 insertions(+), 13 deletions(-)
+
+diff --git a/tools/testing/selftests/kvm/guest_memfd_test.c b/tools/testing/selftests/kvm/guest_memfd_test.c
+index fd9f5fd9a..04951f765 100644
+--- a/tools/testing/selftests/kvm/guest_memfd_test.c
++++ b/tools/testing/selftests/kvm/guest_memfd_test.c
+@@ -666,6 +666,27 @@ static void guest_code(uint8_t *mem, uint64_t size)
+ 	GUEST_DONE();
+ }
+ 
++/*
++ * The flags of a guest_memfd that backs memory which the guest of a VM of the
++ * default type runs on.  The memory is removed from the direct map where the
++ * host can do that: x86 always can, while arm64 needs stage-2 FWB and a direct
++ * map that is mapped with pages.
++ */
++static uint64_t guest_memfd_guest_flags(struct kvm_vm *vm)
++{
++	uint64_t valid_flags = vm_check_cap(vm, KVM_CAP_GUEST_MEMFD_FLAGS);
++	uint64_t flags = GUEST_MEMFD_FLAG_MMAP | GUEST_MEMFD_FLAG_INIT_SHARED;
++
++#ifdef __x86_64__
++	flags |= GUEST_MEMFD_FLAG_NO_DIRECT_MAP;
++#endif
++	TEST_ASSERT(!(flags & ~valid_flags),
++		    "Default VM type should support flags 0x%lx, supported flags = 0x%lx",
++		    flags, valid_flags);
++
++	return flags | (valid_flags & GUEST_MEMFD_FLAG_NO_DIRECT_MAP);
++}
++
+ static void test_guest_memfd_guest(void)
+ {
+ 	/*
+@@ -687,20 +708,8 @@ static void test_guest_memfd_guest(void)
+ 
+ 	vm = __vm_create_shape_with_one_vcpu(VM_SHAPE_DEFAULT, &vcpu, 1, guest_code);
+ 
+-	TEST_ASSERT(vm_check_cap(vm, KVM_CAP_GUEST_MEMFD_FLAGS) & GUEST_MEMFD_FLAG_MMAP,
+-		    "Default VM type should support MMAP, supported flags = 0x%x",
+-		    vm_check_cap(vm, KVM_CAP_GUEST_MEMFD_FLAGS));
+-	TEST_ASSERT(vm_check_cap(vm, KVM_CAP_GUEST_MEMFD_FLAGS) & GUEST_MEMFD_FLAG_INIT_SHARED,
+-		    "Default VM type should support INIT_SHARED, supported flags = 0x%x",
+-		    vm_check_cap(vm, KVM_CAP_GUEST_MEMFD_FLAGS));
+-	TEST_ASSERT(vm_check_cap(vm, KVM_CAP_GUEST_MEMFD_FLAGS) & GUEST_MEMFD_FLAG_NO_DIRECT_MAP,
+-		    "Default VM type should support NO_DIRECT_MAP, supported flags = 0x%x",
+-		    vm_check_cap(vm, KVM_CAP_GUEST_MEMFD_FLAGS));
+-
+ 	size = vm->page_size;
+-	fd = vm_create_guest_memfd(vm, size, GUEST_MEMFD_FLAG_MMAP |
+-					     GUEST_MEMFD_FLAG_INIT_SHARED |
+-					     GUEST_MEMFD_FLAG_NO_DIRECT_MAP);
++	fd = vm_create_guest_memfd(vm, size, guest_memfd_guest_flags(vm));
+ 	vm_set_user_memory_region2(vm, slot, KVM_MEM_GUEST_MEMFD, gpa, size, NULL, fd, 0);
+ 
+ 	mem = kvm_mmap(size, PROT_READ | PROT_WRITE, MAP_SHARED, fd);
+-- 
+2.53.0
+

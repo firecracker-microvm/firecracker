@@ -1,0 +1,179 @@
+From c89277b3eb72adabbdce2bcc4a609d76c0e1f161 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 17:18:14 +0000
+Subject: [PATCH 02/13] KVM: guest_memfd: Hand the binding over when a
+ memslot's flags change
+
+Toggling KVM_MEM_USERFAULT on a guest_memfd memslot replaces the memslot
+with a copy that carries the new flags, like every flags-only update.
+The copy is never bound to the file.  It has neither a file nor an
+offset, so the next guest fault on it fails with -EFAULT, and deleting
+it leaves its range of the file bound for good.  The file in turn keeps
+referring to the old memslot, which is freed when the update is
+committed, and uses it whenever a hole is punched or the file is closed.
+set_memory_region_test toggles the flag on a private memslot:
+
+  BUG: KASAN: slab-use-after-free in kvm_gmem_release+0x336/0x430
+  Write of size 8 at addr ff1100014d4f0910 by task set_memory_regi/195
+
+  Call Trace:
+   kvm_gmem_release+0x336/0x430
+   __fput+0x369/0xab0
+   fput_close_sync+0xe0/0x1a0
+   __x64_sys_close+0x78/0xd0
+
+  Allocated by task 195:
+   kvm_set_memory_region+0xab3/0x1860
+   kvm_vm_ioctl+0x2280/0x3c00
+
+  Freed by task 195:
+   kfree+0x113/0x520
+   kvm_set_memslot+0x308/0x14e0
+   kvm_set_memory_region+0xce9/0x1860
+   kvm_vm_ioctl+0x2280/0x3c00
+
+Hand the binding over to the new memslot instead.  Do so once the new
+memslot is fully prepared, as the binding exposes it to the file's
+invalidations, and before it is activated, so that no vCPU ever runs on
+an unbound memslot.  Upstream commit 3fe5d2944e5a ("KVM: guest_memfd:
+Establish memslot<=>guest_memfd bindings *after* memslot is ready")
+binds a new memslot at the same point.  The entries of the bindings are
+replaced in place, so the handover cannot fail and there is nothing to
+unwind.
+
+Until SRCU has synchronized, a vCPU can still run on the old memslot and
+then finds the new one bound.  Let __kvm_gmem_get_pfn() accept that: the
+new memslot has the id and the address space of the old one, and it
+outlives every reader of the old one.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ virt/kvm/guest_memfd.c | 52 ++++++++++++++++++++++++++++++++++++++++--
+ virt/kvm/kvm_main.c    |  8 +++++++
+ virt/kvm/kvm_mm.h      |  7 ++++++
+ 3 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
+index 596a20224..25a1f18f0 100644
+--- a/virt/kvm/guest_memfd.c
++++ b/virt/kvm/guest_memfd.c
+@@ -957,6 +957,46 @@ int kvm_gmem_bind(struct kvm *kvm, struct kvm_memory_slot *slot,
+ 	return r;
+ }
+ 
++/*
++ * Point the bindings of @slot's range of the file at @slot.  The entries are
++ * replaced in place, which needs no memory and thus cannot fail.
++ */
++static void kvm_gmem_replace_bindings(struct gmem_file *f,
++				      struct kvm_memory_slot *slot)
++{
++	XA_STATE(xas, &f->bindings, slot->gmem.pgoff);
++	pgoff_t last = slot->gmem.pgoff + slot->npages - 1;
++	void *entry;
++
++	xas_lock(&xas);
++	xas_for_each(&xas, entry, last)
++		xas_store(&xas, slot);
++	xas_unlock(&xas);
++}
++
++/*
++ * Hand the binding of @old over to @new, the memslot that replaces @old in a
++ * flags-only update.  The caller holds kvm->slots_lock, which keeps the file
++ * and its bindings in place even if the file is being closed, and has not
++ * activated @new yet.  A vCPU thus never runs on an unbound memslot; one that
++ * still runs on @old finds @new bound, see __kvm_gmem_get_pfn().
++ */
++void kvm_gmem_rebind(struct kvm_memory_slot *old, struct kvm_memory_slot *new)
++{
++	struct file *file = old->gmem.file;
++
++	new->gmem.pgoff = old->gmem.pgoff;
++
++	/* kvm_gmem_release() removed the binding if the file was closed. */
++	if (!file)
++		return;
++
++	filemap_invalidate_lock(file->f_mapping);
++	kvm_gmem_replace_bindings(file->private_data, new);
++	WRITE_ONCE(new->gmem.file, file);
++	filemap_invalidate_unlock(file->f_mapping);
++}
++
+ void kvm_gmem_unbind(struct kvm_memory_slot *slot)
+ {
+ 	unsigned long start = slot->gmem.pgoff;
+@@ -992,6 +1032,7 @@ static struct folio *__kvm_gmem_get_pfn(struct file *file,
+ {
+ 	struct file *slot_file = READ_ONCE(slot->gmem.file);
+ 	struct gmem_file *f = file->private_data;
++	struct kvm_memory_slot *bound;
+ 	struct folio *folio;
+ 
+ 	if (file != slot_file) {
+@@ -999,8 +1040,15 @@ static struct folio *__kvm_gmem_get_pfn(struct file *file,
+ 		return ERR_PTR(-EFAULT);
+ 	}
+ 
+-	if (xa_load(&f->bindings, index) != slot) {
+-		WARN_ON_ONCE(xa_load(&f->bindings, index));
++	/*
++	 * A flags-only update binds the memslot that replaces @slot before
++	 * activating it, so @slot may no longer be the memslot that is bound.
++	 * SRCU keeps the replacement alive for as long as @slot is in use.
++	 */
++	bound = xa_load(&f->bindings, index);
++	if (bound != slot &&
++	    (!bound || bound->id != slot->id || bound->as_id != slot->as_id)) {
++		WARN_ON_ONCE(bound);
+ 		return ERR_PTR(-EIO);
+ 	}
+ 
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index cd657d64e..0d16bc963 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -1887,6 +1887,14 @@ static void kvm_update_flags_memslot(struct kvm *kvm,
+ 				     struct kvm_memory_slot *old,
+ 				     struct kvm_memory_slot *new)
+ {
++	/*
++	 * guest_memfd refers to the memslot it is bound to.  Hand the binding
++	 * over while the old memslot is still alive and before the new one,
++	 * which is fully prepared, can be reached by a vCPU.
++	 */
++	if (old->flags & KVM_MEM_GUEST_MEMFD)
++		kvm_gmem_rebind(old, new);
++
+ 	/*
+ 	 * Similar to the MOVE case, but the slot doesn't need to be zapped as
+ 	 * an intermediate step. Instead, the old memslot is simply replaced
+diff --git a/virt/kvm/kvm_mm.h b/virt/kvm/kvm_mm.h
+index abd8e7d33..d6e370e4c 100644
+--- a/virt/kvm/kvm_mm.h
++++ b/virt/kvm/kvm_mm.h
+@@ -73,6 +73,7 @@ void kvm_gmem_exit(void);
+ int kvm_gmem_create(struct kvm *kvm, struct kvm_create_guest_memfd *args);
+ int kvm_gmem_bind(struct kvm *kvm, struct kvm_memory_slot *slot,
+ 		  unsigned int fd, loff_t offset);
++void kvm_gmem_rebind(struct kvm_memory_slot *old, struct kvm_memory_slot *new);
+ void kvm_gmem_unbind(struct kvm_memory_slot *slot);
+ #else
+ static inline int kvm_gmem_init(struct module *module)
+@@ -88,6 +89,12 @@ static inline int kvm_gmem_bind(struct kvm *kvm,
+ 	return -EIO;
+ }
+ 
++static inline void kvm_gmem_rebind(struct kvm_memory_slot *old,
++				   struct kvm_memory_slot *new)
++{
++	WARN_ON_ONCE(1);
++}
++
+ static inline void kvm_gmem_unbind(struct kvm_memory_slot *slot)
+ {
+ 	WARN_ON_ONCE(1);
+-- 
+2.53.0
+

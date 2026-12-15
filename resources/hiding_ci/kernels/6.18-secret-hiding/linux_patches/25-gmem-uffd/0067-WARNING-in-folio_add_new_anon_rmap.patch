@@ -9,10 +9,10 @@ Subject: [PATCH 67/94] WARNING in folio_add_new_anon_rmap
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
-index 83a9377130fd..1d1a226f1126 100644
+index 95bab209fce9..a0d47d8a6cae 100644
 --- a/mm/userfaultfd.c
 +++ b/mm/userfaultfd.c
-@@ -824,7 +824,7 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+@@ -827,7 +827,7 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
  		.dst_start = dst_start,
  		.src_start = src_start,
  		.flags = flags,

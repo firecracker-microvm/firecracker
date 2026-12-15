@@ -1,0 +1,93 @@
+From 273bf62845db85ee4ccc016d5179e6db232b7b89 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 19:30:00 +0000
+Subject: [PATCH 03/13] KVM: Accept an update that leaves a gmem-only memslot
+ as it is
+
+KVM marks a memslot as KVM_MEMSLOT_GMEM_ONLY when it binds it to a
+guest_memfd that supports mmap().  The flag is kept in the memslot's
+flags, in the bits that userspace cannot set.  kvm_set_memory_region()
+ignores it where it checks that an update of a guest_memfd memslot only
+toggles KVM_MEM_USERFAULT, and copies it to the new memslot.  It does
+not ignore it where it checks whether an update changes any flag at
+all.  An update that changes nothing is thus taken for one that does,
+and then rejected with -EINVAL, as it does not toggle KVM_MEM_USERFAULT.
+KVM accepts such an update for every other memslot.
+
+A memslot keeps its binding for as long as it exists, and with it the
+flag.  Add the flag to the flags that an update asks for before they are
+compared with those of the memslot, and give the result to the new
+memslot, instead of treating the flag in each place.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ virt/kvm/kvm_main.c | 18 ++++++++++++------
+ 1 file changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index 0d16bc963..d9c0feaf2 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -2021,6 +2021,7 @@ static int kvm_set_memory_region(struct kvm *kvm,
+ 	unsigned long npages;
+ 	gfn_t base_gfn;
+ 	int as_id, id;
++	u32 flags;
+ 	int r;
+ 
+ 	lockdep_assert_held(&kvm->slots_lock);
+@@ -2089,6 +2090,7 @@ static int kvm_set_memory_region(struct kvm *kvm,
+ 
+ 	base_gfn = (mem->guest_phys_addr >> PAGE_SHIFT);
+ 	npages = (mem->memory_size >> PAGE_SHIFT);
++	flags = mem->flags;
+ 
+ 	if (!old || !old->npages) {
+ 		change = KVM_MR_CREATE;
+@@ -2100,6 +2102,13 @@ static int kvm_set_memory_region(struct kvm *kvm,
+ 		if ((kvm->nr_memslot_pages + npages) < kvm->nr_memslot_pages)
+ 			return -EINVAL;
+ 	} else { /* Modify an existing slot. */
++		/*
++		 * KVM_MEMSLOT_GMEM_ONLY is KVM's to set, which it does when it
++		 * binds the memslot to a guest_memfd.  The memslot keeps the
++		 * binding for as long as it exists, and with it the flag.
++		 */
++		flags |= old->flags & KVM_MEMSLOT_GMEM_ONLY;
++
+ 		if ((mem->userspace_addr != old->userspace_addr) ||
+ 		    (npages != old->npages) ||
+ 		    ((mem->flags ^ old->flags) & (KVM_MEM_READONLY | KVM_MEM_GUEST_MEMFD)))
+@@ -2107,7 +2116,7 @@ static int kvm_set_memory_region(struct kvm *kvm,
+ 
+ 		if (base_gfn != old->base_gfn)
+ 			change = KVM_MR_MOVE;
+-		else if (mem->flags != old->flags)
++		else if (flags != old->flags)
+ 			change = KVM_MR_FLAGS_ONLY;
+ 		else /* Nothing to change. */
+ 			return 0;
+@@ -2120,8 +2129,7 @@ static int kvm_set_memory_region(struct kvm *kvm,
+ 	if (mem->flags & KVM_MEM_GUEST_MEMFD &&
+ 	    !(change == KVM_MR_CREATE ||
+ 	      (change == KVM_MR_FLAGS_ONLY &&
+-	       ((mem->flags ^ old->flags) & ~KVM_MEMSLOT_GMEM_ONLY) ==
+-	       KVM_MEM_USERFAULT)))
++	       (flags ^ old->flags) == KVM_MEM_USERFAULT)))
+ 		return -EINVAL;
+ 
+ 	if ((change == KVM_MR_CREATE || change == KVM_MR_MOVE) &&
+@@ -2137,9 +2145,7 @@ static int kvm_set_memory_region(struct kvm *kvm,
+ 	new->id = id;
+ 	new->base_gfn = base_gfn;
+ 	new->npages = npages;
+-	new->flags = mem->flags;
+-	if (change == KVM_MR_FLAGS_ONLY)
+-		new->flags |= old->flags & KVM_MEMSLOT_GMEM_ONLY;
++	new->flags = flags;
+ 	new->userspace_addr = mem->userspace_addr;
+ 	if (mem->flags & KVM_MEM_GUEST_MEMFD && change == KVM_MR_CREATE) {
+ 		r = kvm_gmem_bind(kvm, new, mem->guest_memfd, mem->guest_memfd_offset);
+-- 
+2.53.0
+

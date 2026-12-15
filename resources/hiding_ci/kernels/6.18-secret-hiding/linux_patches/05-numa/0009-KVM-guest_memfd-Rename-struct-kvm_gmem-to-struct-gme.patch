@@ -27,11 +27,11 @@ Tested-by: Shivank Garg <shivankg@amd.com>
 Link: https://lore.kernel.org/r/20251016172853.52451-2-seanjc@google.com
 Signed-off-by: Sean Christopherson <seanjc@google.com>
 ---
- virt/kvm/guest_memfd.c | 98 +++++++++++++++++++++++-------------------
- 1 file changed, 53 insertions(+), 45 deletions(-)
+ virt/kvm/guest_memfd.c | 102 ++++++++++++++++++++++-------------------
+ 1 file changed, 55 insertions(+), 47 deletions(-)
 
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index 1e4af29159ea..2989c5fe426f 100644
+index bc296e6e2220..98c1c1f631e8 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
 @@ -7,7 +7,16 @@
@@ -72,7 +72,7 @@ index 1e4af29159ea..2989c5fe426f 100644
  		pgoff_t pgoff = slot->gmem.pgoff;
  
  		struct kvm_gfn_range gfn_range = {
-@@ -157,20 +166,20 @@ static void kvm_gmem_invalidate_begin(struct inode *inode, pgoff_t start,
+@@ -161,20 +170,20 @@ static void kvm_gmem_invalidate_begin(struct inode *inode, pgoff_t start,
  {
  	struct list_head *gmem_list = &inode->i_mapping->i_private_list;
  	enum kvm_gfn_range_filter attr_filter;
@@ -99,7 +99,7 @@ index 1e4af29159ea..2989c5fe426f 100644
  		KVM_MMU_LOCK(kvm);
  		kvm_mmu_invalidate_end(kvm);
  		KVM_MMU_UNLOCK(kvm);
-@@ -181,10 +190,10 @@ static void kvm_gmem_invalidate_end(struct inode *inode, pgoff_t start,
+@@ -185,10 +194,10 @@ static void kvm_gmem_invalidate_end(struct inode *inode, pgoff_t start,
  				    pgoff_t end)
  {
  	struct list_head *gmem_list = &inode->i_mapping->i_private_list;
@@ -113,7 +113,7 @@ index 1e4af29159ea..2989c5fe426f 100644
  }
  
  static long kvm_gmem_punch_hole(struct inode *inode, loff_t offset, loff_t len)
-@@ -282,9 +291,9 @@ static long kvm_gmem_fallocate(struct file *file, int mode, loff_t offset,
+@@ -286,9 +295,9 @@ static long kvm_gmem_fallocate(struct file *file, int mode, loff_t offset,
  
  static int kvm_gmem_release(struct inode *inode, struct file *file)
  {
@@ -125,7 +125,7 @@ index 1e4af29159ea..2989c5fe426f 100644
  	unsigned long index;
  
  	/*
-@@ -304,7 +313,7 @@ static int kvm_gmem_release(struct inode *inode, struct file *file)
+@@ -308,7 +317,7 @@ static int kvm_gmem_release(struct inode *inode, struct file *file)
  
  	filemap_invalidate_lock(inode->i_mapping);
  
@@ -134,7 +134,7 @@ index 1e4af29159ea..2989c5fe426f 100644
  		WRITE_ONCE(slot->gmem.file, NULL);
  
  	/*
-@@ -312,18 +321,18 @@ static int kvm_gmem_release(struct inode *inode, struct file *file)
+@@ -316,18 +325,18 @@ static int kvm_gmem_release(struct inode *inode, struct file *file)
  	 * Zap all SPTEs pointed at by this file.  Do not free the backing
  	 * memory, as its lifetime is associated with the inode, not the file.
  	 */
@@ -158,7 +158,7 @@ index 1e4af29159ea..2989c5fe426f 100644
  
  	kvm_put_kvm(kvm);
  
-@@ -491,7 +500,7 @@ bool __weak kvm_arch_supports_gmem_init_shared(struct kvm *kvm)
+@@ -495,7 +504,7 @@ bool __weak kvm_arch_supports_gmem_init_shared(struct kvm *kvm)
  static int __kvm_gmem_create(struct kvm *kvm, loff_t size, u64 flags)
  {
  	const char *anon_name = "[kvm-gmem]";
@@ -167,7 +167,7 @@ index 1e4af29159ea..2989c5fe426f 100644
  	struct inode *inode;
  	struct file *file;
  	int fd, err;
-@@ -500,14 +509,13 @@ static int __kvm_gmem_create(struct kvm *kvm, loff_t size, u64 flags)
+@@ -504,14 +513,13 @@ static int __kvm_gmem_create(struct kvm *kvm, loff_t size, u64 flags)
  	if (fd < 0)
  		return fd;
  
@@ -185,7 +185,7 @@ index 1e4af29159ea..2989c5fe426f 100644
  	if (IS_ERR(file)) {
  		err = PTR_ERR(file);
  		goto err_gmem;
-@@ -529,15 +537,15 @@ static int __kvm_gmem_create(struct kvm *kvm, loff_t size, u64 flags)
+@@ -533,15 +541,15 @@ static int __kvm_gmem_create(struct kvm *kvm, loff_t size, u64 flags)
  	WARN_ON_ONCE(!mapping_unevictable(inode->i_mapping));
  
  	kvm_get_kvm(kvm);
@@ -205,16 +205,16 @@ index 1e4af29159ea..2989c5fe426f 100644
  err_fd:
  	put_unused_fd(fd);
  	return err;
-@@ -562,7 +570,7 @@ int kvm_gmem_bind(struct kvm *kvm, struct kvm_memory_slot *slot,
+@@ -565,7 +573,7 @@ int kvm_gmem_prepare_memory_region(struct kvm *kvm, struct kvm_memory_slot *slot
+ 				   unsigned int fd, u64 offset)
  {
- 	loff_t size = slot->npages << PAGE_SHIFT;
- 	unsigned long start, end;
+ 	u64 size = slot->npages << PAGE_SHIFT;
 -	struct kvm_gmem *gmem;
 +	struct gmem_file *f;
  	struct inode *inode;
  	struct file *file;
- 	int r = -EINVAL;
-@@ -576,8 +584,8 @@ int kvm_gmem_bind(struct kvm *kvm, struct kvm_memory_slot *slot,
+ 
+@@ -583,8 +591,8 @@ int kvm_gmem_prepare_memory_region(struct kvm *kvm, struct kvm_memory_slot *slot
  	if (file->f_op != &kvm_gmem_fops)
  		goto err;
  
@@ -225,8 +225,17 @@ index 1e4af29159ea..2989c5fe426f 100644
  		goto err;
  
  	inode = file_inode(file);
-@@ -591,8 +599,8 @@ int kvm_gmem_bind(struct kvm *kvm, struct kvm_memory_slot *slot,
- 	start = offset >> PAGE_SHIFT;
+@@ -616,7 +624,7 @@ int kvm_gmem_prepare_memory_region(struct kvm *kvm, struct kvm_memory_slot *slot
+ 
+ int kvm_gmem_commit_memory_region(struct kvm *kvm, struct kvm_memory_slot *slot)
+ {
+-	struct kvm_gmem *gmem = slot->gmem.file->private_data;
++	struct gmem_file *f = slot->gmem.file->private_data;
+ 	struct inode *inode = file_inode(slot->gmem.file);
+ 	unsigned long start, end;
+ 	int r;
+@@ -629,15 +637,15 @@ int kvm_gmem_commit_memory_region(struct kvm *kvm, struct kvm_memory_slot *slot)
+ 	start = slot->gmem.pgoff;
  	end = start + slot->npages;
  
 -	if (!xa_empty(&gmem->bindings) &&
@@ -234,30 +243,30 @@ index 1e4af29159ea..2989c5fe426f 100644
 +	if (!xa_empty(&f->bindings) &&
 +	    xa_find(&f->bindings, &start, end - 1, XA_PRESENT)) {
  		filemap_invalidate_unlock(inode->i_mapping);
- 		goto err;
+ 		return -EEXIST;
  	}
-@@ -607,7 +615,7 @@ int kvm_gmem_bind(struct kvm *kvm, struct kvm_memory_slot *slot,
- 	if (kvm_gmem_supports_mmap(inode))
- 		slot->flags |= KVM_MEMSLOT_GMEM_ONLY;
  
--	xa_store_range(&gmem->bindings, start, end - 1, slot, GFP_KERNEL);
-+	xa_store_range(&f->bindings, start, end - 1, slot, GFP_KERNEL);
+-	r = xa_err(xa_store_range(&gmem->bindings, start, end - 1, slot, GFP_KERNEL));
++	r = xa_err(xa_store_range(&f->bindings, start, end - 1, slot, GFP_KERNEL));
+ 	if (r)
+-		xa_store_range(&gmem->bindings, start, end - 1, NULL, GFP_KERNEL);
++		xa_store_range(&f->bindings, start, end - 1, NULL, GFP_KERNEL);
+ 
  	filemap_invalidate_unlock(inode->i_mapping);
  
- 	/*
-@@ -625,7 +633,7 @@ void kvm_gmem_unbind(struct kvm_memory_slot *slot)
- {
+@@ -649,7 +657,7 @@ void kvm_gmem_unbind(struct kvm_memory_slot *slot)
+ 	struct file *file = slot->gmem.file;
  	unsigned long start = slot->gmem.pgoff;
  	unsigned long end = start + slot->npages;
 -	struct kvm_gmem *gmem;
 +	struct gmem_file *f;
- 	struct file *file;
  
  	/*
-@@ -636,10 +644,10 @@ void kvm_gmem_unbind(struct kvm_memory_slot *slot)
- 	if (!file)
- 		return;
- 
+ 	 * Nothing to do if the underlying file was _already_ closed, as
+@@ -668,10 +676,10 @@ void kvm_gmem_unbind(struct kvm_memory_slot *slot)
+ 	 * the bindings or freed the gmem_file and can't do so until the caller
+ 	 * drops slots_lock, so there's no need to verify the file is live.
+ 	 */
 -	gmem = file->private_data;
 +	f = file->private_data;
  
@@ -267,7 +276,7 @@ index 1e4af29159ea..2989c5fe426f 100644
  
  	/*
  	 * synchronize_srcu(&kvm->srcu) ensured that kvm_gmem_get_pfn()
-@@ -657,17 +665,17 @@ static struct folio *__kvm_gmem_get_pfn(struct file *file,
+@@ -687,17 +695,17 @@ static struct folio *__kvm_gmem_get_pfn(struct file *file,
  					pgoff_t index, kvm_pfn_t *pfn,
  					bool *is_prepared, int *max_order)
  {

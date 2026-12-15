@@ -17,10 +17,10 @@ Signed-off-by: Sean Christopherson <seanjc@google.com>
  1 file changed, 2 insertions(+), 4 deletions(-)
 
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index c78bbbe41ff0..e8a784d2e02f 100644
+index 6b07afe4f7f2..bc296e6e2220 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
-@@ -361,12 +361,10 @@ static vm_fault_t kvm_gmem_fault_user_mapping(struct vm_fault *vmf)
+@@ -365,12 +365,10 @@ static vm_fault_t kvm_gmem_fault_user_mapping(struct vm_fault *vmf)
  
  	folio = kvm_gmem_get_folio(inode, vmf->pgoff);
  	if (IS_ERR(folio)) {

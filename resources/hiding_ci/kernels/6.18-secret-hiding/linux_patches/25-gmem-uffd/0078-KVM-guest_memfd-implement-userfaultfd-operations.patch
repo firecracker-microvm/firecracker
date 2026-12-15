@@ -25,19 +25,19 @@ Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
  2 files changed, 83 insertions(+), 2 deletions(-)
 
 diff --git a/mm/filemap.c b/mm/filemap.c
-index 3e4579e4b8bb..041c7719e524 100644
+index 62a620414a2a..c5728d1af59d 100644
 --- a/mm/filemap.c
 +++ b/mm/filemap.c
-@@ -261,6 +261,7 @@ void filemap_remove_folio(struct folio *folio)
- 
- 	filemap_free_folio(mapping, folio);
+@@ -254,6 +254,7 @@ void filemap_remove_folio(struct folio *folio)
+ 		free_folio(folio);
+ 	folio_put_refs(folio, folio_nr_pages(folio));
  }
 +EXPORT_SYMBOL_FOR_MODULES(filemap_remove_folio, "kvm");
  
  /*
   * page_cache_delete_batch - delete several folios from page cache
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index b5732e2299cd..eda34a3e6a98 100644
+index 251fe4d8f383..a30280e2ed2b 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
 @@ -8,6 +8,7 @@
@@ -71,7 +71,7 @@ index b5732e2299cd..eda34a3e6a98 100644
  	if (!IS_ERR(folio))
  		return folio;
  
-@@ -563,12 +569,86 @@ static struct mempolicy *kvm_gmem_get_policy(struct vm_area_struct *vma,
+@@ -567,12 +573,86 @@ static struct mempolicy *kvm_gmem_get_policy(struct vm_area_struct *vma,
  }
  #endif /* CONFIG_NUMA */
  

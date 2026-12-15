@@ -1,0 +1,107 @@
+From b562c0fb8abb26f475900a106616346c7b8a0efb Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 17:19:25 +0000
+Subject: [PATCH 07/13] KVM: selftests: Resolve KVM userfaults a backing page
+ at a time
+
+KVM reports the host page that a vCPU faulted on, and demand_paging_test
+resolves the fault at that address.  It does so with the page size of
+the backing source, though.  With HugeTLB memory, a fault in the middle
+of a huge page makes the test copy a huge page's worth of data to an
+address inside the huge page, or pass that address to UFFDIO_COPY or
+UFFDIO_CONTINUE.  The copy runs past the end of the memory region:
+
+  $ ./demand_paging_test -k -s anonymous_hugetlb
+  ...
+  Unexpected SIGSEGV (11)
+
+userfaultfd rejects the unaligned address with -EINVAL, which goes
+unnoticed as the result is not checked.
+
+Resolve the whole page of the backing source that the fault lies in,
+mark all of it as resolved in the userfault bitmap, and fail the test
+if the fault cannot be resolved.  Go by the offset of that page in the
+memory region for the host address as for the bitmap, and check that
+the page lies within the region.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ .../selftests/kvm/demand_paging_test.c        | 41 ++++++++++++-------
+ 1 file changed, 27 insertions(+), 14 deletions(-)
+
+diff --git a/tools/testing/selftests/kvm/demand_paging_test.c b/tools/testing/selftests/kvm/demand_paging_test.c
+index e7ea1c572..94b481dcd 100644
+--- a/tools/testing/selftests/kvm/demand_paging_test.c
++++ b/tools/testing/selftests/kvm/demand_paging_test.c
+@@ -181,20 +181,33 @@ static void resolve_kvm_userfault(u64 gpa, u64 size)
+ {
+ 	struct kvm_vm *vm = memstress_args.vm;
+ 	struct userspace_mem_region *region;
+-	unsigned long *bitmap_chunk;
+-	u64 page, gpa_offset;
++	unsigned long *bitmap;
++	uint64_t hva, offset;
++	u64 page, end;
+ 
+ 	region = (struct userspace_mem_region *) userspace_mem_region_find(
+ 		vm, gpa, (gpa + size - 1));
+ 
++	/*
++	 * KVM reports the host page that faulted, while memory is paged in a
++	 * whole page of the backing source at a time.  Both the host address
++	 * and the userfault bitmap go by the offset of that page in the
++	 * memory region.
++	 */
++	offset = align_down(gpa - region->region.guest_phys_addr,
++			    demand_paging_size);
++	TEST_ASSERT(offset + demand_paging_size <= region->region.memory_size,
++		    "Backing page at offset 0x%lx reaches past the memory region",
++		    offset);
++	hva = (uint64_t)region->host_mem + offset;
++
+ 	if (kvm_userfault_data.uffd_mode) {
+ 		/*
+ 		 * Resolve userfaults early, without needing to read them
+ 		 * off the userfaultfd.
+ 		 */
+-		uint64_t hva = (uint64_t)addr_gpa2hva(vm, gpa);
+ 		struct uffd_desc **descs = kvm_userfault_data.uffd_descs;
+-		int i, fd;
++		int i, fd, r;
+ 
+ 		for (i = 0; i < num_uffds; ++i)
+ 			if (hva >= (uint64_t)descs[i]->va_start &&
+@@ -205,20 +218,20 @@ static void resolve_kvm_userfault(u64 gpa, u64 size)
+ 			    "Did not find userfaultfd for hva: %lx", hva);
+ 
+ 		fd = kvm_userfault_data.uffd_descs[i]->uffd;
+-		resolve_uffd_page_request(kvm_userfault_data.uffd_mode, fd,
+-					  hva, false);
++		r = resolve_uffd_page_request(kvm_userfault_data.uffd_mode, fd,
++					      hva, false);
++		TEST_ASSERT(!r, "Failed to resolve KVM userfault at hva: %lx",
++			    hva);
+ 	} else {
+-		uint64_t hva = (uint64_t)addr_gpa2hva(vm, gpa);
+-
+ 		memcpy((char *)hva, guest_data_prototype, demand_paging_size);
+ 	}
+ 
+-	gpa_offset = gpa - region->region.guest_phys_addr;
+-	page = gpa_offset / host_page_size;
+-	bitmap_chunk = (unsigned long *)region->region.userfault_bitmap +
+-		       page / BITS_PER_LONG;
+-	atomic_fetch_and_explicit(bitmap_chunk,
+-			~(1ul << (page % BITS_PER_LONG)), memory_order_release);
++	bitmap = (unsigned long *)region->region.userfault_bitmap;
++	page = offset / host_page_size;
++	for (end = page + demand_paging_size / host_page_size; page < end; page++)
++		atomic_fetch_and_explicit(bitmap + page / BITS_PER_LONG,
++					  ~(1ul << (page % BITS_PER_LONG)),
++					  memory_order_release);
+ }
+ 
+ struct test_params {
+-- 
+2.53.0
+

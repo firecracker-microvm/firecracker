@@ -1,0 +1,60 @@
+From e516207e0fbda1b4a1b6a0fb9b23ded2886d0c2e Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Tue, 15 Dec 2026 09:40:00 +0000
+Subject: [PATCH] KVM: arm64: Require DIC for guest_memfd memory without direct
+ map
+
+arm64 offers GUEST_MEMFD_FLAG_NO_DIRECT_MAP if the CPUs have stage-2 FWB,
+without which kvm_pgtable_stage2_map() cleans the D-cache of every page
+that it maps, through the direct map.  It also invalidates the I-cache of
+a page that it maps executable, though, unless the CPUs have DIC.  If the
+I-cache does not alias, stage2_map_walker_try_leaf() has
+icache_inval_pou() do so by the address of the page in the direct map,
+where guest_memfd has left no mapping by then.  IC IVAU can take a
+translation fault on such an address, for which the kernel has no fixup
+there.
+
+A guest gets KVM there when it first executes from such memory, on CPUs
+that have FWB but not DIC and whose I-cache does not alias.  Cortex-A710
+is one.  QEMU's model of it does not fault, as QEMU implements IC IVAU as
+a NOP, but a kernel that checks the address at that point finds no
+mapping for it, and a load from it faults.
+
+Require DIC as well, the way kvm_supports_cacheable_pfnmap() does for
+memory that has no mapping in the kernel either: with FWB and DIC, KVM
+does no cache maintenance by address on what it maps at stage 2.  This
+leaves out CPUs without DIC whose I-cache aliases, for which KVM
+invalidates the whole I-cache and needs no address.  They are not worth
+a rule that differs from the one for PFNMAP memory.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ arch/arm64/include/asm/kvm_host.h | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/include/asm/kvm_host.h b/arch/arm64/include/asm/kvm_host.h
+index 19bab83f0..e38b0dcca 100644
+--- a/arch/arm64/include/asm/kvm_host.h
++++ b/arch/arm64/include/asm/kvm_host.h
+@@ -1656,10 +1656,15 @@ static __always_inline enum fgt_group_id __fgt_reg_to_group_id(enum vcpu_sysreg
+ static inline bool kvm_arch_gmem_supports_no_direct_map(struct kvm *kvm)
+ {
+ 	/*
+-	 * Without FWB, direct map access is needed in kvm_pgtable_stage2_map(),
+-	 * as it calls dcache_clean_inval_poc().
++	 * Without FWB, kvm_pgtable_stage2_map() cleans the D-cache of a page
++	 * that it maps.  Without DIC, it invalidates the I-cache of a page that
++	 * it maps executable.  It does both by the address of the page in the
++	 * direct map, the latter unless the I-cache aliases, a case that is not
++	 * told apart here.
+ 	 */
+-	return can_set_direct_map() && cpus_have_final_cap(ARM64_HAS_STAGE2_FWB);
++	return can_set_direct_map() &&
++	       cpus_have_final_cap(ARM64_HAS_STAGE2_FWB) &&
++	       cpus_have_final_cap(ARM64_HAS_CACHE_DIC);
+ }
+ #define kvm_arch_gmem_supports_no_direct_map kvm_arch_gmem_supports_no_direct_map
+ #endif /* CONFIG_KVM_GUEST_MEMFD */
+-- 
+2.53.0
+

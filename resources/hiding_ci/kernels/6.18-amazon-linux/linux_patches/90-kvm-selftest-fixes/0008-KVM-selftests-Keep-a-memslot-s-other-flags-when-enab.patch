@@ -1,0 +1,146 @@
+From 6563c684e6ae1b7891e55fb1d8f75dd091c7084a Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 17:24:24 +0000
+Subject: [PATCH 08/13] KVM: selftests: Keep a memslot's other flags when
+ enabling KVM Userfault
+
+vm_mem_region_set_flags_userfault() leaves it to its callers to pass the
+flags that the memslot has, and to say twice whether KVM Userfault is to
+be on, with the flag and with the bitmap.  demand_paging_test reads the
+flags of its memslot for that, so as not to clear KVM_MEM_GUEST_MEMFD,
+and the other callers get away with it as their memslots have no other
+flag.
+
+Replace it with vm_mem_region_enable_userfault(), which takes the bitmap
+alone and leaves the other flags of the memslot as they are.  No test
+turns KVM Userfault off through the helper.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ .../selftests/kvm/demand_paging_test.c        |  5 +----
+ .../testing/selftests/kvm/include/kvm_util.h  |  5 ++---
+ tools/testing/selftests/kvm/lib/kvm_util.c    | 22 ++++++++-----------
+ .../kvm/x86/async_pf_userfault_test.c         |  8 ++-----
+ 4 files changed, 14 insertions(+), 26 deletions(-)
+
+diff --git a/tools/testing/selftests/kvm/demand_paging_test.c b/tools/testing/selftests/kvm/demand_paging_test.c
+index ea9c7cd91..08dc1a15b 100644
+--- a/tools/testing/selftests/kvm/demand_paging_test.c
++++ b/tools/testing/selftests/kvm/demand_paging_test.c
+@@ -261,17 +261,14 @@ static void enable_userfault(struct kvm_vm *vm, int slots)
+ 		int slot = MEMSTRESS_MEM_SLOT_INDEX + i;
+ 		struct userspace_mem_region *region;
+ 		unsigned long *userfault_bitmap;
+-		int flags;
+ 
+ 		region = memslot2region(vm, slot);
+-		flags = region->region.flags | KVM_MEM_USERFAULT;
+ 		userfault_bitmap = bitmap_zalloc(region->mmap_size /
+ 						 host_page_size);
+ 		/* everything is userfault initially */
+ 		memset(userfault_bitmap, -1, region->mmap_size / host_page_size / CHAR_BIT);
+ 		printf("Setting bitmap: %p\n", userfault_bitmap);
+-		vm_mem_region_set_flags_userfault(vm, slot, flags,
+-						  userfault_bitmap);
++		vm_mem_region_enable_userfault(vm, slot, userfault_bitmap);
+ 	}
+ }
+ 
+diff --git a/tools/testing/selftests/kvm/include/kvm_util.h b/tools/testing/selftests/kvm/include/kvm_util.h
+index 8fc772d71..25c01c27f 100644
+--- a/tools/testing/selftests/kvm/include/kvm_util.h
++++ b/tools/testing/selftests/kvm/include/kvm_util.h
+@@ -709,9 +709,8 @@ static inline bool vm_arch_has_protected_memory(struct kvm_vm *vm)
+ #endif
+ 
+ void vm_mem_region_set_flags(struct kvm_vm *vm, uint32_t slot, uint32_t flags);
+-void vm_mem_region_set_flags_userfault(struct kvm_vm *vm, uint32_t slot,
+-				       uint32_t flags,
+-				       unsigned long *userfault_bitmap);
++void vm_mem_region_enable_userfault(struct kvm_vm *vm, uint32_t slot,
++				    unsigned long *userfault_bitmap);
+ void vm_mem_region_move(struct kvm_vm *vm, uint32_t slot, uint64_t new_gpa);
+ void vm_mem_region_delete(struct kvm_vm *vm, uint32_t slot);
+ struct kvm_vcpu *__vm_vcpu_add(struct kvm_vm *vm, uint32_t vcpu_id);
+diff --git a/tools/testing/selftests/kvm/lib/kvm_util.c b/tools/testing/selftests/kvm/lib/kvm_util.c
+index 99cd2228e..017590264 100644
+--- a/tools/testing/selftests/kvm/lib/kvm_util.c
++++ b/tools/testing/selftests/kvm/lib/kvm_util.c
+@@ -1190,41 +1190,37 @@ void vm_mem_region_set_flags(struct kvm_vm *vm, uint32_t slot, uint32_t flags)
+ }
+ 
+ /*
+- * VM Memory Region Flags Set with a userfault bitmap
++ * VM Memory Region Userfault Enable
+  *
+  * Input Args:
+  *   vm - Virtual Machine
+- *   flags - Flags for the memslot
++ *   slot - Slot of the memory region
+  *   userfault_bitmap - The bitmap to use for KVM_MEM_USERFAULT
+  *
+  * Output Args: None
+  *
+  * Return: None
+  *
+- * Sets the flags of the memory region specified by the value of slot,
+- * to the values given by flags. This helper adds a way to provide a
+- * userfault_bitmap.
++ * Sets KVM_MEM_USERFAULT for the memory region specified by the value of
++ * slot, with the bitmap given by userfault_bitmap. The other flags of the
++ * memory region stay as they are.
+  */
+-void vm_mem_region_set_flags_userfault(struct kvm_vm *vm, uint32_t slot,
+-				       uint32_t flags,
+-				       unsigned long *userfault_bitmap)
++void vm_mem_region_enable_userfault(struct kvm_vm *vm, uint32_t slot,
++				    unsigned long *userfault_bitmap)
+ {
+ 	int ret;
+ 	struct userspace_mem_region *region;
+ 
+ 	region = memslot2region(vm, slot);
+ 
+-	TEST_ASSERT(!userfault_bitmap ^ (flags & KVM_MEM_USERFAULT),
+-		    "KVM_MEM_USERFAULT must be specified with a bitmap");
+-
+-	region->region.flags = flags;
++	region->region.flags |= KVM_MEM_USERFAULT;
+ 	region->region.userfault_bitmap = (__u64)userfault_bitmap;
+ 
+ 	ret = __vm_ioctl(vm, KVM_SET_USER_MEMORY_REGION2, &region->region);
+ 
+ 	TEST_ASSERT(ret == 0, "KVM_SET_USER_MEMORY_REGION2 IOCTL failed,\n"
+ 		"  rc: %i errno: %i slot: %u flags: 0x%x",
+-		ret, errno, slot, flags);
++		ret, errno, slot, region->region.flags);
+ }
+ 
+ /*
+diff --git a/tools/testing/selftests/kvm/x86/async_pf_userfault_test.c b/tools/testing/selftests/kvm/x86/async_pf_userfault_test.c
+index 33c338be3..a67572e12 100644
+--- a/tools/testing/selftests/kvm/x86/async_pf_userfault_test.c
++++ b/tools/testing/selftests/kvm/x86/async_pf_userfault_test.c
+@@ -43,17 +43,13 @@ static void add_userfault_memslot(struct kvm_vm *vm)
+ 
+ 	/* Set all bits in the bitmap, one bit per page. */
+ 	userfault_bitmap = (1UL << TEST_NPAGES) - 1;
+-	vm_mem_region_set_flags_userfault(vm, TEST_SLOT,
+-					  KVM_MEM_USERFAULT,
+-					  &userfault_bitmap);
++	vm_mem_region_enable_userfault(vm, TEST_SLOT, &userfault_bitmap);
+ }
+ 
+ static void clear_userfault_memslot(struct kvm_vm *vm)
+ {
+ 	userfault_bitmap = 0;
+-	vm_mem_region_set_flags_userfault(vm, TEST_SLOT,
+-					  KVM_MEM_USERFAULT,
+-					  &userfault_bitmap);
++	vm_mem_region_enable_userfault(vm, TEST_SLOT, &userfault_bitmap);
+ }
+ 
+ static void guest_code(void)
+-- 
+2.53.0
+
