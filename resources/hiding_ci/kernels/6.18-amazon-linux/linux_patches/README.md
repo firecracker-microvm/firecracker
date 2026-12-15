@@ -31,3 +31,15 @@ itself, in KVM as well as in the selftests that the series adds or extends:
   the port left to the test.
 - `0009` makes `KVM_SET_MEMORY_ATTRIBUTES` look the memslots up with
   `kvm->slots_lock` held, which lockdep complained about.
+
+`95-gmem-unbind-fix/` restores upstream commit ae431059e75d ("KVM: guest_memfd:
+Remove bindings on memslot deletion when gmem is dying"). `05-numa/0008` reverts
+it, as the guest_memfd NUMA series was written for a tree without it, and
+nothing brings it back. Without it, deleting a memslot while its guest_memfd is
+being closed leaves the guest_memfd bound to the memslot, and the close then
+writes to the freed memslot. `0001` reapplies the commit on top of the series,
+and `0002` is its upstream follow-up 0ee2c883b62d ("KVM: guest_memfd: take the
+invalidate lock when unbinding a dying file"), which is in v6.18.64. The group
+comes last because the patches after `05-numa` are written for the code without
+the commit. Drop it, and the revert, once the base has the follow-up and the
+port of the NUMA series keeps the commit, as in `6.18-secret-hiding`.
