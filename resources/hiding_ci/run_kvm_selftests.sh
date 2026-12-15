@@ -43,12 +43,18 @@ export KSELFTEST_MMU_STRESS_TEST_ARGS="-m 4 -s 1 -c 4"
 echo KVM_SELFTESTS_DONE >>"$TAP"
 EOF
 
-timeout --kill-after=30 "$GUEST_TIMEOUT" \
-  vng --verbose --skip-modules --force-9p --rwdir "$RESULTS" --memory 16G \
-  --cpus 8,sockets=2,cores=4,threads=1 --numa 8G,cpus=0-3 --numa 8G,cpus=4-7 \
-  --run "$KERNEL/arch/x86/boot/bzImage" --qemu-opts="-machine accel=kvm -cpu host,vmx=on" \
-  --append "kvm_intel.nested=1 hugepagesz=2M hugepages=1152" \
-  --exec "sh $STAGE/guest.sh" >"$RESULTS/console.log" 2>&1 || echo "virtme exited with status $?"
+# QEMU opens stdout and stderr once more for the kernel console and for each of
+# the guest's output ports. Hand it a pipe: in a file, every one of them would
+# write from the start, and the tests' output would replace the kernel log. If
+# the log cannot be written, the pipeline fails and with it the job.
+{
+  timeout --kill-after=30 "$GUEST_TIMEOUT" \
+    vng --verbose --skip-modules --force-9p --rwdir "$RESULTS" --memory 16G \
+    --cpus 8,sockets=2,cores=4,threads=1 --numa 8G,cpus=0-3 --numa 8G,cpus=4-7 \
+    --run "$KERNEL/arch/x86/boot/bzImage" --qemu-opts="-machine accel=kvm -cpu host,vmx=on" \
+    --append "kvm_intel.nested=1 hugepagesz=2M hugepages=1152" \
+    --exec "sh $STAGE/guest.sh" 2>&1 || echo "virtme exited with status $?" >&2
+} | cat >"$RESULTS/console.log"
 
 # run_kselftest.sh exits 0 even when tests fail, so check the TAP output against
 # the installed test list instead. Hardware-dependent skips are fine.
