@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test secret-freedom related functionality."""
 
+import filecmp
+import os
+import shutil
+from pathlib import Path
+
 import pytest
 
 from framework import defs
@@ -66,3 +71,69 @@ def test_secret_free_snapshot_creation(microvm_factory, guest_kernel, rootfs):
     vm.add_net_iface()
     vm.start()
     vm.snapshot_full()
+
+
+def test_secret_free_diff_snapshots(microvm_factory, guest_kernel, rootfs):
+    """
+    Test that diff snapshots of secret hidden VMs contain every dirty page.
+
+    A diff snapshot merged over the previous one must equal a full snapshot
+    taken while the VM is still paused. The diff comes first, as a full
+    snapshot clears the dirty state.
+    """
+    vm = microvm_factory.build(guest_kernel, rootfs)
+    vm.spawn()
+    vm.memory_monitor = None
+    vm.basic_config(secret_free=True, track_dirty_pages=True)
+    vm.add_net_iface()
+    vm.start()
+
+    dirty_cmd = "dd if=/dev/urandom of=/tmp/dirty bs=1M count=32"
+
+    # The first diff since boot holds all the memory written so far.
+    vm.ssh.check_output(dirty_cmd)
+    diff_snapshot = vm.snapshot_diff()
+    full_snapshot = vm.snapshot_full(mem_path="mem_full")
+    assert filecmp.cmp(full_snapshot.mem, diff_snapshot.mem, shallow=False)
+
+    # A later diff holds what was written since: this fails if fetching the
+    # dirty log does not make KVM track guest_memfd pages again.
+    vm.resume()
+    vm.ssh.check_output(dirty_cmd)
+    # This diff is merged into the file of the previous one.
+    merged_snapshot = vm.snapshot_diff()
+    full_snapshot = vm.snapshot_full(mem_path="mem_full")
+    assert filecmp.cmp(full_snapshot.mem, merged_snapshot.mem, shallow=False)
+
+
+@pytest.mark.skipif(
+    not global_props.secret_free_restore_supported,
+    reason="Secret Freedom restore is not supported by this host KVM",
+)
+def test_secret_free_diff_snapshot_restore(microvm_factory, guest_kernel, rootfs):
+    """
+    Test that a secret hidden VM restored from a diff snapshot tracks dirty pages.
+    """
+    vm = microvm_factory.build(guest_kernel, rootfs)
+    vm.spawn()
+    vm.memory_monitor = None
+    vm.basic_config(secret_free=True, track_dirty_pages=True)
+    vm.add_net_iface()
+    vm.start()
+    snapshot = vm.snapshot_diff()
+    vm.kill()
+
+    # Restoring from a diff snapshot enables dirty page tracking.
+    restored = microvm_factory.build_from_snapshot(
+        snapshot, uffd_handler_name="on_demand"
+    )
+    restored.ssh.check_output("dd if=/dev/urandom of=/tmp/dirty bs=1M count=32")
+
+    # The first diff after the restore only holds what was written since, so
+    # merge it over a copy of the snapshot the VM was restored from.
+    base_mem = Path(restored.chroot()) / "mem"
+    shutil.copyfile(snapshot.mem, base_mem)
+    os.chown(base_mem, restored.jailer.uid, restored.jailer.gid)
+    diff_snapshot = restored.snapshot_diff()
+    full_snapshot = restored.snapshot_full(mem_path="mem_full")
+    assert filecmp.cmp(full_snapshot.mem, diff_snapshot.mem, shallow=False)

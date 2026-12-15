@@ -318,13 +318,6 @@ impl MachineConfig {
             ));
         }
 
-        if secret_free && track_dirty_pages {
-            return Err(MachineConfigError::Incompatible(
-                "secret freedom",
-                "diff snapshots",
-            ));
-        }
-
         let pcie_hotplug_ports = update.pcie_hotplug_ports.unwrap_or(self.pcie_hotplug_ports);
         if pcie_hotplug_ports > MAX_PCIE_HOTPLUG_PORTS {
             return Err(MachineConfigError::InvalidPcieHotplugPorts);
@@ -449,18 +442,16 @@ mod tests {
             ))
         );
 
-        let res = mconf.update(&MachineConfigUpdate {
-            track_dirty_pages: Some(true),
-            secret_free: Some(true),
-            ..Default::default()
-        });
-        assert_eq!(
-            res,
-            Err(MachineConfigError::Incompatible(
-                "secret freedom",
-                "diff snapshots"
-            ))
-        );
+        // Dirty page tracking (and thus diff snapshots) is supported with secret freedom.
+        let updated = mconf
+            .update(&MachineConfigUpdate {
+                track_dirty_pages: Some(true),
+                secret_free: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(updated.track_dirty_pages);
+        assert!(updated.secret_free);
     }
 
     #[test]

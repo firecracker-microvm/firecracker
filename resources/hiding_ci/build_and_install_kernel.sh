@@ -319,6 +319,13 @@ make INSTALL_MOD_STRIP=1 modules_install
 echo "Installing kernel..."
 make INSTALL_MOD_STRIP=1 install
 
+# Without installkernel, `make install` on x86 writes /boot/vmlinuz with no
+# version, but dracut and the grubby call below expect a versioned name.
+if [[ $(uname -m) == x86_64 && ! -x /sbin/installkernel && ! -x ~/bin/installkernel ]]; then
+  mv /boot/vmlinuz /boot/vmlinuz-$KERNEL_VERSION
+  mv /boot/System.map /boot/System.map-$KERNEL_VERSION
+fi
+
 update_boot_config
 
 check_new_config
