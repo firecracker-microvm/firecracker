@@ -39,3 +39,7 @@ stable commit as is, in the order the stable tree applied them:
   dangling irqfd, which on AMD hosts with AVIC ends in a NULL pointer
   dereference in `amd_iommu_update_ga()` or in list corruption. VFIO passthrough
   hits this whenever the guest masks or disables MSI-X vectors.
+
+`90-gmem-dirty-log/` is not part of that series: it allows
+`KVM_MEM_LOG_DIRTY_PAGES` on guest_memfd memslots of VMs without private memory,
+which Firecracker needs to track the dirty pages of Secret Freedom VMs.
