@@ -23,3 +23,10 @@ TCP sender's copy into skb page frags lands in that window for a whole stream at
 a time, which makes host-to-guest TCP throughput bimodal on the AMD CI hosts.
 The two patches add `X86_BUG_REP_MOVSB_ALIAS` and use `rep movsq` for those
 copies on affected CPUs; other CPUs are unchanged.
+
+`90-kvm-selftest-fixes/` fixes what the KVM selftests turn up in the series
+itself, in KVM as well as in the selftests that the series adds or extends:
+
+- `0001` lets `guest_memfd_test` pass on hosts that cannot remove guest memory
+  from the direct map, such as arm64 CPUs without stage-2 FWB. x86 always can,
+  and the test keeps insisting on it there.
