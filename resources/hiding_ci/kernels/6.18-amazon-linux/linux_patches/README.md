@@ -24,3 +24,8 @@ itself, in KVM as well as in the selftests that the series adds or extends:
   the test before it left its guest_memfd mapped, which kept its VM alive, and
   KVM warns about the debugfs directory of the next VM that the test program
   creates.
+- `0006` to `0008` fix `demand_paging_test` with KVM Userfault (`-k`). The
+  guest_memfd backing sources had a page size of one byte, and faults on HugeTLB
+  memory were resolved at an address inside the huge page. `0008` makes the
+  helper that turns KVM Userfault on keep the other flags of a memslot, which
+  the port left to the test.

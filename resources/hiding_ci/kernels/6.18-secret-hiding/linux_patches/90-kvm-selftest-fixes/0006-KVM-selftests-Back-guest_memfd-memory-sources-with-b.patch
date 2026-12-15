@@ -1,0 +1,59 @@
+From fb239d007ed22d8973e664b77400d40e3aa472c1 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 17:18:14 +0000
+Subject: [PATCH 06/13] KVM: selftests: Back guest_memfd memory sources with
+ base pages
+
+get_backing_src_pagesz() derives the page size of a backing source it
+does not know from the source's mmap() flags.  The guest_memfd sources
+have no MAP_HUGE_* flag, which makes that a page size of one byte.
+Tests that go by it misbehave: demand_paging_test passes a length of one
+to UFFDIO_COPY and UFFDIO_CONTINUE, which fail with -EINVAL, and the
+guest of kvm_page_table_test walks its memory in steps of one byte until
+it takes a page fault past the end of it.
+
+guest_memfd hands out base pages.  Say so in backing_src_can_be_huge(),
+and let get_backing_src_pagesz() go by it for the sources that cannot be
+huge rather than keep a list of its own.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ tools/testing/selftests/kvm/include/test_util.h | 3 ++-
+ tools/testing/selftests/kvm/lib/test_util.c     | 6 +++---
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/tools/testing/selftests/kvm/include/test_util.h b/tools/testing/selftests/kvm/include/test_util.h
+index ea6de20ce..2c38cda8d 100644
+--- a/tools/testing/selftests/kvm/include/test_util.h
++++ b/tools/testing/selftests/kvm/include/test_util.h
+@@ -193,7 +193,8 @@ static inline bool backing_src_is_guest_memfd(enum vm_mem_backing_src_type t)
+ 
+ static inline bool backing_src_can_be_huge(enum vm_mem_backing_src_type t)
+ {
+-	return t != VM_MEM_SRC_ANONYMOUS && t != VM_MEM_SRC_SHMEM;
++	return t != VM_MEM_SRC_ANONYMOUS && t != VM_MEM_SRC_SHMEM &&
++	       !backing_src_is_guest_memfd(t);
+ }
+ 
+ /* Aligns x up to the next multiple of size. Size must be a power of 2. */
+diff --git a/tools/testing/selftests/kvm/lib/test_util.c b/tools/testing/selftests/kvm/lib/test_util.c
+index ce9fe0271..e99cc2bcc 100644
+--- a/tools/testing/selftests/kvm/lib/test_util.c
++++ b/tools/testing/selftests/kvm/lib/test_util.c
+@@ -329,10 +329,10 @@ size_t get_backing_src_pagesz(uint32_t i)
+ {
+ 	uint32_t flag = vm_mem_backing_src_alias(i)->flag;
+ 
+-	switch (i) {
+-	case VM_MEM_SRC_ANONYMOUS:
+-	case VM_MEM_SRC_SHMEM:
++	if (!backing_src_can_be_huge(i))
+ 		return getpagesize();
++
++	switch (i) {
+ 	case VM_MEM_SRC_ANONYMOUS_THP:
+ 		return get_trans_hugepagesz();
+ 	case VM_MEM_SRC_ANONYMOUS_HUGETLB:
+-- 
+2.53.0
+

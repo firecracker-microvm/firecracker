@@ -41,8 +41,13 @@ itself, in KVM as well as in the selftests that the series adds or extends:
   the test before it left its guest_memfd mapped, which kept its VM alive, and
   KVM warns about the debugfs directory of the next VM that the test program
   creates.
+- `0006` to `0008` fix `demand_paging_test` with KVM Userfault (`-k`). The
+  guest_memfd backing sources had a page size of one byte and lost
+  `KVM_MEM_GUEST_MEMFD` when KVM Userfault was turned on, and faults on HugeTLB
+  memory were resolved at an address inside the huge page.
 
-Two of the patches differ in `6.18-amazon-linux`. KVM does not unbind the old
+Three of the patches differ in `6.18-amazon-linux`. KVM does not unbind the old
 memslot of such an update on its v6.18.36 base, so its `0002` leaves that code
 alone. The port of the series already lets the flag be toggled, so its `0003`
-only fixes the update that changes nothing.
+only fixes the update that changes nothing. And it keeps `KVM_MEM_GUEST_MEMFD`
+in `demand_paging_test` already, which its `0008` moves into the helper.
