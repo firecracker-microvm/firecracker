@@ -838,6 +838,7 @@ mod tests {
                 cmdline: None,
                 kernel_file: File::open(tmp_file.as_path()).unwrap(),
                 initrd_file: Some(File::open(tmp_file.as_path()).unwrap()),
+                physical_kaslr: false,
             }),
         }
     }
@@ -2026,6 +2027,7 @@ mod tests {
             kernel_image_path: String::from(tmp_file.as_path().to_str().unwrap()),
             initrd_path: Some(String::from(tmp_file.as_path().to_str().unwrap())),
             boot_args: Some(cmdline.to_string()),
+            physical_kaslr: false,
         };
 
         let mut vm_resources = default_vm_resources();

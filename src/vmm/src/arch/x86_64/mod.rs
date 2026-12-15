@@ -43,6 +43,7 @@ use crate::device_manager::DeviceManager;
 use crate::initrd::InitrdConfig;
 use crate::logger::debug;
 use crate::utils::{u64_to_usize, usize_to_u64};
+use crate::vmm_config::boot_source::BootConfig;
 use crate::vstate::memory::{
     Address, GuestAddress, GuestMemoryMmap, GuestMemoryRegion, GuestRegionType, MemoryError,
 };
@@ -98,6 +99,14 @@ pub enum ConfigurationError {
     KernelLoader(linux_loader::loader::Error),
     /// bzImage does not provide a 64-bit entry point
     BzImageMissing64BitEntry,
+    /// Physical KASLR needs a relocatable PVH vmlinux kernel (x86_64 Linux 6.12+ with CONFIG_PVH)
+    PhysicalKaslrKernelNotRelocatable,
+    /// Not enough guest memory to load the kernel at a random physical address
+    PhysicalKaslrNoRoom,
+    /// Cannot read the size of the initrd file: {0}
+    PhysicalKaslrInitrdSize(std::io::Error),
+    /// Cannot generate a random kernel physical address
+    PhysicalKaslrRandom,
     /// Cannot load command line string: {0}
     LoadCommandline(linux_loader::loader::Error),
     /// Failed to create guest config: {0}
@@ -483,25 +492,96 @@ fn add_e820_entry(
 /// per the Linux/x86 64-bit boot protocol.
 const BZIMAGE_64BIT_ENTRY_OFFSET: u64 = 0x200;
 
+/// Picks a random offset from the link address of a relocatable PVH kernel,
+/// so that the kernel is loaded at a random guest physical address (physical
+/// KASLR).
+///
+/// The kernel has to fit in the first DRAM region, below the initrd if there
+/// is one, since the initrd is loaded at the end of that region after the
+/// kernel.
+fn random_kernel_offset(
+    kernel_file: &mut File,
+    initrd_file: Option<&File>,
+    guest_memory: &GuestMemoryMmap,
+) -> Result<GuestAddress, ConfigurationError> {
+    let reloc = match ElfLoader::pvh_relocation(kernel_file) {
+        Ok(Some(reloc)) => reloc,
+        Ok(None) | Err(KernelLoaderError::Elf(ElfError::InvalidElfMagicNumber)) => {
+            return Err(ConfigurationError::PhysicalKaslrKernelNotRelocatable);
+        }
+        Err(err) => return Err(ConfigurationError::KernelLoader(err)),
+    };
+
+    let lowmem_end = guest_memory
+        .find_region(GuestAddress(0))
+        .map(|region| region.len())
+        .ok_or(ConfigurationError::PhysicalKaslrNoRoom)?;
+    let limit = match initrd_file {
+        Some(file) => {
+            let size = file
+                .metadata()
+                .map_err(ConfigurationError::PhysicalKaslrInitrdSize)?
+                .len();
+            // If the initrd does not fit, loading it fails later with its own
+            // error.
+            initrd_load_addr(guest_memory, u64_to_usize(size)).unwrap_or(lowmem_end)
+        }
+        None => lowmem_end,
+    };
+
+    let mut offsets = reloc.valid_offsets().take_while(|offset| {
+        reloc
+            .image_end()
+            .checked_add(*offset)
+            .is_some_and(|end| end <= limit)
+    });
+    let count = usize_to_u64(offsets.clone().count());
+    if count == 0 {
+        return Err(ConfigurationError::PhysicalKaslrNoRoom);
+    }
+
+    let mut random = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut random).map_err(|_| ConfigurationError::PhysicalKaslrRandom)?;
+    // There are far fewer offsets than 2^64, so the modulo bias is negligible.
+    let index = u64::from_le_bytes(random) % count;
+    offsets
+        .nth(u64_to_usize(index))
+        .map(GuestAddress)
+        .ok_or(ConfigurationError::PhysicalKaslrNoRoom)
+}
+
 /// Load a linux kernel into guest memory.
 ///
 /// Supports uncompressed ELF (`vmlinux`) and `bzImage`; ELF is tried
-/// first, falling back to the bzImage loader.
+/// first, falling back to the bzImage loader. With
+/// [`BootConfig::physical_kaslr`], the kernel must be a relocatable PVH
+/// `vmlinux`, and is loaded at a random guest physical address.
 pub fn load_kernel(
-    kernel: &File,
+    boot_config: &BootConfig,
     guest_memory: &GuestMemoryMmap,
 ) -> Result<EntryPoint, ConfigurationError> {
     // Need to clone the File because reading from it
     // mutates it.
-    let mut kernel_file = kernel
+    let mut kernel_file = boot_config
+        .kernel_file
         .try_clone()
         .map_err(|_| ConfigurationError::KernelFile)?;
 
     let highmem_start = Some(GuestAddress(get_kernel_start()));
 
+    let kernel_offset = if boot_config.physical_kaslr {
+        Some(random_kernel_offset(
+            &mut kernel_file,
+            boot_config.initrd_file.as_ref(),
+            guest_memory,
+        )?)
+    } else {
+        None
+    };
+
     // Try to load the image as an ELF (vmlinux); if it has no ELF magic,
     // we try to load it as a bzImage.
-    match ElfLoader::load(guest_memory, None, &mut kernel_file, highmem_start) {
+    match ElfLoader::load(guest_memory, kernel_offset, &mut kernel_file, highmem_start) {
         Ok(elf_result) => {
             let mut entry_point_addr: GuestAddress = elf_result.kernel_load;
             let mut boot_prot: BootProtocol = BootProtocol::LinuxBoot;
@@ -509,6 +589,18 @@ pub fn load_kernel(
                 // Use the PVH kernel entry point to boot the guest
                 entry_point_addr = pvh_entry_addr;
                 boot_prot = BootProtocol::PvhBoot;
+            }
+
+            if let Some(offset) = kernel_offset {
+                // `random_kernel_offset` only returns offsets for which the
+                // PVH entry point is kept, so this is not expected to happen.
+                if boot_prot != BootProtocol::PvhBoot {
+                    return Err(ConfigurationError::PhysicalKaslrKernelNotRelocatable);
+                }
+                debug!(
+                    "Kernel loaded at offset {:#x} from its link address (physical KASLR)",
+                    offset.raw_value()
+                );
             }
 
             debug!("Kernel loaded using {boot_prot}");
@@ -726,6 +818,104 @@ mod tests {
         image
     }
 
+    /// Link address of the image built by `make_fake_relocatable_pvh_elf`.
+    const FAKE_ELF_LOAD_ADDR: u64 = 0x100_0000;
+    /// Size of the loadable segment of that image.
+    const FAKE_ELF_LOAD_SIZE: u64 = 0x1000;
+    /// Alignment advertised by its `XEN_ELFNOTE_PHYS32_RELOC` note.
+    const FAKE_ELF_RELOC_ALIGN: u64 = 0x20_0000;
+
+    /// Builds a minimal `vmlinux`-like ELF image with one loadable segment at
+    /// `FAKE_ELF_LOAD_ADDR`, a PVH entry point at the start of that segment
+    /// and, like Linux 6.12+ kernels built with `CONFIG_PVH`, a
+    /// `XEN_ELFNOTE_PHYS32_RELOC` note. Not a runnable kernel.
+    fn make_fake_relocatable_pvh_elf() -> Vec<u8> {
+        const EHDR_SIZE: u16 = 64;
+        const PHDR_SIZE: u16 = 56;
+        const NOTES_OFFSET: u64 = 0x200;
+        const LOAD_OFFSET: u64 = 0x1000;
+
+        fn note(n_type: u32, desc: &[u8]) -> Vec<u8> {
+            let mut note = Vec::new();
+            note.extend_from_slice(&4u32.to_le_bytes());
+            note.extend_from_slice(&u32::try_from(desc.len()).unwrap().to_le_bytes());
+            note.extend_from_slice(&n_type.to_le_bytes());
+            note.extend_from_slice(b"Xen\0");
+            note.extend_from_slice(desc);
+            note
+        }
+        // XEN_ELFNOTE_PHYS32_ENTRY
+        let mut notes = note(18, &FAKE_ELF_LOAD_ADDR.to_le_bytes());
+        // XEN_ELFNOTE_PHYS32_RELOC: alignment, minimum address and maximum
+        // address, with the values Linux uses.
+        let mut reloc = Vec::new();
+        reloc.extend_from_slice(&u32::try_from(FAKE_ELF_RELOC_ALIGN).unwrap().to_le_bytes());
+        reloc.extend_from_slice(&u32::try_from(FAKE_ELF_LOAD_ADDR).unwrap().to_le_bytes());
+        reloc.extend_from_slice(&0x3fff_ffffu32.to_le_bytes());
+        notes.extend(note(19, &reloc));
+
+        let mut image = vec![0u8; usize::try_from(LOAD_OFFSET + FAKE_ELF_LOAD_SIZE).unwrap()];
+        // ELF header: magic, 64-bit, little endian, version.
+        image[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        // e_entry @ 0x18
+        image[0x18..0x20].copy_from_slice(&FAKE_ELF_LOAD_ADDR.to_le_bytes());
+        // e_phoff @ 0x20
+        image[0x20..0x28].copy_from_slice(&u64::from(EHDR_SIZE).to_le_bytes());
+        // e_ehsize @ 0x34, e_phentsize @ 0x36, e_phnum @ 0x38
+        image[0x34..0x36].copy_from_slice(&EHDR_SIZE.to_le_bytes());
+        image[0x36..0x38].copy_from_slice(&PHDR_SIZE.to_le_bytes());
+        image[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+
+        // Program headers: p_type, p_flags, p_offset, p_vaddr, p_paddr,
+        // p_filesz, p_memsz, p_align.
+        let phdrs = [
+            (
+                1u32,
+                LOAD_OFFSET,
+                FAKE_ELF_LOAD_ADDR,
+                FAKE_ELF_LOAD_SIZE,
+                0x20_0000u64,
+            ),
+            (4u32, NOTES_OFFSET, 0, usize_to_u64(notes.len()), 4),
+        ];
+        for (i, (p_type, offset, addr, size, align)) in phdrs.into_iter().enumerate() {
+            let start = usize::from(EHDR_SIZE) + i * usize::from(PHDR_SIZE);
+            let phdr = &mut image[start..start + usize::from(PHDR_SIZE)];
+            phdr[0..4].copy_from_slice(&p_type.to_le_bytes());
+            phdr[8..16].copy_from_slice(&offset.to_le_bytes());
+            phdr[16..24].copy_from_slice(&addr.to_le_bytes());
+            phdr[24..32].copy_from_slice(&addr.to_le_bytes());
+            phdr[32..40].copy_from_slice(&size.to_le_bytes());
+            phdr[40..48].copy_from_slice(&size.to_le_bytes());
+            phdr[48..56].copy_from_slice(&align.to_le_bytes());
+        }
+
+        let notes_offset = usize::try_from(NOTES_OFFSET).unwrap();
+        image[notes_offset..notes_offset + notes.len()].copy_from_slice(&notes);
+        image
+    }
+
+    /// Writes `contents` to a temporary file.
+    fn temp_file_with(contents: &[u8]) -> File {
+        use std::io::{Seek, SeekFrom, Write};
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        let mut file = TempFile::new().unwrap().into_file();
+        file.write_all(contents).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file
+    }
+
+    fn boot_config(kernel_file: File) -> BootConfig {
+        BootConfig {
+            cmdline: None,
+            kernel_file,
+            initrd_file: None,
+            physical_kaslr: false,
+        }
+    }
+
     #[test]
     fn test_load_kernel_bzimage() {
         use std::io::{Seek, SeekFrom, Write};
@@ -740,7 +930,7 @@ mod tests {
         file.write_all(&image).unwrap();
         file.seek(SeekFrom::Start(0)).unwrap();
 
-        let entry_point = load_kernel(&file, &gm).unwrap();
+        let entry_point = load_kernel(&boot_config(file), &gm).unwrap();
 
         assert_eq!(entry_point.protocol, BootProtocol::LinuxBoot);
         assert_eq!(
@@ -772,7 +962,7 @@ mod tests {
         file.seek(SeekFrom::Start(0)).unwrap();
 
         assert!(matches!(
-            load_kernel(&file, &gm),
+            load_kernel(&boot_config(file), &gm),
             Err(ConfigurationError::BzImageMissing64BitEntry)
         ));
     }
@@ -786,7 +976,7 @@ mod tests {
         let gm = arch_mem(mib_to_bytes(128));
 
         let file = File::open(kernel_image_path(None)).unwrap();
-        let entry_point = load_kernel(&file, &gm).unwrap();
+        let entry_point = load_kernel(&boot_config(file), &gm).unwrap();
         assert!(entry_point.setup_header.is_none());
     }
 
@@ -804,7 +994,113 @@ mod tests {
         file.write_all(&[0u8; 8192]).unwrap();
         file.seek(SeekFrom::Start(0)).unwrap();
 
-        load_kernel(&file, &gm).unwrap_err();
+        load_kernel(&boot_config(file), &gm).unwrap_err();
+    }
+
+    #[test]
+    fn test_load_kernel_relocatable_pvh_without_kaslr() {
+        let gm = arch_mem(mib_to_bytes(128));
+        let file = temp_file_with(&make_fake_relocatable_pvh_elf());
+
+        // Without physical KASLR, the kernel is loaded at its link address.
+        let entry_point = load_kernel(&boot_config(file), &gm).unwrap();
+        assert_eq!(entry_point.protocol, BootProtocol::PvhBoot);
+        assert_eq!(entry_point.entry_addr, GuestAddress(FAKE_ELF_LOAD_ADDR));
+    }
+
+    #[test]
+    fn test_load_kernel_physical_kaslr() {
+        use vm_memory::Bytes;
+
+        let mem_size = mib_to_bytes(128);
+        let gm = arch_mem(mem_size);
+        let image = make_fake_relocatable_pvh_elf();
+
+        let mut entry_addrs = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let mut config = boot_config(temp_file_with(&image));
+            config.physical_kaslr = true;
+            let entry_point = load_kernel(&config, &gm).unwrap();
+
+            assert_eq!(entry_point.protocol, BootProtocol::PvhBoot);
+            let entry_addr = entry_point.entry_addr.raw_value();
+            assert!(entry_addr >= FAKE_ELF_LOAD_ADDR);
+            assert_eq!((entry_addr - FAKE_ELF_LOAD_ADDR) % FAKE_ELF_RELOC_ALIGN, 0);
+            assert!(entry_addr + FAKE_ELF_LOAD_SIZE <= usize_to_u64(mem_size));
+            // The image is copied to the randomized address.
+            assert_eq!(
+                gm.read_obj::<u32>(GuestAddress(entry_addr)).unwrap(),
+                u32::from_le_bytes(image[0x1000..0x1004].try_into().unwrap())
+            );
+            entry_addrs.insert(entry_addr);
+        }
+        // There are 56 possible addresses, so 16 loads at the same one would
+        // mean that the address is not randomized.
+        assert!(entry_addrs.len() > 1);
+    }
+
+    #[test]
+    fn test_load_kernel_physical_kaslr_below_initrd() {
+        // The initrd goes at the end of guest memory, at 24 MiB, so the kernel
+        // can only start at 16, 18, 20 or 22 MiB.
+        let gm = arch_mem(mib_to_bytes(32));
+        let image = make_fake_relocatable_pvh_elf();
+        let initrd = vec![0u8; mib_to_bytes(8)];
+
+        for _ in 0..16 {
+            let mut config = boot_config(temp_file_with(&image));
+            config.initrd_file = Some(temp_file_with(&initrd));
+            config.physical_kaslr = true;
+            let entry_point = load_kernel(&config, &gm).unwrap();
+            assert!(entry_point.entry_addr.raw_value() <= 0x160_0000);
+        }
+    }
+
+    #[test]
+    fn test_load_kernel_physical_kaslr_no_room() {
+        // Guest memory ends where the kernel would start.
+        let gm = arch_mem(mib_to_bytes(16));
+        let mut config = boot_config(temp_file_with(&make_fake_relocatable_pvh_elf()));
+        config.physical_kaslr = true;
+        assert!(matches!(
+            load_kernel(&config, &gm),
+            Err(ConfigurationError::PhysicalKaslrNoRoom)
+        ));
+    }
+
+    #[test]
+    fn test_load_kernel_physical_kaslr_initrd_too_big() {
+        // The initrd does not fit in guest memory. The kernel still loads, and
+        // loading the initrd reports the error.
+        let gm = arch_mem(mib_to_bytes(32));
+        let mut config = boot_config(temp_file_with(&make_fake_relocatable_pvh_elf()));
+        config.initrd_file = Some(temp_file_with(&vec![0u8; mib_to_bytes(33)]));
+        config.physical_kaslr = true;
+        let entry_point = load_kernel(&config, &gm).unwrap();
+        assert_eq!(entry_point.protocol, BootProtocol::PvhBoot);
+    }
+
+    #[test]
+    fn test_load_kernel_physical_kaslr_not_relocatable() {
+        use crate::test_utils::mock_resources::kernel_image_path;
+
+        let gm = arch_mem(mib_to_bytes(128));
+
+        // ELF kernel without the XEN_ELFNOTE_PHYS32_RELOC note.
+        let mut config = boot_config(File::open(kernel_image_path(None)).unwrap());
+        config.physical_kaslr = true;
+        assert!(matches!(
+            load_kernel(&config, &gm),
+            Err(ConfigurationError::PhysicalKaslrKernelNotRelocatable)
+        ));
+
+        // bzImage kernels randomize their own address when they decompress.
+        let mut config = boot_config(temp_file_with(&make_fake_bzimage(XLF_KERNEL_64)));
+        config.physical_kaslr = true;
+        assert!(matches!(
+            load_kernel(&config, &gm),
+            Err(ConfigurationError::PhysicalKaslrKernelNotRelocatable)
+        ));
     }
 
     #[test]

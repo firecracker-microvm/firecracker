@@ -40,6 +40,11 @@ pub struct BootSourceConfig {
     /// The boot arguments to pass to the kernel. If this field is uninitialized,
     /// DEFAULT_KERNEL_CMDLINE is used.
     pub boot_args: Option<String>,
+    /// Load the kernel at a random guest physical address (physical KASLR).
+    /// Only supported on x86_64, for `vmlinux` kernels with a relocatable PVH
+    /// entry point.
+    #[serde(default)]
+    pub physical_kaslr: bool,
 }
 
 /// Errors associated with actions on `BootSourceConfig`.
@@ -51,6 +56,8 @@ pub enum BootSourceConfigError {
     InvalidInitrdPath(io::Error),
     /// The kernel command line is invalid: {0}
     InvalidKernelCommandLine(String),
+    /// Physical KASLR is only supported on x86_64
+    PhysicalKaslrNotSupported,
 }
 
 /// Holds the kernel specification (both configuration as well as runtime details).
@@ -73,6 +80,8 @@ pub struct BootConfig {
     pub kernel_file: File,
     /// The descriptor to the initrd file, if there is one.
     pub initrd_file: Option<File>,
+    /// Whether to load the kernel at a random guest physical address.
+    pub physical_kaslr: bool,
 }
 
 /// Build a [`Cmdline`](cmdline::Cmdline) from a string.
@@ -103,6 +112,10 @@ impl BootConfig {
             InvalidInitrdPath, InvalidKernelCommandLine, InvalidKernelPath,
         };
 
+        if cfg!(not(target_arch = "x86_64")) && cfg.physical_kaslr {
+            return Err(BootSourceConfigError::PhysicalKaslrNotSupported);
+        }
+
         // Validate boot source config.
         let kernel_file = File::open(&cfg.kernel_image_path).map_err(InvalidKernelPath)?;
         let initrd_file: Option<File> = match &cfg.initrd_path {
@@ -121,6 +134,7 @@ impl BootConfig {
             cmdline,
             kernel_file,
             initrd_file,
+            physical_kaslr: cfg.physical_kaslr,
         })
     }
 }
@@ -141,11 +155,32 @@ pub(crate) mod tests {
             boot_args: None,
             initrd_path: None,
             kernel_image_path: kernel_path,
+            physical_kaslr: false,
         };
 
         let boot_cfg = BootConfig::new(&boot_src_cfg).unwrap();
         assert!(boot_cfg.initrd_file.is_none());
         assert!(boot_cfg.cmdline.is_none());
+        assert!(!boot_cfg.physical_kaslr);
+    }
+
+    #[test]
+    fn test_boot_config_physical_kaslr() {
+        let kernel_file = TempFile::new().unwrap();
+        let boot_src_cfg = BootSourceConfig {
+            kernel_image_path: kernel_file.as_path().to_str().unwrap().to_string(),
+            physical_kaslr: true,
+            ..Default::default()
+        };
+
+        let boot_cfg = BootConfig::new(&boot_src_cfg);
+        #[cfg(target_arch = "x86_64")]
+        assert!(boot_cfg.unwrap().physical_kaslr);
+        #[cfg(not(target_arch = "x86_64"))]
+        assert!(matches!(
+            boot_cfg,
+            Err(BootSourceConfigError::PhysicalKaslrNotSupported)
+        ));
     }
 
     #[test]
@@ -154,6 +189,7 @@ pub(crate) mod tests {
             boot_args: Some(DEFAULT_KERNEL_CMDLINE.to_string()),
             initrd_path: Some("/tmp/initrd".to_string()),
             kernel_image_path: "./vmlinux.bin".to_string(),
+            physical_kaslr: true,
         };
 
         // Use bitcode serialization directly for the test data

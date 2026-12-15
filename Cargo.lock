@@ -915,8 +915,7 @@ dependencies = [
 [[package]]
 name = "linux-loader"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d54207cb617cd75b10c57ad20235c914ab62b180ceeff2ef3111983670d3b321"
+source = "git+https://github.com/RyanJHamby/rust-vmm?branch=linux-loader-pvh-reloc#2d904616ed7b3db4992dd183d07863cb9c5d0132"
 dependencies = [
  "vm-memory",
 ]
@@ -1725,8 +1724,7 @@ checksum = "7e21282841a059bb62627ce8441c491f09603622cd5a21c43bfedc85a2952f23"
 [[package]]
 name = "vm-memory"
 version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b55e753c7725603745cb32b2287ef7ef3da05c03c7702cda3fa8abe25ae0465"
+source = "git+https://github.com/RyanJHamby/rust-vmm?branch=linux-loader-pvh-reloc#2d904616ed7b3db4992dd183d07863cb9c5d0132"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
