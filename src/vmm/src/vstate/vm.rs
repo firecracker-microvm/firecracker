@@ -836,7 +836,11 @@ impl KvmVm {
             vectors.push(MsixVector::new(*gsi, false)?);
         }
 
-        Ok(MsixVectorGroup { vm, vectors })
+        Ok(MsixVectorGroup {
+            vm,
+            vectors,
+            doorbell: None,
+        })
     }
 
     /// Set GSI routes to KVM

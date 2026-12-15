@@ -82,6 +82,8 @@ pub struct MsixVectorGroup {
     pub vm: Arc<KvmVm>,
     /// A list of all the MSI-X vectors
     pub vectors: Vec<MsixVector>,
+    /// Physical ITS doorbell for interrupt sources whose guest addresses are IOVAs.
+    pub(crate) doorbell: Option<u64>,
 }
 
 impl MsixVectorGroup {
@@ -125,11 +127,28 @@ impl MsixVectorGroup {
         pci_sbdf: PciSBDF,
     ) -> Result<(), InterruptError> {
         if let Some(vector) = self.vectors.get(index) {
-            self.vm.register_msi(vector, table_entry, pci_sbdf)?;
+            self.register_routed_msi(vector, table_entry, pci_sbdf)?;
             return Ok(());
         }
 
         Err(InterruptError::InvalidVectorIndex(index))
+    }
+
+    fn register_routed_msi(
+        &self,
+        vector: &MsixVector,
+        entry: &MsixTableEntry,
+        pci_sbdf: PciSBDF,
+    ) -> Result<(), InterruptError> {
+        if let Some(address) = self.doorbell {
+            let mut translated = entry.clone();
+            translated.msg_addr_lo = (address & 0xffff_ffff) as u32;
+            translated.msg_addr_hi = (address >> 32) as u32;
+            self.vm.register_msi(vector, &translated, pci_sbdf)?;
+        } else {
+            self.vm.register_msi(vector, entry, pci_sbdf)?;
+        }
+        Ok(())
     }
 
     /// Update the MSI-X configuration for all vectors in the group
@@ -176,7 +195,7 @@ impl MsixVectorGroup {
             if table_entry.masked() {
                 vector.disable(&self.vm.common.fd)?;
             }
-            self.vm.register_msi(vector, table_entry, pci_sbdf)?;
+            self.register_routed_msi(vector, table_entry, pci_sbdf)?;
         }
 
         self.vm
@@ -253,6 +272,7 @@ impl<'a> Persist<'a> for MsixVectorGroup {
         Ok(MsixVectorGroup {
             vm: constructor_args,
             vectors,
+            doorbell: None,
         })
     }
 }

@@ -11,7 +11,6 @@
 
 use std::sync::{Arc, Mutex};
 
-#[cfg(target_arch = "x86_64")]
 use acpi_tables::{Aml, aml};
 use vm_allocator::AllocPolicy;
 
@@ -319,10 +318,8 @@ impl PciSegment {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 struct PciOscMethod {}
 
-#[cfg(target_arch = "x86_64")]
 impl Aml for PciOscMethod {
     fn append_aml_bytes(&self, v: &mut Vec<u8>) -> Result<(), aml::AmlError> {
         // _OSC (Operating System Capabilities), such as PCIeHotplug.
@@ -342,7 +339,6 @@ impl Aml for PciOscMethod {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 impl Aml for PciSegment {
     fn append_aml_bytes(&self, v: &mut Vec<u8>) -> Result<(), aml::AmlError> {
         let mut pci_dsdt_inner_data: Vec<&dyn Aml> = Vec::new();
@@ -372,7 +368,7 @@ impl Aml for PciSegment {
         let last_bus = u16::from(self.last_bus_number());
 
         #[allow(clippy::if_same_then_else)]
-        let crs = if self.id == 0 {
+        let crs = if cfg!(target_arch = "x86_64") && self.id == 0 {
             aml::Name::new(
                 "_CRS".try_into()?,
                 &aml::ResourceTemplate::new(vec![
@@ -426,28 +422,29 @@ impl Aml for PciSegment {
         };
         pci_dsdt_inner_data.push(&crs);
 
-        // Build PCI routing table, listing IRQs assigned to PCI devices.
-        let prt_package_list: Vec<(u32, u32)> = self
-            .pci_irq_slots
-            .iter()
-            .enumerate()
-            .map(|(i, irq)| {
-                (
-                    ((((u32::try_from(i).unwrap()) & 0x1fu32) << 16) | 0xffffu32),
-                    *irq as u32,
-                )
-            })
-            .collect();
-        let prt_package_list: Vec<aml::Package> = prt_package_list
-            .iter()
-            .map(|(bdf, irq)| aml::Package::new(vec![bdf, &0u8, &0u8, irq]))
-            .collect();
-        let prt_package_list: Vec<&dyn Aml> = prt_package_list
-            .iter()
-            .map(|item| item as &dyn Aml)
-            .collect();
-        let prt = aml::Name::new("_PRT".try_into()?, &aml::Package::new(prt_package_list))?;
-        pci_dsdt_inner_data.push(&prt);
+        // Arm PCI devices use the ITS for MSI-X and have no legacy INTx routing.
+        let prt;
+        if cfg!(target_arch = "x86_64") {
+            let routes: Vec<(u32, u32)> = self
+                .pci_irq_slots
+                .iter()
+                .enumerate()
+                .map(|(i, irq)| {
+                    (
+                        ((((u32::try_from(i).unwrap()) & 0x1fu32) << 16) | 0xffffu32),
+                        u32::from(*irq),
+                    )
+                })
+                .collect();
+            let packages: Vec<aml::Package> = routes
+                .iter()
+                .map(|(bdf, irq)| aml::Package::new(vec![bdf, &0u8, &0u8, irq]))
+                .collect();
+            let packages =
+                aml::Package::new(packages.iter().map(|item| item as &dyn Aml).collect());
+            prt = aml::Name::new("_PRT".try_into()?, &packages)?;
+            pci_dsdt_inner_data.push(&prt);
+        }
 
         aml::Device::new(
             format!("_SB_.PC{:02X}", self.id).as_str().try_into()?,

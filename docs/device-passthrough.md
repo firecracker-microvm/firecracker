@@ -285,6 +285,41 @@ Upstream PR with the possible fix: https://github.com/rust-vmm/vfio/pull/181
 
 ## Limitations
 
+### Experimental x86-64 peer DMA
+
+Set `"peer_dma": true` on the cold-plugged device whose prefetchable 64-bit
+BARs should be DMA targets. This switches all VFIO devices in the VM to one
+shared host IOMMUFD address space. Firecracker imports the configured
+device's mappable BAR ranges at their guest addresses when the guest enables
+PCI memory decoding. The host needs `/dev/iommu`, VFIO character devices, and
+VFIO BAR DMA-BUF export and IOMMUFD DMA-BUF import support.
+
+Configure every participating device before boot. This mode uses the host
+IOMMU and the guest DMA addresses correspond to guest physical addresses.
+
+### Experimental Arm GH200 support
+
+With PCI enabled and GICv3/ITS available, an Arm Linux guest can request ACPI
+direct boot with `acpi=on`. For a GH200 assigned at guest BDF `0000:01:00.0`, add
+`firecracker.gpu_numa=0000:01:00.0`. Firecracker advertises the GPU's eight
+ACPI SRAT Generic Initiator proximity domains and an SMBIOS virtual-machine
+indicator. The guest kernel needs EFI, ACPI NUMA, and support for these
+proximity domains. The MMIO64 aperture must fit the GPU's coherent-memory
+BAR and its alignment requirements.
+
+Add `firecracker.smmuv3=on` to use the experimental nested-translation backend.
+Configure one VFIO device before boot and at least one `pcie_hotplug_ports`
+slot. Firecracker places the device on the first secondary bus. The host
+needs `/dev/iommu`, the GPU's VFIO cdev, and SMMUv3 nested translation with
+ATS and PASID. The guest needs an ACPI-enabled SMMUv3 driver. GH200 additionally
+requires the host VFIO driver for its coherent-memory BAR.
+
+This backend supports cold attachment only. The guest DMA address space is
+created with the assigned GPU, so GPU-free snapshot restore followed by
+hotplug uses the legacy VFIO backend.
+
+### Default passthrough backend
+
 | Limitation                  | Details                                                                       |
 | :-------------------------- | :---------------------------------------------------------------------------- |
 | Only KVM backend            | `Nitro Sandboxes` do not support device passthrough                           |

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use event_manager::{MutEventSubscriber, SubscriberOps};
 use serde::{Deserialize, Serialize};
+use vfio_ioctls::VfioIommufd;
 
 use super::persist::{DeviceStates, MmdsState, VirtioDeviceState};
 use crate::EventManager;
@@ -39,8 +40,8 @@ use crate::resources::VmResources;
 use crate::seccomp::BpfProgram;
 use crate::snapshot::Persist;
 use crate::vfio::{
-    VfioContainer, VfioDevice, VfioError, vfio_create_kvm_vfio_device_and_vfio_container,
-    vfio_dma_map_guest_memory,
+    VfioContainer, VfioDevice, VfioError, vfio_create_iommufd,
+    vfio_create_kvm_vfio_device_and_vfio_container, vfio_dma_map_guest_memory,
 };
 use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::machine_config::MAX_PCIE_HOTPLUG_PORTS;
@@ -70,6 +71,31 @@ pub struct PciDevices {
     // Rust drops items in declaration order, so make sure the `container` is dropped after all vfio
     // devices
     vfio_container: Option<Arc<VfioContainer>>,
+    vfio_iommufd: Option<Arc<VfioIommufd>>,
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) use_nested_smmu: bool,
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) nested_smmu: Option<crate::arch::aarch64::nested_iommu::NestedSmmu>,
+}
+
+impl Drop for PciDevices {
+    fn drop(&mut self) {
+        if self.vfio_iommufd.is_some() {
+            // Stop every DMA initiator before dropping any of the shared BAR mappings.
+            for device in &self.vfio_devices {
+                device
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .disable_bus_master();
+            }
+            for device in &self.vfio_devices {
+                device
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unmap_bar_dma(None);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for PciDevices {
@@ -84,6 +110,11 @@ impl std::fmt::Debug for PciDevices {
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum PciManagerError {
+    /// Peer DMA requires x86_64 and cold-plugged VFIO devices
+    PeerDmaPlacement,
+    #[cfg(target_arch = "aarch64")]
+    /// The experimental SMMUv3 backend requires one cold-plugged PCI device
+    NestedSmmuPlacement,
     /// Resource allocation error: {0}
     ResourceAllocation(#[from] vm_allocator::Error),
     /// Device {0} sets dmb_size_mib, which this transport does not support
@@ -135,7 +166,22 @@ impl PciDevices {
             virtio_devices: HashMap::new(),
             vfio_devices: Vec::new(),
             vfio_container: None,
+            vfio_iommufd: None,
+            #[cfg(target_arch = "aarch64")]
+            use_nested_smmu: false,
+            #[cfg(target_arch = "aarch64")]
+            nested_smmu: None,
         })
+    }
+
+    pub(crate) fn enable_peer_dma(&mut self, vm: &KvmVm) -> Result<(), PciManagerError> {
+        if !cfg!(target_arch = "x86_64") {
+            return Err(PciManagerError::PeerDmaPlacement);
+        }
+        let ops = vfio_create_iommufd(vm)?;
+        vfio_dma_map_guest_memory(ops.as_ref(), vm.guest_memory())?;
+        self.vfio_iommufd = Some(ops);
+        Ok(())
     }
 
     fn attach_common(
@@ -353,6 +399,13 @@ impl PciDevices {
         vm: &Arc<KvmVm>,
         config: DevicePassthroughConfig,
     ) -> Result<(), PciManagerError> {
+        if config.peer_dma || self.vfio_iommufd.is_some() {
+            return Err(PciManagerError::PeerDmaPlacement);
+        }
+        #[cfg(target_arch = "aarch64")]
+        if self.use_nested_smmu {
+            return Err(PciManagerError::NestedSmmuPlacement);
+        }
         let sbdf = self.attach_vfio_device(vm, config, PciPlacement::SecondaryBus)?;
 
         // Notify the guest the device is hot-plugged
@@ -370,6 +423,12 @@ impl PciDevices {
         config: DevicePassthroughConfig,
         placement: PciPlacement,
     ) -> Result<PciSBDF, PciManagerError> {
+        #[cfg(target_arch = "aarch64")]
+        let placement = if self.use_nested_smmu {
+            PciPlacement::SecondaryBus
+        } else {
+            placement
+        };
         for device in self.vfio_devices.iter() {
             let device = device.lock().unwrap();
             if device.config.id == config.id {
@@ -383,16 +442,7 @@ impl PciDevices {
         let pci_device_bdf = self.next_sbdf(placement)?;
         debug!("VFIO: Allocating BDF: {pci_device_bdf:?} for device");
 
-        if self.vfio_container.is_none() {
-            self.vfio_container =
-                Some(vfio_create_kvm_vfio_device_and_vfio_container(vm.as_ref())?);
-        }
-        let container = self.vfio_container.as_ref().unwrap();
-
-        let device = VfioDevice::new(container, vm, config, pci_device_bdf)?;
-        if self.vfio_devices.is_empty() {
-            vfio_dma_map_guest_memory(container, vm.guest_memory())?;
-        }
+        let device = self.open_vfio_for_assignment(vm, config, pci_device_bdf)?;
 
         // Obtain this to avoid needing to lock device mutex below
         let emulated_areas = device.emulated_areas.clone();
@@ -419,14 +469,60 @@ impl PciDevices {
         }
 
         self.vfio_devices.push(device);
+        #[cfg(target_arch = "aarch64")]
+        if self.use_nested_smmu {
+            let mut port = self
+                .pci_segment
+                .root_port_for_bus(pci_device_bdf.bus())
+                .expect("allocated on a root port")
+                .lock()
+                .unwrap();
+            port.expose_upstream_dma_routing();
+            port.plug();
+        }
 
         Ok(pci_device_bdf)
+    }
+
+    fn open_vfio_for_assignment(
+        &mut self,
+        vm: &Arc<KvmVm>,
+        config: DevicePassthroughConfig,
+        sbdf: PciSBDF,
+    ) -> Result<VfioDevice, PciManagerError> {
+        #[cfg(target_arch = "aarch64")]
+        if self.use_nested_smmu {
+            if sbdf.bus() == 0 || self.nested_smmu.is_some() {
+                return Err(PciManagerError::NestedSmmuPlacement);
+            }
+            let (device, smmu) = VfioDevice::new_nested(vm, config, sbdf)?;
+            self.nested_smmu = Some(smmu);
+            return Ok(device);
+        }
+
+        if let Some(ops) = &self.vfio_iommufd {
+            return Ok(VfioDevice::new_iommufd(ops, vm, config, sbdf)?);
+        }
+
+        if self.vfio_container.is_none() {
+            self.vfio_container = Some(vfio_create_kvm_vfio_device_and_vfio_container(vm)?);
+        }
+        let container = self.vfio_container.as_ref().unwrap();
+        let device = VfioDevice::new(container, vm, config, sbdf)?;
+        if self.vfio_devices.is_empty() {
+            vfio_dma_map_guest_memory(container.as_ref(), vm.guest_memory())?;
+        }
+        Ok(device)
     }
 
     fn find_removable_vfio_device_by_string_id(
         &self,
         id: String,
     ) -> Result<(usize, u8), PciManagerError> {
+        #[cfg(target_arch = "aarch64")]
+        if self.use_nested_smmu {
+            return Err(PciManagerError::NestedSmmuPlacement);
+        }
         for (idx, device) in self.vfio_devices.iter().enumerate() {
             let device = device.lock().expect("Poisoned lock");
             if device.config.id == id {
