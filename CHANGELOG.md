@@ -189,6 +189,13 @@ and this project adheres to
 
 ### Fixed
 
+- [#6551](https://github.com/firecracker-microvm/firecracker/issues/6551): Fixed
+  `PATCH /balloon` accepting unrecognized subpaths such as `/balloon/config`
+  when supplied with a valid balloon update payload. Since v1.14.0 the request
+  parser's wildcard arm accepted any subpath and applied the update; it now
+  rejects unrecognized subpaths with `400 Bad Request`, restoring the v1.13.2
+  behaviour.
+
 - [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
   `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
   `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of
