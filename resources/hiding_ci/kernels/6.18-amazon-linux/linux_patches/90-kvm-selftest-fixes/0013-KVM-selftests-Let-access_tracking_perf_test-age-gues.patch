@@ -1,0 +1,103 @@
+From ede02618cc0eadbafac0ef4ef5058df725789c20 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 23:40:00 +0000
+Subject: [PATCH 13/13] KVM: selftests: Let access_tracking_perf_test age
+ guest_memfd memory
+
+access_tracking_perf_test ages the memory of the guest through page_idle,
+which finds a page through the mapping of the host: the test looks the
+PFN up in /proc/self/pagemap, and page_idle clears the accessed bits in
+the mappings of the page, of which it tells KVM by their address in the
+host.
+
+KVM takes the memory of a guest_memfd memslot from the guest_memfd and
+not through the mapping of the host, though.  The accesses of the guest
+leave that mapping empty, and the test fails with a guest_memfd memory
+source:
+
+  vCPU 0: No PFN for 65536 out of 65536 pages.
+
+Once the guest has populated its memory, map the pages that the test
+looks up.  page_idle then ages guest_memfd memory like any other.
+
+With MGLRU, the test instead looks for its memory in the generations of
+lru_gen.  guest_memfd memory is unevictable and so in none of them, and
+the test fails:
+
+  Not all pages accounted for (looking for 131072). Was the memcg set
+  up correctly?
+
+MGLRU does not age memory that it has no generation for, and so leaves
+the accessed bits of guest_memfd memory for page_idle to find.  Use
+page_idle for guest_memfd memory there as well.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ .../selftests/kvm/access_tracking_perf_test.c | 30 +++++++++++++++++--
+ 1 file changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/tools/testing/selftests/kvm/access_tracking_perf_test.c b/tools/testing/selftests/kvm/access_tracking_perf_test.c
+index b058f27b2..2cb6f616c 100644
+--- a/tools/testing/selftests/kvm/access_tracking_perf_test.c
++++ b/tools/testing/selftests/kvm/access_tracking_perf_test.c
+@@ -11,7 +11,8 @@
+  *   1. marking a pages as idle in /sys/kernel/mm/page_idle/bitmap OR
+  *   2. adding a new MGLRU generation using the lru_gen debugfs file.
+  * This test leverages page_idle to enable access tracking on guest memory
+- * unless MGLRU is enabled, in which case MGLRU is used.
++ * unless MGLRU is enabled, in which case MGLRU is used, except for the memory
++ * of a guest_memfd, which MGLRU does not age.
+  *
+  * To measure performance this test runs a VM with a configurable number of
+  * vCPUs that each touch every page in disjoint regions of memory. Performance
+@@ -402,6 +403,23 @@ static void mark_memory_idle(struct kvm_vm *vm, int nr_vcpus)
+ 	run_iteration(vm, nr_vcpus, "Mark memory idle (page_idle)");
+ }
+ 
++/*
++ * The test looks the PFNs of the guest's pages up in the page tables of the
++ * host, and page_idle ages a page through the mappings that it has there.  KVM
++ * takes guest_memfd memory from the guest_memfd rather than through the mapping
++ * of the host, which the accesses of the guest therefore leave empty.  Map the
++ * host page that the test looks up for each page of the guest.
++ */
++static void map_test_memory_in_host(struct kvm_vm *vm)
++{
++	char *hva = addr_gpa2hva(vm, memstress_args.gpa);
++	uint64_t offset;
++
++	for (offset = 0; offset < memstress_args.size;
++	     offset += memstress_args.guest_page_size)
++		READ_ONCE(hva[offset]);
++}
++
+ static void run_test(enum vm_guest_mode mode, void *arg)
+ {
+ 	struct test_params *params = arg;
+@@ -424,6 +442,9 @@ static void run_test(enum vm_guest_mode mode, void *arg)
+ 	pr_info("\n");
+ 	access_memory(vm, nr_vcpus, ACCESS_WRITE, "Populating memory");
+ 
++	if (backing_src_is_guest_memfd(params->backing_src))
++		map_test_memory_in_host(vm);
++
+ 	if (use_lru_gen) {
+ 		struct memcg_stats stats;
+ 
+@@ -563,7 +584,12 @@ int main(int argc, char *argv[])
+ 	if (idle_pages_warn_only == -1)
+ 		idle_pages_warn_only = access_tracking_unreliable();
+ 
+-	if (lru_gen_usable()) {
++	/*
++	 * lru_gen has no generation for the memory of a guest_memfd, which is
++	 * unevictable, and does not age it: page_idle still finds the accessed
++	 * bits of that memory where lru_gen is in use.
++	 */
++	if (!backing_src_is_guest_memfd(params.backing_src) && lru_gen_usable()) {
+ 		bool cg_created = true;
+ 		int ret;
+ 
+-- 
+2.53.0
+

@@ -47,6 +47,17 @@ itself, in KVM as well as in the selftests that the series adds or extends:
   memory were resolved at an address inside the huge page.
 - `0009` makes `KVM_SET_MEMORY_ATTRIBUTES` look the memslots up with
   `kvm->slots_lock` held, which lockdep complained about.
+- `0010` to `0013` deal with tests that are asked for a guest_memfd memory
+  source. `0010` gives the mapping of such a source a file descriptor of its
+  own, as the library closed the one it shared with the memslot twice. `0011`
+  skips a test if the VM does not support the guest_memfd flags of the source,
+  as with `guest_memfd_no_direct_map` on arm64 CPUs without stage-2 FWB. `0012`
+  skips what needs dirty logging, read-only memslots, userfaultfd on the host's
+  mapping, or shared memory next to private memory, none of which KVM offers for
+  guest_memfd memslots: whole tests where nothing else is left, and single
+  stages and cases of `kvm_page_table_test` and `page_fault_test`. `0013` lets
+  `access_tracking_perf_test` run on guest_memfd memory by mapping it into the
+  host's page tables, which page_idle needs.
 
 Three of the patches differ in `6.18-amazon-linux`. KVM does not unbind the old
 memslot of such an update on its v6.18.36 base, so its `0002` leaves that code
