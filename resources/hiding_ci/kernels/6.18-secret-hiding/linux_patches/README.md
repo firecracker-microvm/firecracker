@@ -86,3 +86,4 @@ the patch that it names when that group is next refreshed:
   into it, as when a VMM frees memory that the guest gave back, or after it was
   made private, and to freed memory once the guest_memfd was closed. It belongs
   in `0046`.
+- `0003` tests that the kvmclock follows its page.

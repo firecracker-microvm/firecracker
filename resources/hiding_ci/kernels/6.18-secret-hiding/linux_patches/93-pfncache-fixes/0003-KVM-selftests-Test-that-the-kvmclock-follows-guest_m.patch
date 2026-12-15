@@ -1,0 +1,178 @@
+From 1d9ccd8ee76b38d61a198078ea57b585e173d8ab Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Tue, 15 Dec 2026 14:55:35 +0000
+Subject: [PATCH 3/3] KVM: selftests: Test that the kvmclock follows
+ guest_memfd changes
+
+KVM caches the kvmclock of a vCPU in a gfn_to_pfn_cache, which has to
+be invalidated when guest_memfd frees the page of the kvmclock and when
+the page is made private.  Test that KVM then writes the kvmclock to the
+page that the guest sees, for each page of a memslot: after a hole is
+punched into the page, with and without GUEST_MEMFD_FLAG_NO_DIRECT_MAP,
+which goes through the invalidation of guest_memfd, and, on a
+KVM_X86_SW_PROTECTED_VM, after the page is made private, which goes
+through that of KVM_SET_MEMORY_ATTRIBUTES.
+
+Before the previous patch, KVM kept writing to the old page in all of
+these cases when the page was the last one of the memslot.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ tools/testing/selftests/kvm/Makefile.kvm      |   1 +
+ .../selftests/kvm/x86/pfncache_gmem_test.c    | 132 ++++++++++++++++++
+ 2 files changed, 133 insertions(+)
+ create mode 100644 tools/testing/selftests/kvm/x86/pfncache_gmem_test.c
+
+diff --git a/tools/testing/selftests/kvm/Makefile.kvm b/tools/testing/selftests/kvm/Makefile.kvm
+index c00cfaca5..3a786a27c 100644
+--- a/tools/testing/selftests/kvm/Makefile.kvm
++++ b/tools/testing/selftests/kvm/Makefile.kvm
+@@ -90,6 +90,7 @@ TEST_GEN_PROGS_x86 += x86/monitor_mwait_test
+ TEST_GEN_PROGS_x86 += x86/msrs_test
+ TEST_GEN_PROGS_x86 += x86/nested_emulation_test
+ TEST_GEN_PROGS_x86 += x86/nested_exceptions_test
++TEST_GEN_PROGS_x86 += x86/pfncache_gmem_test
+ TEST_GEN_PROGS_x86 += x86/platform_info_test
+ TEST_GEN_PROGS_x86 += x86/pmu_counters_test
+ TEST_GEN_PROGS_x86 += x86/pmu_event_filter_test
+diff --git a/tools/testing/selftests/kvm/x86/pfncache_gmem_test.c b/tools/testing/selftests/kvm/x86/pfncache_gmem_test.c
+new file mode 100644
+index 000000000..91580b7ed
+--- /dev/null
++++ b/tools/testing/selftests/kvm/x86/pfncache_gmem_test.c
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KVM caches the kvmclock of a vCPU in a gfn_to_pfn_cache.  When the kvmclock
++ * is in a guest_memfd memslot and guest_memfd frees its page, or the page is
++ * made private, the cache must not keep the old page, or KVM writes the
++ * kvmclock where the guest no longer sees it.
++ */
++#include <fcntl.h>
++#include <linux/falloc.h>
++#include <linux/sizes.h>
++#include <asm/kvm_para.h>
++#include <asm/pvclock-abi.h>
++
++#include "kvm_util.h"
++#include "processor.h"
++#include "test_util.h"
++#include "ucall_common.h"
++
++#define TEST_SLOT	10
++#define TEST_GPA	SZ_4G
++#define TEST_NPAGES	4
++
++enum page_change {
++	PUNCH_HOLE,
++	SET_PRIVATE,
++};
++
++static void guest_code(struct pvclock_vcpu_time_info *pvti)
++{
++	wrmsr(MSR_KVM_SYSTEM_TIME_NEW, (uint64_t)pvti | KVM_MSR_ENABLED);
++
++	for (;;)
++		GUEST_SYNC2(READ_ONCE(pvti->version), READ_ONCE(pvti->flags));
++}
++
++/* Run the vCPU until the guest reports what its kvmclock holds. */
++static void guest_read_kvmclock(struct kvm_vcpu *vcpu, uint32_t *version,
++				uint8_t *flags)
++{
++	struct ucall uc;
++
++	vcpu_run(vcpu);
++	TEST_ASSERT_EQ(get_ucall(vcpu, &uc), UCALL_SYNC);
++
++	*version = uc.args[0];
++	*flags = uc.args[1];
++}
++
++static void test_kvmclock(enum page_change change, uint64_t gmem_flags,
++			  int page)
++{
++	struct vm_shape shape = VM_SHAPE_DEFAULT;
++	uint64_t size, offset;
++	struct kvm_vcpu *vcpu;
++	struct kvm_vm *vm;
++	uint32_t version;
++	uint8_t flags;
++	void *mem;
++	int fd;
++
++	if (change == SET_PRIVATE)
++		shape.type = KVM_X86_SW_PROTECTED_VM;
++
++	vm = vm_create_shape_with_one_vcpu(shape, &vcpu, guest_code);
++	size = TEST_NPAGES * vm->page_size;
++	offset = page * vm->page_size;
++
++	/*
++	 * Nothing may map the page in the host, as the mmu_notifier would then
++	 * invalidate the cache whatever guest_memfd does.  The shared memory
++	 * of the protected VM is anonymous memory that nothing touches.
++	 */
++	fd = vm_create_guest_memfd(vm, size, gmem_flags);
++	if (change == PUNCH_HOLE)
++		mem = kvm_mmap(size, PROT_READ | PROT_WRITE, MAP_SHARED, fd);
++	else
++		mem = kvm_mmap(size, PROT_READ | PROT_WRITE,
++			       MAP_PRIVATE | MAP_ANONYMOUS, -1);
++
++	vm_set_user_memory_region2(vm, TEST_SLOT, KVM_MEM_GUEST_MEMFD, TEST_GPA,
++				   size, mem, fd, 0);
++	virt_map(vm, TEST_GPA, TEST_GPA, TEST_NPAGES);
++	vcpu_args_set(vcpu, 1, TEST_GPA + offset);
++
++	guest_read_kvmclock(vcpu, &version, &flags);
++	TEST_ASSERT(version && !(flags & PVCLOCK_GUEST_STOPPED),
++		    "KVM did not set the kvmclock up: version %u, flags 0x%x",
++		    version, flags);
++
++	if (change == PUNCH_HOLE)
++		kvm_fallocate(fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE,
++			      offset, vm->page_size);
++	else
++		vm_mem_set_private(vm, TEST_GPA + offset, vm->page_size);
++
++	/* Have KVM write the kvmclock again, with PVCLOCK_GUEST_STOPPED. */
++	vcpu_ioctl(vcpu, KVM_KVMCLOCK_CTRL, NULL);
++
++	guest_read_kvmclock(vcpu, &version, &flags);
++	TEST_ASSERT(flags & PVCLOCK_GUEST_STOPPED,
++		    "KVM wrote the kvmclock in page %d where the guest does not see it",
++		    page);
++
++	kvm_munmap(mem, size);
++	close(fd);
++	kvm_vm_free(vm);
++}
++
++int main(int argc, char *argv[])
++{
++	uint64_t gmem_flags = GUEST_MEMFD_FLAG_MMAP | GUEST_MEMFD_FLAG_INIT_SHARED;
++	uint64_t supported = kvm_check_cap(KVM_CAP_GUEST_MEMFD_FLAGS);
++	bool protected = kvm_check_cap(KVM_CAP_VM_TYPES) &
++			 BIT(KVM_X86_SW_PROTECTED_VM);
++	int page;
++
++	TEST_REQUIRE(kvm_has_cap(KVM_CAP_KVMCLOCK_CTRL));
++	TEST_REQUIRE((supported & gmem_flags) == gmem_flags);
++
++	for (page = 0; page < TEST_NPAGES; page++) {
++		test_kvmclock(PUNCH_HOLE, gmem_flags, page);
++
++		if (supported & GUEST_MEMFD_FLAG_NO_DIRECT_MAP)
++			test_kvmclock(PUNCH_HOLE,
++				      gmem_flags | GUEST_MEMFD_FLAG_NO_DIRECT_MAP,
++				      page);
++		if (protected)
++			test_kvmclock(SET_PRIVATE, 0, page);
++	}
++
++	return 0;
++}
+-- 
+2.53.0
+
