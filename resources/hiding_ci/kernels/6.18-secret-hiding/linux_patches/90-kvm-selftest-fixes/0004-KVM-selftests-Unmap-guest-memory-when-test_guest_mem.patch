@@ -1,0 +1,37 @@
+From e513daf6b25a467a1825b7e3781a5264fb114191 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Mon, 14 Dec 2026 19:00:00 +0000
+Subject: [PATCH 04/13] KVM: selftests: Unmap guest memory when
+ test_guest_memfd_guest() ends
+
+test_guest_memfd_guest() maps the guest_memfd once more to check what
+the guest wrote, and leaves it mapped.  The mapping holds on to the
+file, and the file to the VM, so the VM outlives the test.  The next VM
+that the process creates gets the file descriptor of this one, and KVM
+finds the debugfs directory that it wants to create for it in place:
+
+  KVM: debugfs: duplicate directory 2829-7
+
+Unmap the memory.  No test creates a VM after this one yet, but the
+next patch adds one that does.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ tools/testing/selftests/kvm/guest_memfd_test.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tools/testing/selftests/kvm/guest_memfd_test.c b/tools/testing/selftests/kvm/guest_memfd_test.c
+index 04951f765..4d21de19b 100644
+--- a/tools/testing/selftests/kvm/guest_memfd_test.c
++++ b/tools/testing/selftests/kvm/guest_memfd_test.c
+@@ -726,6 +726,7 @@ static void test_guest_memfd_guest(void)
+ 	for (i = 0; i < size; i++)
+ 		TEST_ASSERT_EQ(mem[i], 0xff);
+ 
++	kvm_munmap(mem, size);
+ 	close(fd);
+ 	kvm_vm_free(vm);
+ }
+-- 
+2.53.0
+

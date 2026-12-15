@@ -30,3 +30,19 @@ itself, in KVM as well as in the selftests that the series adds or extends:
 - `0001` lets `guest_memfd_test` pass on hosts that cannot remove guest memory
   from the direct map, such as arm64 CPUs without stage-2 FWB. x86 always can,
   and the test keeps insisting on it there.
+- `0002` hands the guest_memfd binding of a memslot over to the memslot that
+  replaces it when `KVM_MEM_USERFAULT` is toggled. KVM left the new memslot
+  unbound and, as it takes such an update for impossible, warned and unbound the
+  old one as well, so that guest faults failed with `EFAULT` and nothing that
+  was done to the guest_memfd reached the memslot any more. `0003` then lets the
+  flag be toggled if the guest_memfd supports `mmap()`. KVM rejected that with
+  `EINVAL`, as it did an update that changes nothing.
+- `0005` adds a test for that to `guest_memfd_test`. `0004` makes room for it:
+  the test before it left its guest_memfd mapped, which kept its VM alive, and
+  KVM warns about the debugfs directory of the next VM that the test program
+  creates.
+
+Two of the patches differ in `6.18-amazon-linux`. KVM does not unbind the old
+memslot of such an update on its v6.18.36 base, so its `0002` leaves that code
+alone. The port of the series already lets the flag be toggled, so its `0003`
+only fixes the update that changes nothing.

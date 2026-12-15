@@ -13,3 +13,14 @@ itself, in KVM as well as in the selftests that the series adds or extends:
 - `0001` lets `guest_memfd_test` pass on hosts that cannot remove guest memory
   from the direct map, such as arm64 CPUs without stage-2 FWB. x86 always can,
   and the test keeps insisting on it there.
+- `0002` hands the guest_memfd binding of a memslot over to the memslot that
+  replaces it when `KVM_MEM_USERFAULT` is toggled. KVM left the new memslot
+  unbound and the guest_memfd bound to the memslot it had freed, so that guest
+  faults failed with `EFAULT` and closing the guest_memfd wrote to freed memory.
+- `0003` makes KVM accept an update that leaves a memslot as it is if its
+  guest_memfd supports `mmap()`. KVM took it for a change of the memslot's flags
+  and failed it with `EINVAL`.
+- `0005` adds a test for both to `guest_memfd_test`. `0004` makes room for it:
+  the test before it left its guest_memfd mapped, which kept its VM alive, and
+  KVM warns about the debugfs directory of the next VM that the test program
+  creates.
