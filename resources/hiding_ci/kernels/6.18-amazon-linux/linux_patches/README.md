@@ -43,6 +43,15 @@ itself, in KVM as well as in the selftests that the series adds or extends:
   `access_tracking_perf_test` run on guest_memfd memory by mapping it into the
   host's page tables, which page_idle needs.
 
+`92-arm64-no-direct-map-gate/` lets arm64 offer `GUEST_MEMFD_FLAG_NO_DIRECT_MAP`
+only on CPUs that have DIC as well as stage-2 FWB. Without DIC, and unless the
+I-cache aliases, KVM invalidates the I-cache of a page that it maps executable
+for a guest by the address of the page in the direct map, where guest_memfd has
+left no mapping, and that can fault in the kernel as soon as a guest executes
+from such memory. Cortex-A710 has FWB but not DIC. The patch asks for DIC
+whether or not the I-cache aliases. It belongs in `10-direct-map-removal/0031`,
+which adds the check: fold it in when that group is next refreshed.
+
 `95-gmem-unbind-fix/` restores upstream commit ae431059e75d ("KVM: guest_memfd:
 Remove bindings on memslot deletion when gmem is dying"). `05-numa/0008` reverts
 it, as the guest_memfd NUMA series was written for a tree without it, and

@@ -64,3 +64,12 @@ memslot of such an update on its v6.18.36 base, so its `0002` leaves that code
 alone. The port of the series already lets the flag be toggled, so its `0003`
 only fixes the update that changes nothing. And it keeps `KVM_MEM_GUEST_MEMFD`
 in `demand_paging_test` already, which its `0008` moves into the helper.
+
+`92-arm64-no-direct-map-gate/` lets arm64 offer `GUEST_MEMFD_FLAG_NO_DIRECT_MAP`
+only on CPUs that have DIC as well as stage-2 FWB. Without DIC, and unless the
+I-cache aliases, KVM invalidates the I-cache of a page that it maps executable
+for a guest by the address of the page in the direct map, where guest_memfd has
+left no mapping, and that can fault in the kernel as soon as a guest executes
+from such memory. Cortex-A710 has FWB but not DIC. The patch asks for DIC
+whether or not the I-cache aliases. It belongs in `10-direct-map-removal/0031`,
+which adds the check: fold it in when that group is next refreshed.
