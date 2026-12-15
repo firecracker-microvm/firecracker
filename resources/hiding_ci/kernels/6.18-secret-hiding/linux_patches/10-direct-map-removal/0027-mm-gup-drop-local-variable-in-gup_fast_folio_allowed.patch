@@ -15,10 +15,10 @@ Signed-off-by: Nikita Kalyazin <nikita.kalyazin@linux.dev>
  1 file changed, 12 insertions(+), 11 deletions(-)
 
 diff --git a/mm/gup.c b/mm/gup.c
-index 3101dcf6f995..9ec6b3499109 100644
+index 1b761c215d6b..441c5209c404 100644
 --- a/mm/gup.c
 +++ b/mm/gup.c
-@@ -2737,18 +2737,9 @@ EXPORT_SYMBOL(get_user_pages_unlocked);
+@@ -2768,18 +2768,9 @@ EXPORT_SYMBOL(get_user_pages_unlocked);
   */
  static bool gup_fast_folio_allowed(struct folio *folio, unsigned int flags)
  {
@@ -37,7 +37,7 @@ index 3101dcf6f995..9ec6b3499109 100644
  	/* We hold a folio reference, so we can safely access folio fields. */
  	if (WARN_ON_ONCE(folio_test_slab(folio)))
  		return false;
-@@ -2797,8 +2788,18 @@ static bool gup_fast_folio_allowed(struct folio *folio, unsigned int flags)
+@@ -2828,8 +2819,18 @@ static bool gup_fast_folio_allowed(struct folio *folio, unsigned int flags)
  	 */
  	if (secretmem_mapping(mapping))
  		return false;

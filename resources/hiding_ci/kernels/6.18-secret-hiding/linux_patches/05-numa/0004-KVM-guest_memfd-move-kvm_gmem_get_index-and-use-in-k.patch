@@ -18,7 +18,7 @@ Signed-off-by: Sean Christopherson <seanjc@google.com>
  1 file changed, 6 insertions(+), 6 deletions(-)
 
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index ffadc5ee8e04..f0c4c37d8d48 100644
+index 74f7b7ee2879..ce5ad297adb3 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
 @@ -25,6 +25,11 @@ static inline kvm_pfn_t folio_file_pfn(struct folio *folio, pgoff_t index)
@@ -42,7 +42,7 @@ index ffadc5ee8e04..f0c4c37d8d48 100644
  	index = ALIGN_DOWN(index, 1 << folio_order(folio));
  	r = __kvm_gmem_prepare_folio(kvm, slot, index, folio);
  	if (!r)
-@@ -335,11 +340,6 @@ static inline struct file *kvm_gmem_get_file(struct kvm_memory_slot *slot)
+@@ -339,11 +344,6 @@ static inline struct file *kvm_gmem_get_file(struct kvm_memory_slot *slot)
  	return get_file_active(&slot->gmem.file);
  }
  

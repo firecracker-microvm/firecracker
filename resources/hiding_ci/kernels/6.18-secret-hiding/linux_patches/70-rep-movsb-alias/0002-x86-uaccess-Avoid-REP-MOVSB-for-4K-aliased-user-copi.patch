@@ -40,7 +40,7 @@ Signed-off-by: Jack Thomson <jackabt@amazon.com>
  2 files changed, 27 insertions(+), 3 deletions(-)
 
 diff --git a/arch/x86/include/asm/uaccess_64.h b/arch/x86/include/asm/uaccess_64.h
-index 641f45c..7c27cfe 100644
+index d7daec6..74923c6 100644
 --- a/arch/x86/include/asm/uaccess_64.h
 +++ b/arch/x86/include/asm/uaccess_64.h
 @@ -122,11 +122,17 @@ copy_user_generic(void *to, const void *from, unsigned long len)

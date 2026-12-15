@@ -21,10 +21,10 @@ Signed-off-by: Jack Thomson <jackabt@amazon.com>
  1 file changed, 31 insertions(+), 1 deletion(-)
 
 diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
-index e82a357e2219..e8479b9022f3 100644
+index 257ae0c12d43..6c43c5726e34 100644
 --- a/arch/x86/kvm/mmu/mmu.c
 +++ b/arch/x86/kvm/mmu/mmu.c
-@@ -4524,7 +4524,8 @@ static bool kvm_arch_setup_async_pf(struct kvm_vcpu *vcpu,
+@@ -4569,7 +4569,8 @@ static bool kvm_arch_setup_async_pf(struct kvm_vcpu *vcpu,
  	arch.cr3 = kvm_mmu_get_guest_pgd(vcpu, vcpu->arch.mmu);
  
  	return kvm_setup_async_pf(vcpu, fault->addr,
@@ -34,7 +34,7 @@ index e82a357e2219..e8479b9022f3 100644
  }
  
  void kvm_arch_async_page_ready(struct kvm_vcpu *vcpu, struct kvm_async_pf *work)
-@@ -4598,7 +4599,36 @@ static int __kvm_mmu_faultin_pfn(struct kvm_vcpu *vcpu,
+@@ -4643,7 +4644,36 @@ static int __kvm_mmu_faultin_pfn(struct kvm_vcpu *vcpu,
  	if (userfault < 0)
  		return userfault;
  	if (userfault) {

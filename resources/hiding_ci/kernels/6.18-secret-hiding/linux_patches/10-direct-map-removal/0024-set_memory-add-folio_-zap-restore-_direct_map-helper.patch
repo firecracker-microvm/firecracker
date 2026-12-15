@@ -58,7 +58,7 @@ index 1a2563f525fc..24caea2931f9 100644
  
  #ifdef CONFIG_X86_64
 diff --git a/mm/memory.c b/mm/memory.c
-index b59ae7ce42eb..1ec36299e963 100644
+index a1c9fbbc108d..cafbceb9b66a 100644
 --- a/mm/memory.c
 +++ b/mm/memory.c
 @@ -76,6 +76,7 @@
@@ -69,7 +69,7 @@ index b59ae7ce42eb..1ec36299e963 100644
  
  #include <trace/events/kmem.h>
  
-@@ -7324,3 +7325,47 @@ void vma_pgtable_walk_end(struct vm_area_struct *vma)
+@@ -7453,3 +7454,47 @@ void vma_pgtable_walk_end(struct vm_area_struct *vma)
  	if (is_vm_hugetlb_page(vma))
  		hugetlb_vma_unlock_read(vma);
  }

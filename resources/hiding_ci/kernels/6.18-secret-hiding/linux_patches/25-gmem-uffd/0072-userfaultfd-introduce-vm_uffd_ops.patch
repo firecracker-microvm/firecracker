@@ -43,14 +43,14 @@ VMA to restore the original behaviour.
 
 Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
 ---
- mm/userfaultfd.c | 16 ++++++++--------
- 1 file changed, 8 insertions(+), 8 deletions(-)
+ mm/userfaultfd.c | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
 
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
-index 21439a22c389..c5438ea4d163 100644
+index be4ab42ef0fb..b5aec889ae0f 100644
 --- a/mm/userfaultfd.c
 +++ b/mm/userfaultfd.c
-@@ -2083,22 +2083,22 @@ bool vma_can_userfault(struct vm_area_struct *vma, vm_flags_t vm_flags,
+@@ -2071,25 +2071,25 @@ bool vma_can_userfault(struct vm_area_struct *vma, vm_flags_t vm_flags,
  {
  	const struct vm_uffd_ops *ops = vma_uffd_ops(vma);
  
@@ -58,11 +58,16 @@ index 21439a22c389..c5438ea4d163 100644
 -	if (!ops)
 -		return false;
 -
- 	vm_flags &= __VM_UFFD_FLAGS;
- 
--	if (vma->vm_flags & VM_DROPPABLE)
--		return false;
+-	vm_flags &= __VM_UFFD_FLAGS;
 -
+ 	if (vma->vm_flags & (VM_DROPPABLE | VM_SHADOW_STACK))
+ 		return false;
+ 
+ 	if (!is_vm_hugetlb_page(vma) && (vma->vm_flags & VM_SPECIAL))
+ 		return false;
+ 
++	vm_flags &= __VM_UFFD_FLAGS;
++
  	/*
 -	 * If wp async enabled, and WP is the only mode enabled, allow any
 +	 * If WP is the only mode enabled and context is wp async, allow any
@@ -73,9 +78,6 @@ index 21439a22c389..c5438ea4d163 100644
  
 +	/* For any other mode reject VMAs that don't implement vm_uffd_ops */
 +	if (!ops)
-+		return false;
-+
-+	if (vma->vm_flags & VM_DROPPABLE)
 +		return false;
 +
  	/*

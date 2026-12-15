@@ -15,7 +15,7 @@ Signed-off-by: Sean Christopherson <seanjc@google.com>
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index 04a455c08202..c78bbbe41ff0 100644
+index 5f6edc244912..6b07afe4f7f2 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
 @@ -82,9 +82,9 @@ static int kvm_gmem_prepare_folio(struct kvm *kvm, struct kvm_memory_slot *slot,

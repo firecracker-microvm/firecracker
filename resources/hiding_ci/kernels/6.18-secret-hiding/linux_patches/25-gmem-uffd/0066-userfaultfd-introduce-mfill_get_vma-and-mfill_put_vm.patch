@@ -19,10 +19,10 @@ Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
  1 file changed, 73 insertions(+), 51 deletions(-)
 
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
-index e8677f2e3a20..83a9377130fd 100644
+index aedd80cb1f5c..95bab209fce9 100644
 --- a/mm/userfaultfd.c
 +++ b/mm/userfaultfd.c
-@@ -157,6 +157,73 @@ static void uffd_mfill_unlock(struct vm_area_struct *vma)
+@@ -156,6 +156,73 @@ static void uffd_mfill_unlock(struct vm_area_struct *vma)
  }
  #endif
  
@@ -96,7 +96,7 @@ index e8677f2e3a20..83a9377130fd 100644
  static pmd_t *mm_alloc_pmd(struct mm_struct *mm, unsigned long address)
  {
  	pgd_t *pgd;
-@@ -761,8 +828,6 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+@@ -764,8 +831,6 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
  		.src_addr = src_start,
  		.dst_addr = dst_start,
  	};
@@ -105,7 +105,7 @@ index e8677f2e3a20..83a9377130fd 100644
  	long copied = 0;
  	ssize_t err;
  
-@@ -777,57 +842,17 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+@@ -780,57 +845,17 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
  	VM_WARN_ON_ONCE(dst_start + len <= dst_start);
  
  retry:
@@ -167,7 +167,7 @@ index e8677f2e3a20..83a9377130fd 100644
  	while (state.src_addr < src_start + len) {
  		VM_WARN_ON_ONCE(state.dst_addr >= dst_start + len);
  
-@@ -846,8 +871,7 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+@@ -849,8 +874,7 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
  		if (unlikely(err == -ENOENT)) {
  			void *kaddr;
  
@@ -177,7 +177,7 @@ index e8677f2e3a20..83a9377130fd 100644
  			VM_WARN_ON_ONCE(!state.folio);
  
  			kaddr = kmap_local_folio(state.folio, 0);
-@@ -876,9 +900,7 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
+@@ -879,9 +903,7 @@ static __always_inline ssize_t mfill_atomic(struct userfaultfd_ctx *ctx,
  			break;
  	}
  

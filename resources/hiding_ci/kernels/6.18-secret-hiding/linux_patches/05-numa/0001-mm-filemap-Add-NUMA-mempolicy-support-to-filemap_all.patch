@@ -30,10 +30,10 @@ Signed-off-by: Sean Christopherson <seanjc@google.com>
  7 files changed, 20 insertions(+), 14 deletions(-)
 
 diff --git a/fs/btrfs/compression.c b/fs/btrfs/compression.c
-index bacad18357b3..d927ae32e7d0 100644
+index bd55541cd6c5..7fa4c7526c7b 100644
 --- a/fs/btrfs/compression.c
 +++ b/fs/btrfs/compression.c
-@@ -491,8 +491,8 @@ static noinline int add_ra_bio_pages(struct inode *inode,
+@@ -489,8 +489,8 @@ static noinline int add_ra_bio_pages(struct inode *inode,
  			continue;
  		}
  
@@ -45,10 +45,10 @@ index bacad18357b3..d927ae32e7d0 100644
  			break;
  
 diff --git a/fs/btrfs/verity.c b/fs/btrfs/verity.c
-index 46bd8ca58670..d4523d5debcd 100644
+index 0a8df39e82e4..1e07b4e633f3 100644
 --- a/fs/btrfs/verity.c
 +++ b/fs/btrfs/verity.c
-@@ -742,7 +742,7 @@ static struct page *btrfs_read_merkle_tree_page(struct inode *inode,
+@@ -746,7 +746,7 @@ static struct page *btrfs_read_merkle_tree_page(struct inode *inode,
  	}
  
  	folio = filemap_alloc_folio(mapping_gfp_constraint(inode->i_mapping, ~__GFP_FS),
@@ -58,10 +58,10 @@ index 46bd8ca58670..d4523d5debcd 100644
  		return ERR_PTR(-ENOMEM);
  
 diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
-index bc80cfe482f7..b7369fb4fbe9 100644
+index ab4b222aae89..065ccf52d562 100644
 --- a/fs/erofs/zdata.c
 +++ b/fs/erofs/zdata.c
-@@ -562,7 +562,7 @@ static void z_erofs_bind_cache(struct z_erofs_frontend *fe)
+@@ -573,7 +573,7 @@ static void z_erofs_bind_cache(struct z_erofs_frontend *fe)
  			 * Allocate a managed folio for cached I/O, or it may be
  			 * then filled with a file-backed folio for in-place I/O
  			 */
@@ -71,10 +71,10 @@ index bc80cfe482f7..b7369fb4fbe9 100644
  				continue;
  			newfolio->private = Z_EROFS_PREALLOCATED_FOLIO;
 diff --git a/fs/f2fs/compress.c b/fs/f2fs/compress.c
-index 6ad8d3bc6df7..a65e8cd388bc 100644
+index 8fea48dc50ba..d107dc8db5ca 100644
 --- a/fs/f2fs/compress.c
 +++ b/fs/f2fs/compress.c
-@@ -1947,7 +1947,7 @@ static void f2fs_cache_compressed_page(struct f2fs_sb_info *sbi,
+@@ -1952,7 +1952,7 @@ static void f2fs_cache_compressed_page(struct f2fs_sb_info *sbi,
  		return;
  	}
  
@@ -84,7 +84,7 @@ index 6ad8d3bc6df7..a65e8cd388bc 100644
  		return;
  
 diff --git a/include/linux/pagemap.h b/include/linux/pagemap.h
-index 09b581c1d878..f1d0610210f7 100644
+index e16576e3763a..d180758dc8da 100644
 --- a/include/linux/pagemap.h
 +++ b/include/linux/pagemap.h
 @@ -654,9 +654,11 @@ static inline void *detach_page_private(struct page *page)
@@ -111,10 +111,10 @@ index 09b581c1d878..f1d0610210f7 100644
  
  static inline gfp_t readahead_gfp_mask(struct address_space *x)
 diff --git a/mm/filemap.c b/mm/filemap.c
-index 024b71da5224..929868f0aa86 100644
+index 56e18fba3c24..868a22e153fe 100644
 --- a/mm/filemap.c
 +++ b/mm/filemap.c
-@@ -1002,11 +1002,16 @@ int filemap_add_folio(struct address_space *mapping, struct folio *folio,
+@@ -1008,11 +1008,16 @@ int filemap_add_folio(struct address_space *mapping, struct folio *folio,
  EXPORT_SYMBOL_GPL(filemap_add_folio);
  
  #ifdef CONFIG_NUMA
@@ -132,7 +132,7 @@ index 024b71da5224..929868f0aa86 100644
  	if (cpuset_do_page_mem_spread()) {
  		unsigned int cpuset_mems_cookie;
  		do {
-@@ -2009,7 +2014,7 @@ struct folio *__filemap_get_folio(struct address_space *mapping, pgoff_t index,
+@@ -2032,7 +2037,7 @@ struct folio *__filemap_get_folio(struct address_space *mapping, pgoff_t index,
  			err = -ENOMEM;
  			if (order > min_order)
  				alloc_gfp |= __GFP_NORETRY | __GFP_NOWARN;
@@ -141,7 +141,7 @@ index 024b71da5224..929868f0aa86 100644
  			if (!folio)
  				continue;
  
-@@ -2551,7 +2556,7 @@ static int filemap_create_folio(struct kiocb *iocb, struct folio_batch *fbatch)
+@@ -2574,7 +2579,7 @@ static int filemap_create_folio(struct kiocb *iocb, struct folio_batch *fbatch)
  	if (iocb->ki_flags & (IOCB_NOWAIT | IOCB_WAITQ))
  		return -EAGAIN;
  
@@ -150,7 +150,7 @@ index 024b71da5224..929868f0aa86 100644
  	if (!folio)
  		return -ENOMEM;
  	if (iocb->ki_flags & IOCB_DONTCACHE)
-@@ -3996,8 +4001,7 @@ static struct folio *do_read_cache_folio(struct address_space *mapping,
+@@ -4028,8 +4033,7 @@ static struct folio *do_read_cache_folio(struct address_space *mapping,
  repeat:
  	folio = filemap_get_folio(mapping, index);
  	if (IS_ERR(folio)) {
@@ -174,7 +174,7 @@ index 3a4b5d58eeb6..b415c9969176 100644
  		__folio_set_dropbehind(folio);
  
 
-base-commit: 7d0a66e4bb9081d75c82ec4957c50034cb0ea449
+base-commit: a3c82e3f4eda6662daba4bc5b67b4078cc76aa60
 -- 
 2.50.1
 

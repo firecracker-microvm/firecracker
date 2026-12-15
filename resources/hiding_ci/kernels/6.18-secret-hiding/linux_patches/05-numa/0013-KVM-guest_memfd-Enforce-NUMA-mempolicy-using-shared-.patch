@@ -51,7 +51,7 @@ Signed-off-by: Sean Christopherson <seanjc@google.com>
  1 file changed, 56 insertions(+), 2 deletions(-)
 
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index 88fd812f0f31..4463643bd0a2 100644
+index 8df39cfd0fc8..a7d84e7163a4 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
 @@ -4,6 +4,7 @@
@@ -97,7 +97,7 @@ index 88fd812f0f31..4463643bd0a2 100644
  }
  
  static enum kvm_gfn_range_filter kvm_gmem_get_invalidate_filter(struct inode *inode)
-@@ -411,8 +431,40 @@ static vm_fault_t kvm_gmem_fault_user_mapping(struct vm_fault *vmf)
+@@ -415,8 +435,40 @@ static vm_fault_t kvm_gmem_fault_user_mapping(struct vm_fault *vmf)
  	return ret;
  }
  
@@ -139,7 +139,7 @@ index 88fd812f0f31..4463643bd0a2 100644
  };
  
  static int kvm_gmem_mmap(struct file *file, struct vm_area_struct *vma)
-@@ -864,11 +916,13 @@ static struct inode *kvm_gmem_alloc_inode(struct super_block *sb)
+@@ -894,11 +946,13 @@ static struct inode *kvm_gmem_alloc_inode(struct super_block *sb)
  	if (!gi)
  		return NULL;
  

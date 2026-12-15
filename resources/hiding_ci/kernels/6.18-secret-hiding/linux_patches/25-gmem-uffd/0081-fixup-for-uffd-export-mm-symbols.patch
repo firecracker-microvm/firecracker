@@ -9,10 +9,10 @@ Signed-off-by: Nikita Kalyazin <kalyazin@amazon.com>
  1 file changed, 1 insertion(+)
 
 diff --git a/mm/mempolicy.c b/mm/mempolicy.c
-index 3d797d47a040..1dbbbb28a36e 100644
+index 05843025a4b4..156a15ef1ff9 100644
 --- a/mm/mempolicy.c
 +++ b/mm/mempolicy.c
-@@ -2442,6 +2442,7 @@ struct folio *folio_alloc_mpol_noprof(gfp_t gfp, unsigned int order,
+@@ -2447,6 +2447,7 @@ struct folio *folio_alloc_mpol_noprof(gfp_t gfp, unsigned int order,
  	set_page_refcounted(page);
  	return page_rmappable_folio(page);
  }

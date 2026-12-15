@@ -18,10 +18,10 @@ Signed-off-by: Sean Christopherson <seanjc@google.com>
  1 file changed, 1 deletion(-)
 
 diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
-index f0c4c37d8d48..04a455c08202 100644
+index ce5ad297adb3..5f6edc244912 100644
 --- a/virt/kvm/guest_memfd.c
 +++ b/virt/kvm/guest_memfd.c
-@@ -687,7 +687,6 @@ static struct folio *__kvm_gmem_get_pfn(struct file *file,
+@@ -698,7 +698,6 @@ static struct folio *__kvm_gmem_get_pfn(struct file *file,
  		return ERR_PTR(-EFAULT);
  	}
  

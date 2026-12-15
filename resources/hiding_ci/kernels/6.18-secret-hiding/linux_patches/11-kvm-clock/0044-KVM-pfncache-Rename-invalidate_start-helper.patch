@@ -17,10 +17,10 @@ Signed-off-by: Takahiro Itazuri <itazur@amazon.com>
  3 files changed, 9 insertions(+), 9 deletions(-)
 
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
-index d7a6a7a612a9..2211ce7017b4 100644
+index c346a92da95a..7be477888751 100644
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
-@@ -763,7 +763,7 @@ static int kvm_mmu_notifier_invalidate_range_start(struct mmu_notifier *mn,
+@@ -765,7 +765,7 @@ static int kvm_mmu_notifier_invalidate_range_start(struct mmu_notifier *mn,
  	 * mn_active_invalidate_count (see above) instead of
  	 * mmu_invalidate_in_progress.
  	 */
@@ -30,10 +30,10 @@ index d7a6a7a612a9..2211ce7017b4 100644
  	/*
  	 * If one or more memslots were found and thus zapped, notify arch code
 diff --git a/virt/kvm/kvm_mm.h b/virt/kvm/kvm_mm.h
-index 9fcc5d5b7f8d..abd8e7d33ab0 100644
+index 7c893e0e1b2b..80f719306375 100644
 --- a/virt/kvm/kvm_mm.h
 +++ b/virt/kvm/kvm_mm.h
-@@ -56,13 +56,13 @@ struct kvm_follow_pfn {
+@@ -59,14 +59,14 @@ struct kvm_follow_pfn {
  kvm_pfn_t hva_to_pfn(struct kvm_follow_pfn *kfp);
  
  #ifdef CONFIG_HAVE_KVM_PFNCACHE
@@ -43,6 +43,7 @@ index 9fcc5d5b7f8d..abd8e7d33ab0 100644
 +void gpc_invalidate_hva_range_start(struct kvm *kvm,
 +				    unsigned long start,
 +				    unsigned long end);
+ void gfn_to_pfn_cache_invalidate_all(struct kvm *kvm);
  #else
 -static inline void gfn_to_pfn_cache_invalidate_start(struct kvm *kvm,
 -						     unsigned long start,
@@ -52,12 +53,12 @@ index 9fcc5d5b7f8d..abd8e7d33ab0 100644
 +						  unsigned long end)
  {
  }
- #endif /* HAVE_KVM_PFNCACHE */
+ static inline void gfn_to_pfn_cache_invalidate_all(struct kvm *kvm) { }
 diff --git a/virt/kvm/pfncache.c b/virt/kvm/pfncache.c
-index 0b49ba98f33f..bafda64b8916 100644
+index 66bd403efbfa..b76c0d041d90 100644
 --- a/virt/kvm/pfncache.c
 +++ b/virt/kvm/pfncache.c
-@@ -23,8 +23,8 @@
+@@ -35,8 +35,8 @@ void gfn_to_pfn_cache_invalidate_all(struct kvm *kvm)
  /*
   * MMU notifier 'invalidate_range_start' hook.
   */

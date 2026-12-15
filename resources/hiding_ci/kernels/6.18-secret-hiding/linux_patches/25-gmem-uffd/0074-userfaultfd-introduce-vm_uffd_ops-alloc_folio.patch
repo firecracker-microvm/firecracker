@@ -28,10 +28,10 @@ Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
  2 files changed, 54 insertions(+), 44 deletions(-)
 
 diff --git a/include/linux/userfaultfd_k.h b/include/linux/userfaultfd_k.h
-index 12d7b6e8d364..cbf41240aeaf 100644
+index f539e5afc02b..9aa714269814 100644
 --- a/include/linux/userfaultfd_k.h
 +++ b/include/linux/userfaultfd_k.h
-@@ -91,6 +91,12 @@ struct vm_uffd_ops {
+@@ -99,6 +99,12 @@ struct vm_uffd_ops {
  	 * The returned folio is locked and with reference held.
  	 */
  	struct folio *(*get_folio_noalloc)(struct inode *inode, pgoff_t pgoff);
@@ -45,7 +45,7 @@ index 12d7b6e8d364..cbf41240aeaf 100644
  
  /* A combined operation mode + behavior flags. */
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
-index 666d17db9f3e..8a34d08599d7 100644
+index 7a9229b1acda..8d189b913c66 100644
 --- a/mm/userfaultfd.c
 +++ b/mm/userfaultfd.c
 @@ -42,8 +42,26 @@ static bool anon_can_userfault(struct vm_area_struct *vma, vm_flags_t vm_flags)
@@ -75,7 +75,7 @@ index 666d17db9f3e..8a34d08599d7 100644
  };
  
  static const struct vm_uffd_ops *vma_uffd_ops(struct vm_area_struct *vma)
-@@ -454,7 +472,8 @@ static int mfill_copy_folio_retry(struct mfill_state *state, struct folio *folio
+@@ -457,7 +475,8 @@ static int mfill_copy_folio_retry(struct mfill_state *state, struct folio *folio
  	return 0;
  }
  
@@ -85,7 +85,7 @@ index 666d17db9f3e..8a34d08599d7 100644
  {
  	unsigned long dst_addr = state->dst_addr;
  	unsigned long src_addr = state->src_addr;
-@@ -462,16 +481,12 @@ static int mfill_atomic_pte_copy(struct mfill_state *state)
+@@ -465,16 +484,12 @@ static int mfill_atomic_pte_copy(struct mfill_state *state)
  	struct folio *folio;
  	int ret;
  
@@ -105,7 +105,7 @@ index 666d17db9f3e..8a34d08599d7 100644
  		/*
  		 * Fallback to copy_from_user outside mmap_lock.
  		 * If retry is successful, mfill_copy_folio_locked() returns
-@@ -479,9 +494,15 @@ static int mfill_atomic_pte_copy(struct mfill_state *state)
+@@ -482,9 +497,15 @@ static int mfill_atomic_pte_copy(struct mfill_state *state)
  		 * If there was an error, we must mfill_put_vma() anyway and it
  		 * will take care of unlocking if needed.
  		 */
@@ -124,7 +124,7 @@ index 666d17db9f3e..8a34d08599d7 100644
  	}
  
  	/*
-@@ -494,47 +515,30 @@ static int mfill_atomic_pte_copy(struct mfill_state *state)
+@@ -497,47 +518,30 @@ static int mfill_atomic_pte_copy(struct mfill_state *state)
  	ret = mfill_atomic_install_pte(state->pmd, state->vma, dst_addr,
  				       &folio->page, true, flags);
  	if (ret)
@@ -157,11 +157,11 @@ index 666d17db9f3e..8a34d08599d7 100644
 -	folio = vma_alloc_zeroed_movable_folio(dst_vma, dst_addr);
 -	if (!folio)
 -		return ret;
--
--	if (mem_cgroup_charge(folio, dst_vma->vm_mm, GFP_KERNEL))
--		goto out_put;
 +	const struct vm_uffd_ops *ops = vma_uffd_ops(state->vma);
  
+-	if (mem_cgroup_charge(folio, dst_vma->vm_mm, GFP_KERNEL))
+-		goto out_put;
+-
 -	/*
 -	 * The memory barrier inside __folio_mark_uptodate makes sure that
 -	 * zeroing out the folio become visible before mapping the page
@@ -187,7 +187,7 @@ index 666d17db9f3e..8a34d08599d7 100644
  }
  
  static int mfill_atomic_pte_zeropage(struct mfill_state *state)
-@@ -547,7 +551,7 @@ static int mfill_atomic_pte_zeropage(struct mfill_state *state)
+@@ -550,7 +554,7 @@ static int mfill_atomic_pte_zeropage(struct mfill_state *state)
  	int ret;
  
  	if (mm_forbids_zeropage(dst_vma->vm_mm))

@@ -29,23 +29,23 @@ Signed-off-by: James Houghton <jthoughton@google.com>
  7 files changed, 62 insertions(+), 16 deletions(-)
 
 diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
-index 7cc964af8d30..e6d62f5d87b2 100644
+index e8029ac82da7..927cfbe3bc8f 100644
 --- a/arch/arm64/kvm/mmu.c
 +++ b/arch/arm64/kvm/mmu.c
-@@ -1560,7 +1560,7 @@ static int gmem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
+@@ -1555,7 +1555,7 @@ static int gmem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
  	ret = kvm_gmem_get_pfn(kvm, memslot, gfn, &pfn, &page, NULL);
  	if (ret) {
- 		kvm_prepare_memory_fault_exit(vcpu, fault_ipa, PAGE_SIZE,
+ 		kvm_prepare_memory_fault_exit(vcpu, gfn_to_gpa(gfn), PAGE_SIZE,
 -					      write_fault, exec_fault, false);
 +					      write_fault, exec_fault, false, false);
  		return ret;
  	}
  
 diff --git a/arch/arm64/kvm/nested.c b/arch/arm64/kvm/nested.c
-index f04cda40545b..d1750a2683e2 100644
+index 9e1ce558fb7e..516ee2ab2ff3 100644
 --- a/arch/arm64/kvm/nested.c
 +++ b/arch/arm64/kvm/nested.c
-@@ -1231,7 +1231,7 @@ static int kvm_translate_vncr(struct kvm_vcpu *vcpu, bool *is_gmem)
+@@ -1324,7 +1324,7 @@ static int kvm_translate_vncr(struct kvm_vcpu *vcpu, bool *is_gmem)
  		ret = kvm_gmem_get_pfn(vcpu->kvm, memslot, gfn, &pfn, &page, NULL);
  		if (ret) {
  			kvm_prepare_memory_fault_exit(vcpu, vt->wr.pa, PAGE_SIZE,
@@ -53,12 +53,12 @@ index f04cda40545b..d1750a2683e2 100644
 +					      write_fault, false, false, false);
  			return ret;
  		}
- 	}
+ 
 diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
-index 278f08194ec8..180781998aa7 100644
+index d916bd766c94..be8019965d23 100644
 --- a/arch/x86/kvm/Kconfig
 +++ b/arch/x86/kvm/Kconfig
-@@ -48,6 +48,7 @@ config KVM_X86
+@@ -49,6 +49,7 @@ config KVM_X86
  	select KVM_GENERIC_PRE_FAULT_MEMORY
  	select KVM_WERROR if WERROR
  	select KVM_GUEST_MEMFD if X86_64
@@ -67,10 +67,10 @@ index 278f08194ec8..180781998aa7 100644
  config KVM
  	tristate "Kernel-based Virtual Machine (KVM) support"
 diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
-index aa5a35a3125b..e82a357e2219 100644
+index 0fdb978578be..257ae0c12d43 100644
 --- a/arch/x86/kvm/mmu/mmu.c
 +++ b/arch/x86/kvm/mmu/mmu.c
-@@ -4592,6 +4592,18 @@ static int __kvm_mmu_faultin_pfn(struct kvm_vcpu *vcpu,
+@@ -4637,6 +4637,18 @@ static int __kvm_mmu_faultin_pfn(struct kvm_vcpu *vcpu,
  				 struct kvm_page_fault *fault)
  {
  	unsigned int foll = fault->write ? FOLL_WRITE : 0;
@@ -124,10 +124,10 @@ index ed5c01df21ba..a08741d39b82 100644
  
  static inline int kvm_mmu_do_page_fault(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa,
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index d1aeefd014c0..7e08203ab134 100644
+index 0ff9213c033e..8ae099450ff1 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -13494,12 +13494,36 @@ static void kvm_mmu_slot_apply_flags(struct kvm *kvm,
+@@ -12843,12 +12843,36 @@ static void kvm_mmu_slot_apply_flags(struct kvm *kvm,
  	u32 new_flags = new ? new->flags : 0;
  	bool log_dirty_pages = new_flags & KVM_MEM_LOG_DIRTY_PAGES;
  
@@ -166,7 +166,7 @@ index d1aeefd014c0..7e08203ab134 100644
  
  	/*
  	 * Nothing more to do for RO slots (which can't be dirtied and can't be
-@@ -13519,14 +13543,6 @@ static void kvm_mmu_slot_apply_flags(struct kvm *kvm,
+@@ -12868,14 +12892,6 @@ static void kvm_mmu_slot_apply_flags(struct kvm *kvm,
  	if ((change != KVM_MR_FLAGS_ONLY) || (new_flags & KVM_MEM_READONLY))
  		return;
  
@@ -182,7 +182,7 @@ index d1aeefd014c0..7e08203ab134 100644
  		/*
  		 * Recover huge page mappings in the slot now that dirty logging
 diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
-index 79928bc5a51d..c0993901a640 100644
+index f67916b5528f..5874b0c57134 100644
 --- a/include/linux/kvm_host.h
 +++ b/include/linux/kvm_host.h
 @@ -2527,7 +2527,8 @@ static inline void kvm_account_pgtable_pages(void *virt, int nr)

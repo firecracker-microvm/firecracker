@@ -24,10 +24,10 @@ Signed-off-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
  3 files changed, 37 insertions(+), 17 deletions(-)
 
 diff --git a/include/linux/userfaultfd_k.h b/include/linux/userfaultfd_k.h
-index 095928c30b4b..12d7b6e8d364 100644
+index 43f2ecf7807c..f539e5afc02b 100644
 --- a/include/linux/userfaultfd_k.h
 +++ b/include/linux/userfaultfd_k.h
-@@ -84,6 +84,13 @@ extern vm_fault_t handle_userfault(struct vm_fault *vmf, unsigned long reason);
+@@ -92,6 +92,13 @@ extern vm_fault_t handle_userfault(struct vm_fault *vmf, unsigned long reason);
  struct vm_uffd_ops {
  	/* Checks if a VMA can support userfaultfd */
  	bool (*can_userfault)(struct vm_area_struct *vma, vm_flags_t vm_flags);
@@ -42,10 +42,10 @@ index 095928c30b4b..12d7b6e8d364 100644
  
  /* A combined operation mode + behavior flags. */
 diff --git a/mm/shmem.c b/mm/shmem.c
-index 3be5f5d03ee9..c52fc39dd06a 100644
+index 9a67bce7405e..15cda79503b5 100644
 --- a/mm/shmem.c
 +++ b/mm/shmem.c
-@@ -3263,13 +3263,26 @@ int shmem_mfill_atomic_pte(pmd_t *dst_pmd,
+@@ -3350,13 +3350,26 @@ int shmem_mfill_atomic_pte(pmd_t *dst_pmd,
  	return ret;
  }
  
@@ -74,10 +74,10 @@ index 3be5f5d03ee9..c52fc39dd06a 100644
  #endif /* CONFIG_USERFAULTFD */
  
 diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
-index c5438ea4d163..666d17db9f3e 100644
+index b5aec889ae0f..7a9229b1acda 100644
 --- a/mm/userfaultfd.c
 +++ b/mm/userfaultfd.c
-@@ -191,6 +191,7 @@ static int mfill_get_vma(struct mfill_state *state)
+@@ -190,6 +190,7 @@ static int mfill_get_vma(struct mfill_state *state)
  	struct userfaultfd_ctx *ctx = state->ctx;
  	uffd_flags_t flags = state->flags;
  	struct vm_area_struct *dst_vma;
@@ -85,7 +85,7 @@ index c5438ea4d163..666d17db9f3e 100644
  	int err;
  
  	/*
-@@ -232,10 +233,12 @@ static int mfill_get_vma(struct mfill_state *state)
+@@ -231,10 +232,12 @@ static int mfill_get_vma(struct mfill_state *state)
  	if (is_vm_hugetlb_page(dst_vma))
  		goto out;
  
@@ -101,7 +101,7 @@ index c5438ea4d163..666d17db9f3e 100644
  		goto out_unlock;
  
  out:
-@@ -573,6 +576,7 @@ static int mfill_atomic_pte_zeropage(struct mfill_state *state)
+@@ -576,6 +579,7 @@ static int mfill_atomic_pte_zeropage(struct mfill_state *state)
  static int mfill_atomic_pte_continue(struct mfill_state *state)
  {
  	struct vm_area_struct *dst_vma = state->vma;
@@ -109,7 +109,7 @@ index c5438ea4d163..666d17db9f3e 100644
  	unsigned long dst_addr = state->dst_addr;
  	pgoff_t pgoff = linear_page_index(dst_vma, dst_addr);
  	struct inode *inode = file_inode(dst_vma->vm_file);
-@@ -582,16 +586,13 @@ static int mfill_atomic_pte_continue(struct mfill_state *state)
+@@ -585,16 +589,13 @@ static int mfill_atomic_pte_continue(struct mfill_state *state)
  	struct page *page;
  	int ret;
  
@@ -132,7 +132,7 @@ index c5438ea4d163..666d17db9f3e 100644
  
  	page = folio_file_page(folio, pgoff);
  	if (PageHWPoison(page)) {
-@@ -605,13 +606,12 @@ static int mfill_atomic_pte_continue(struct mfill_state *state)
+@@ -608,13 +609,12 @@ static int mfill_atomic_pte_continue(struct mfill_state *state)
  		goto out_release;
  
  	folio_unlock(folio);

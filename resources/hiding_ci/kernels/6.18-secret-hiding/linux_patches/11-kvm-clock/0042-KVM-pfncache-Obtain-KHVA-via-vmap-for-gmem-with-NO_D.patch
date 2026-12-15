@@ -46,7 +46,7 @@ Signed-off-by: Takahiro Itazuri <itazur@amazon.com>
  1 file changed, 28 insertions(+), 5 deletions(-)
 
 diff --git a/virt/kvm/pfncache.c b/virt/kvm/pfncache.c
-index 5d16e2b8a6eb..0b49ba98f33f 100644
+index 0b64d8ef70e4..66bd403efbfa 100644
 --- a/virt/kvm/pfncache.c
 +++ b/virt/kvm/pfncache.c
 @@ -16,6 +16,7 @@
@@ -57,7 +57,7 @@ index 5d16e2b8a6eb..0b49ba98f33f 100644
  
  #include "kvm_mm.h"
  
-@@ -98,8 +99,19 @@ bool kvm_gpc_check(struct gfn_to_pfn_cache *gpc, unsigned long len)
+@@ -110,8 +111,19 @@ bool kvm_gpc_check(struct gfn_to_pfn_cache *gpc, unsigned long len)
  
  static void *gpc_map(kvm_pfn_t pfn)
  {
@@ -79,7 +79,7 @@ index 5d16e2b8a6eb..0b49ba98f33f 100644
  
  #ifdef CONFIG_HAS_IOMEM
  	return memremap(pfn_to_hpa(pfn), PAGE_SIZE, MEMREMAP_WB);
-@@ -115,7 +127,15 @@ static void gpc_unmap(kvm_pfn_t pfn, void *khva)
+@@ -127,7 +139,15 @@ static void gpc_unmap(kvm_pfn_t pfn, void *khva)
  		return;
  
  	if (pfn_valid(pfn)) {
@@ -96,7 +96,7 @@ index 5d16e2b8a6eb..0b49ba98f33f 100644
  		return;
  	}
  
-@@ -233,8 +253,11 @@ static kvm_pfn_t gpc_to_pfn_retry(struct gfn_to_pfn_cache *gpc)
+@@ -245,8 +265,11 @@ static kvm_pfn_t gpc_to_pfn_retry(struct gfn_to_pfn_cache *gpc)
  
  		/*
  		 * Obtain a new kernel mapping if KVM itself will access the
