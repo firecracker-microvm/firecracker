@@ -1,0 +1,74 @@
+From 3aad6af5843b3ef75ead4aa04cbacb6a5aa96d94 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Tue, 15 Dec 2026 14:55:34 +0000
+Subject: [PATCH 2/3] KVM: pfncache: Invalidate the end of a memslot on gmem
+ and memattr updates
+
+guest_memfd invalidations and KVM_SET_MEMORY_ATTRIBUTES invalidate the
+pfncaches by HVA, and translate the range of gfns that they change in a
+memslot with gfn_to_hva_memslot().  The end of the range is exclusive,
+and it is one past the memslot whenever the range reaches the end of
+the memslot.  gfn_to_hva_memslot() does not translate such a gfn: the
+array_index_nospec() in __gfn_to_hva_memslot() turns it into the first
+page of the memslot.  The HVA range then ends where the memslot starts,
+and none of the pfncaches in it is invalidated:
+
+ - kvm_gmem_release() invalidates the whole file, so the pfncaches of
+   guest_memfd memory survive the release of the file and of its
+   memory;
+ - a hole punched up to the end of a memslot, for example by a VMM that
+   frees memory that the guest gave back, leaves the pfncaches in it
+   with the freed pages;
+ - converting memory at the end of a memslot to private leaves the
+   pfncaches in it on the shared pages.
+
+Pages that the host maps are not affected, as the mmu_notifier
+invalidates their pfncaches as well.  For the others, KVM then writes,
+for example, the kvmclock to memory that the guest no longer has:
+
+  BUG: KASAN: use-after-free in kvm_guest_time_update+0x11f9/0x1220
+  Write of size 32 at addr ff1100028adbe000 by task pfncache_gmem_t/193
+
+  Call Trace:
+   kvm_guest_time_update+0x11f9/0x1220
+   vcpu_run+0x182e/0x4c10
+   kvm_arch_vcpu_ioctl_run+0xa0f/0x1870
+   kvm_vcpu_ioctl+0x619/0x12a0
+
+Compute the end of the HVA range from its start and length instead.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ virt/kvm/guest_memfd.c | 2 +-
+ virt/kvm/kvm_main.c    | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/virt/kvm/guest_memfd.c b/virt/kvm/guest_memfd.c
+index 25a1f18f0..55780b79c 100644
+--- a/virt/kvm/guest_memfd.c
++++ b/virt/kvm/guest_memfd.c
+@@ -236,7 +236,7 @@ static void __kvm_gmem_invalidate_start(struct gmem_file *f, pgoff_t start,
+ 		gfn_t gfn_end = slot->base_gfn + min(pgoff + slot->npages, end) - pgoff;
+ 
+ 		unsigned long hva_start = gfn_to_hva_memslot(slot, gfn_start);
+-		unsigned long hva_end = gfn_to_hva_memslot(slot, gfn_end);
++		unsigned long hva_end = hva_start + ((gfn_end - gfn_start) << PAGE_SHIFT);
+ 
+ 		gpc_invalidate_hva_range_start(kvm, hva_start, hva_end);
+ 	}
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index 7826b6759..7c3e4fc03 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -2651,7 +2651,7 @@ static int kvm_vm_set_mem_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
+ 
+ 		if (gfn_start < gfn_end) {
+ 			unsigned long hva_start = gfn_to_hva_memslot(slot, gfn_start);
+-			unsigned long hva_end = gfn_to_hva_memslot(slot, gfn_end);
++			unsigned long hva_end = hva_start + ((gfn_end - gfn_start) << PAGE_SHIFT);
+ 
+ 			gpc_invalidate_hva_range_start(kvm, hva_start, hva_end);
+ 		}
+-- 
+2.53.0
+

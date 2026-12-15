@@ -80,3 +80,9 @@ the patch that it names when that group is next refreshed:
 - `0001` keeps `gpc_map()` from taking the `anon_vma` of an anonymous folio for
   an `address_space` and reading beyond it, as it did for every kvmclock in
   anonymous memory. It belongs in `0042`.
+- `0002` makes guest_memfd and `KVM_SET_MEMORY_ATTRIBUTES` invalidate the
+  pfncaches in a range that ends where a memslot ends, of which they invalidated
+  none. KVM kept writing the kvmclock to its old page after a hole was punched
+  into it, as when a VMM frees memory that the guest gave back, or after it was
+  made private, and to freed memory once the guest_memfd was closed. It belongs
+  in `0046`.
