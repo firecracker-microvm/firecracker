@@ -604,6 +604,19 @@ mod tests {
             0x0000_1310_0000_1100
         );
 
+        // Rewriting page 0 before FEATURES_OK replaces page 0 while preserving page 1.
+        config.write(
+            DRIVER_FEATURE_SELECT,
+            0u32.as_slice(),
+            device.clone(),
+            false,
+        );
+        config.write(DRIVER_FEATURE, 0x0100u32.as_slice(), device.clone(), false);
+        assert_eq!(
+            device.lock().unwrap().acked_features(),
+            0x0000_1310_0000_0100
+        );
+
         // After FEATURES_OK, further feature writes should be rejected.
         config.set_device_status(ACKNOWLEDGE | DRIVER | FEATURES_OK, &*device, false);
         config.write(
@@ -620,7 +633,7 @@ mod tests {
         );
         assert_eq!(
             device.lock().unwrap().acked_features(),
-            0x0000_1310_0000_1100
+            0x0000_1310_0000_0100
         );
     }
 

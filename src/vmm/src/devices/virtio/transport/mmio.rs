@@ -1294,10 +1294,14 @@ pub(crate) mod tests {
     #[test]
     fn test_ack_features_by_page() {
         let mut dummy_dev = DummyDevice::new();
-        dummy_dev.set_acked_features(16);
-        dummy_dev.set_avail_features(8);
+        dummy_dev.set_avail_features((1u64 << 32) | 24);
+        dummy_dev.ack_features_by_page(0, 24);
+        dummy_dev.ack_features_by_page(1, 1);
+        assert_eq!(dummy_dev.acked_features(), (1u64 << 32) | 24);
+
+        // Rewriting page 0 replaces page 0 bits while preserving page 1.
         dummy_dev.ack_features_by_page(0, 8);
-        assert_eq!(dummy_dev.acked_features(), 24);
+        assert_eq!(dummy_dev.acked_features(), (1u64 << 32) | 8);
     }
 
     #[test]

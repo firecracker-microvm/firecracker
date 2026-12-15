@@ -189,6 +189,15 @@ and this project adheres to
 
 ### Fixed
 
+- [#6594](https://github.com/firecracker-microvm/firecracker/pull/6594): Fixed
+  virtio-balloon activation failing when a guest declines optional balloon
+  features (for example, Linux guests booted with `init_on_free=1` or
+  `page_poison=1` clearing `VIRTIO_BALLOON_F_REPORTING` when
+  `free_page_reporting` is enabled). `VirtioDevice::ack_features_by_page` now
+  replaces the selected 32-bit feature page instead of bitwise-ORing writes, and
+  the balloon device derives its active optional queues and runtime handling
+  from negotiated features.
+
 - [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
   `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
   `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of

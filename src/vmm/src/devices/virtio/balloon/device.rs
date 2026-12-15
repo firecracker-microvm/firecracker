@@ -352,29 +352,56 @@ impl Balloon {
         self.process_deflate_queue()
     }
 
+    pub(crate) fn process_queue_event(&mut self, queue_idx: usize) -> Result<(), BalloonError> {
+        match queue_idx {
+            INFLATE_INDEX => self.process_inflate_queue_event(),
+            DEFLATE_INDEX => self.process_deflate_queue_event(),
+            idx if self.stats_queue_idx() == Some(idx) => self.process_stats_queue_event(),
+            idx if self.free_page_hinting_queue_idx() == Some(idx) => {
+                self.process_free_page_hinting_queue_event()
+            }
+            idx if self.free_page_reporting_queue_idx() == Some(idx) => {
+                self.process_free_page_reporting_queue_event()
+            }
+            idx => {
+                if let Some(evt) = self.queue_evts.get(idx) {
+                    let _ = evt.read();
+                }
+                warn!("Balloon: Spurious event received for unnegotiated queue: {idx}");
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn process_stats_queue_event(&mut self) -> Result<(), BalloonError> {
-        self.queue_evts[STATS_INDEX]
-            .read()
-            .map_err(BalloonError::EventFd)?;
+        let Some(idx) = self.stats_queue_idx() else {
+            return Err(BalloonError::StatisticsDisabled);
+        };
+        self.queue_evts[idx].read().map_err(BalloonError::EventFd)?;
         self.process_stats_queue()
     }
 
     pub(crate) fn process_stats_timer_event(&mut self) -> Result<(), BalloonError> {
         _ = self.stats_timer.read();
+        if !self.stats_negotiated() {
+            return Ok(());
+        }
         self.trigger_stats_update()
     }
 
     pub(crate) fn process_free_page_hinting_queue_event(&mut self) -> Result<(), BalloonError> {
-        self.queue_evts[self.free_page_hinting_idx()]
-            .read()
-            .map_err(BalloonError::EventFd)?;
+        let Some(idx) = self.free_page_hinting_queue_idx() else {
+            return Err(BalloonError::HintingNotEnabled);
+        };
+        self.queue_evts[idx].read().map_err(BalloonError::EventFd)?;
         self.process_free_page_hinting_queue()
     }
 
     pub(crate) fn process_free_page_reporting_queue_event(&mut self) -> Result<(), BalloonError> {
-        self.queue_evts[self.free_page_reporting_idx()]
-            .read()
-            .map_err(BalloonError::EventFd)?;
+        let Some(idx) = self.free_page_reporting_queue_idx() else {
+            return Ok(());
+        };
+        self.queue_evts[idx].read().map_err(BalloonError::EventFd)?;
         self.process_free_page_reporting_queue()
     }
 
@@ -491,18 +518,24 @@ impl Balloon {
     }
 
     pub(crate) fn process_stats_queue(&mut self) -> Result<(), BalloonError> {
-        // This is safe since we checked in the event handler that the device is activated.
-        let mem = &self.device_state.active_state().unwrap().mem;
+        let Some(idx) = self.stats_queue_idx() else {
+            return Err(BalloonError::StatisticsDisabled);
+        };
+        let mem = &self
+            .device_state
+            .active_state()
+            .ok_or(BalloonError::DeviceNotActive)?
+            .mem;
         self.metrics.stats_updates_count.inc();
 
-        while let Some(head) = self.queues[STATS_INDEX].pop()? {
+        while let Some(head) = self.queues[idx].pop()? {
             if let Some(prev_stats_desc) = self.stats_desc_index {
                 // We shouldn't ever have an extra buffer if the driver follows
                 // the protocol, but return it if we find one.
                 error!("balloon: driver is not compliant, more than one stats buffer received");
-                self.queues[STATS_INDEX].add_used(prev_stats_desc, 0)?;
-                self.queues[STATS_INDEX].advance_used_ring_idx();
-                self.signal_used_queue(STATS_INDEX)?;
+                self.queues[idx].add_used(prev_stats_desc, 0)?;
+                self.queues[idx].advance_used_ring_idx();
+                self.signal_used_queue(idx)?;
             }
 
             // Reject oversized descriptors to prevent a guest from causing
@@ -541,13 +574,15 @@ impl Balloon {
     }
 
     pub(crate) fn process_free_page_hinting_queue(&mut self) -> Result<(), BalloonError> {
+        let Some(idx) = self.free_page_hinting_queue_idx() else {
+            return Err(BalloonError::HintingNotEnabled);
+        };
         let mem = &self
             .device_state
             .active_state()
             .ok_or(BalloonError::DeviceNotActive)?
             .mem;
 
-        let idx = self.free_page_hinting_idx();
         let queue = &mut self.queues[idx];
         let host_cmd = self.hinting_state.host_cmd;
         let mut needs_interrupt = false;
@@ -621,13 +656,15 @@ impl Balloon {
     }
 
     pub(crate) fn process_free_page_reporting_queue(&mut self) -> Result<(), BalloonError> {
+        let Some(idx) = self.free_page_reporting_queue_idx() else {
+            return Ok(());
+        };
         let mem = &self
             .device_state
             .active_state()
             .ok_or(BalloonError::DeviceNotActive)?
             .mem;
 
-        let idx = self.free_page_reporting_idx();
         let queue = &mut self.queues[idx];
         let mut needs_interrupt = false;
 
@@ -678,13 +715,13 @@ impl Balloon {
             return Err(err);
         }
 
-        if self.free_page_hinting()
+        if self.free_page_hinting_negotiated()
             && let Err(BalloonError::InvalidAvailIdx(err)) = self.process_free_page_hinting_queue()
         {
             return Err(err);
         }
 
-        if self.free_page_reporting()
+        if self.free_page_reporting_negotiated()
             && let Err(BalloonError::InvalidAvailIdx(err)) =
                 self.process_free_page_reporting_queue()
         {
@@ -693,7 +730,7 @@ impl Balloon {
 
         // Under fuzzing, also process the stats queue since we can't use the timer-driven path.
         #[cfg(feature = "fuzzing")]
-        if self.stats_enabled() {
+        if self.stats_negotiated() {
             _ = self.process_stats_queue();
         }
 
@@ -701,12 +738,15 @@ impl Balloon {
     }
 
     fn trigger_stats_update(&mut self) -> Result<(), BalloonError> {
+        let Some(idx) = self.stats_queue_idx() else {
+            return Ok(());
+        };
         // The communication is driven by the device by using the buffer
         // and sending a used buffer notification
         if let Some(index) = self.stats_desc_index.take() {
-            self.queues[STATS_INDEX].add_used(index, 0)?;
-            self.queues[STATS_INDEX].advance_used_ring_idx();
-            self.signal_used_queue(STATS_INDEX)
+            self.queues[idx].add_used(index, 0)?;
+            self.queues[idx].advance_used_ring_idx();
+            self.signal_used_queue(idx)
         } else {
             error!("Failed to update balloon stats, missing descriptor.");
             Ok(())
@@ -731,36 +771,58 @@ impl Balloon {
         }
     }
 
+    /// Whether free page hinting is configured (offered) on this device.
     pub fn free_page_hinting(&self) -> bool {
         self.avail_features & (1u64 << VIRTIO_BALLOON_F_FREE_PAGE_HINTING) != 0
     }
 
-    pub fn free_page_hinting_idx(&self) -> usize {
-        let mut idx = BALLOON_MIN_NUM_QUEUES;
-
-        if self.stats_polling_interval_s > 0 {
-            idx += 1;
-        }
-
-        idx
-    }
-
+    /// Whether free page reporting is configured (offered) on this device.
     pub fn free_page_reporting(&self) -> bool {
         self.avail_features & (1u64 << VIRTIO_BALLOON_F_FREE_PAGE_REPORTING) != 0
     }
 
-    pub fn free_page_reporting_idx(&self) -> usize {
-        let mut idx = BALLOON_MIN_NUM_QUEUES;
+    /// Whether the driver negotiated `VIRTIO_BALLOON_F_STATS_VQ`.
+    pub(crate) fn stats_negotiated(&self) -> bool {
+        self.has_feature(u64::from(VIRTIO_BALLOON_F_STATS_VQ))
+    }
 
-        if self.stats_polling_interval_s > 0 {
-            idx += 1;
-        }
+    /// Whether the driver negotiated `VIRTIO_BALLOON_F_FREE_PAGE_HINTING`.
+    pub(crate) fn free_page_hinting_negotiated(&self) -> bool {
+        self.has_feature(u64::from(VIRTIO_BALLOON_F_FREE_PAGE_HINTING))
+    }
 
-        if self.free_page_hinting() {
-            idx += 1;
-        }
+    /// Whether the driver negotiated `VIRTIO_BALLOON_F_FREE_PAGE_REPORTING`.
+    pub(crate) fn free_page_reporting_negotiated(&self) -> bool {
+        self.has_feature(u64::from(VIRTIO_BALLOON_F_FREE_PAGE_REPORTING))
+    }
 
-        idx
+    /// Number of virtqueues negotiated by the driver (mandatory inflate/deflate
+    /// queues plus any negotiated optional queues).
+    pub(crate) fn num_negotiated_queues(&self) -> usize {
+        BALLOON_MIN_NUM_QUEUES
+            + usize::from(self.stats_negotiated())
+            + usize::from(self.free_page_hinting_negotiated())
+            + usize::from(self.free_page_reporting_negotiated())
+    }
+
+    /// Index of the statistics virtqueue, if negotiated by the driver.
+    pub(crate) fn stats_queue_idx(&self) -> Option<usize> {
+        self.stats_negotiated().then_some(STATS_INDEX)
+    }
+
+    /// Index of the free page hinting virtqueue, if negotiated by the driver.
+    pub(crate) fn free_page_hinting_queue_idx(&self) -> Option<usize> {
+        self.free_page_hinting_negotiated()
+            .then_some(BALLOON_MIN_NUM_QUEUES + usize::from(self.stats_negotiated()))
+    }
+
+    /// Index of the free page reporting virtqueue, if negotiated by the driver.
+    pub(crate) fn free_page_reporting_queue_idx(&self) -> Option<usize> {
+        self.free_page_reporting_negotiated().then_some(
+            BALLOON_MIN_NUM_QUEUES
+                + usize::from(self.stats_negotiated())
+                + usize::from(self.free_page_hinting_negotiated()),
+        )
     }
 
     /// Update the statistics polling interval.
@@ -775,7 +837,7 @@ impl Balloon {
 
         self.stats_polling_interval_s = interval_s;
 
-        if self.is_activated() {
+        if self.is_activated() && self.stats_negotiated() {
             self.trigger_stats_update()?;
             self.update_timer_state();
         }
@@ -819,11 +881,22 @@ impl Balloon {
         }
     }
 
-    /// Update the free page hinting cmd
-    pub fn update_free_page_hint_cmd(&mut self, cmd_id: u32) -> Result<(), BalloonError> {
+    fn check_hinting_active(&self) -> Result<(), BalloonError> {
+        if !self.free_page_hinting() {
+            return Err(BalloonError::HintingNotEnabled);
+        }
         if !self.is_activated() {
             return Err(BalloonError::DeviceNotActive);
         }
+        if !self.free_page_hinting_negotiated() {
+            return Err(BalloonError::HintingNotEnabled);
+        }
+        Ok(())
+    }
+
+    /// Update the free page hinting cmd
+    pub fn update_free_page_hint_cmd(&mut self, cmd_id: u32) -> Result<(), BalloonError> {
+        self.check_hinting_active()?;
 
         self.hinting_state.host_cmd = cmd_id;
         self.config_space.free_page_hint_cmd_id = cmd_id;
@@ -834,9 +907,7 @@ impl Balloon {
 
     /// Starts a hinting run by setting the cmd_id to a new value.
     pub(crate) fn start_hinting(&mut self, cmd: StartHintingCmd) -> Result<(), BalloonError> {
-        if !self.free_page_hinting() {
-            return Err(BalloonError::HintingNotEnabled);
-        }
+        self.check_hinting_active()?;
 
         let mut cmd_id = self.hinting_state.last_cmd_id.wrapping_add(1);
         // 0 and 1 are reserved and cannot be used to start a hinting run
@@ -852,7 +923,9 @@ impl Balloon {
     /// Return the status of the hinting including the last command we sent to the driver
     /// and the last cmd sent from the driver
     pub(crate) fn get_hinting_status(&self) -> Result<HintingStatus, BalloonError> {
-        if !self.free_page_hinting() {
+        if !self.free_page_hinting()
+            || (self.is_activated() && !self.free_page_hinting_negotiated())
+        {
             return Err(BalloonError::HintingNotEnabled);
         }
 
@@ -864,11 +937,9 @@ impl Balloon {
 
     /// Stops the hinting run allowing the guest to reclaim hinted pages
     pub(crate) fn stop_hinting(&mut self) -> Result<(), BalloonError> {
-        if !self.free_page_hinting() {
-            Err(BalloonError::HintingNotEnabled)
-        } else {
-            self.update_free_page_hint_cmd(FREE_PAGE_HINT_DONE)
-        }
+        self.check_hinting_active()?;
+
+        self.update_free_page_hint_cmd(FREE_PAGE_HINT_DONE)
     }
 
     /// Return the config of the balloon device.
@@ -882,6 +953,7 @@ impl Balloon {
         }
     }
 
+    /// Whether statistics polling is configured (offered) on this device.
     pub(crate) fn stats_enabled(&self) -> bool {
         self.stats_polling_interval_s > 0
     }
@@ -965,7 +1037,11 @@ impl VirtioDevice for Balloon {
     ) -> Result<(), ActivateError> {
         assert!(!self.is_activated());
 
-        for q in self.queues.iter_mut() {
+        // Only initialize the mandatory queues (inflate/deflate) and optional
+        // queues whose features were negotiated by the driver.
+        let num_queues = self.num_negotiated_queues();
+        debug_assert!(num_queues <= self.queues.len());
+        for q in &mut self.queues[..num_queues] {
             q.initialize(&mem)
                 .map_err(ActivateError::QueueMemoryError)?;
         }
@@ -977,7 +1053,13 @@ impl VirtioDevice for Balloon {
             return Err(ActivateError::EventFd);
         }
 
-        if self.stats_enabled() {
+        // Keep unnegotiated queue slots reset so snapshot persistence never
+        // tries to restore a queue that was not negotiated.
+        for q in &mut self.queues[num_queues..] {
+            q.reset();
+        }
+
+        if self.stats_negotiated() {
             self.update_timer_state();
         }
 
@@ -1012,9 +1094,23 @@ impl VirtioDevice for Balloon {
         }
     }
 
+    fn notify_queue_events(&mut self) {
+        info!("[{}] notifying queues", self.label());
+        for (i, eventfd) in self
+            .queue_evts
+            .iter()
+            .take(self.num_negotiated_queues())
+            .enumerate()
+        {
+            if let Err(err) = eventfd.write(1) {
+                error!("[{}] error notifying queue {}: {}", self.label(), i, err);
+            }
+        }
+    }
+
     fn kick(&mut self) {
         if self.is_activated() {
-            if self.free_page_hinting() {
+            if self.free_page_hinting_negotiated() {
                 info!("[{}] resetting free page hinting to DONE", self.label());
                 if let Err(err) = self.update_free_page_hint_cmd(FREE_PAGE_HINT_DONE) {
                     error!(
@@ -1030,7 +1126,10 @@ impl VirtioDevice for Balloon {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Mutex;
+
     use itertools::iproduct;
+    use vmm_sys_util::eventfd::EFD_NONBLOCK;
 
     use super::super::BALLOON_CONFIG_SPACE_SIZE;
     use super::*;
@@ -1040,12 +1139,15 @@ pub(crate) mod tests {
     use crate::devices::virtio::balloon::test_utils::{
         check_request_completion, invoke_handler_for_queue_event, set_request,
     };
-    use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+    use crate::devices::virtio::device_status;
+    use crate::devices::virtio::queue::{QueueError, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use crate::devices::virtio::test_utils::test::{
         VirtioTestDevice, VirtioTestHelper, create_virtio_mem,
     };
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
+    use crate::devices::virtio::transport::mmio::{IrqTrigger, MmioTransport};
     use crate::test_utils::single_region_mem;
+    use crate::vstate::bus::BusDevice;
     use crate::vstate::memory::GuestAddress;
 
     impl VirtioTestDevice for Balloon {
@@ -1276,12 +1378,17 @@ pub(crate) mod tests {
     #[test]
     fn test_free_page_hinting_config() {
         let mut balloon = Balloon::new(0, true, 0, true, false).unwrap();
+        let avail = balloon.avail_features();
+        balloon.set_acked_features(avail);
         let mem = default_mem();
         let interrupt = default_interrupt();
         let infq = VirtQueue::new(GuestAddress(0), &mem, 16);
         balloon.set_queue(INFLATE_INDEX, infq.create_queue());
         balloon.set_queue(DEFLATE_INDEX, infq.create_queue());
-        balloon.set_queue(balloon.free_page_hinting_idx(), infq.create_queue());
+        balloon.set_queue(
+            balloon.free_page_hinting_queue_idx().unwrap(),
+            infq.create_queue(),
+        );
         balloon.activate(mem.clone(), interrupt).unwrap();
 
         let expected_config_space: [u8; BALLOON_CONFIG_SPACE_SIZE] = [
@@ -1498,6 +1605,8 @@ pub(crate) mod tests {
     #[test]
     fn test_stats() {
         let mut balloon = Balloon::new(0, true, 1, false, false).unwrap();
+        let avail = balloon.avail_features();
+        balloon.set_acked_features(avail);
         let mem = default_mem();
         let interrupt = default_interrupt();
         let statsq = VirtQueue::new(GuestAddress(0), &mem, 16);
@@ -1591,8 +1700,10 @@ pub(crate) mod tests {
     #[test]
     fn test_process_reporting() {
         let mem = create_virtio_mem();
-        let mut th =
-            VirtioTestHelper::<Balloon>::new(&mem, Balloon::new(0, true, 0, false, true).unwrap());
+        let mut balloon = Balloon::new(0, true, 0, false, true).unwrap();
+        let avail = balloon.avail_features();
+        balloon.set_acked_features(avail);
+        let mut th = VirtioTestHelper::<Balloon>::new(&mem, balloon);
 
         th.activate_device(&mem);
 
@@ -1601,7 +1712,7 @@ pub(crate) mod tests {
         // This has to be u32 for the scatter gather
         #[allow(clippy::cast_possible_truncation)]
         let page_size_chain = page_size as u32;
-        let reporting_idx = th.device().free_page_reporting_idx();
+        let reporting_idx = th.device().free_page_reporting_queue_idx().unwrap();
 
         let safe_addr = align_up!(th.data_address(), page_size);
 
@@ -1646,14 +1757,14 @@ pub(crate) mod tests {
 
     impl<'a> HintingTestHelper<'a> {
         fn new(mem: &'a GuestMemoryMmap) -> Self {
-            let mut th = VirtioTestHelper::<Balloon>::new(
-                mem,
-                Balloon::new(0, true, 0, true, true).unwrap(),
-            );
+            let mut balloon = Balloon::new(0, true, 0, true, true).unwrap();
+            let avail = balloon.avail_features();
+            balloon.set_acked_features(avail);
+            let mut th = VirtioTestHelper::<Balloon>::new(mem, balloon);
             th.activate_device(mem);
 
             let page_size = host_page_size() as u64;
-            let hinting_idx = th.device().free_page_hinting_idx();
+            let hinting_idx = th.device().free_page_hinting_queue_idx().unwrap();
             let safe_addr = align_up!(th.data_address(), page_size);
 
             // Ack the config set on start
@@ -1885,6 +1996,8 @@ pub(crate) mod tests {
     #[test]
     fn test_process_balloon_queues() {
         let mut balloon = Balloon::new(0x10, true, 0, true, true).unwrap();
+        let avail = balloon.avail_features();
+        balloon.set_acked_features(avail);
         let mem = default_mem();
         let interrupt = default_interrupt();
         let infq = VirtQueue::new(GuestAddress(0), &mem, 16);
@@ -1894,8 +2007,14 @@ pub(crate) mod tests {
 
         balloon.set_queue(INFLATE_INDEX, infq.create_queue());
         balloon.set_queue(DEFLATE_INDEX, defq.create_queue());
-        balloon.set_queue(balloon.free_page_hinting_idx(), hintq.create_queue());
-        balloon.set_queue(balloon.free_page_reporting_idx(), reportq.create_queue());
+        balloon.set_queue(
+            balloon.free_page_hinting_queue_idx().unwrap(),
+            hintq.create_queue(),
+        );
+        balloon.set_queue(
+            balloon.free_page_reporting_queue_idx().unwrap(),
+            reportq.create_queue(),
+        );
 
         balloon.activate(mem, interrupt).unwrap();
         balloon.process_virtio_queues().unwrap();
@@ -1917,6 +2036,8 @@ pub(crate) mod tests {
         balloon.update_stats_polling_interval(0).unwrap();
 
         let mut balloon = Balloon::new(0, true, 1, false, false).unwrap();
+        let avail = balloon.avail_features();
+        balloon.set_acked_features(avail);
         let mem = default_mem();
         let q = VirtQueue::new(GuestAddress(0), &mem, 16);
         balloon.set_queue(INFLATE_INDEX, q.create_queue());
@@ -1935,6 +2056,8 @@ pub(crate) mod tests {
     #[test]
     fn test_update_stats_interval_after_reset() {
         let mut balloon = Balloon::new(0, true, 1, false, false).unwrap();
+        let avail = balloon.avail_features();
+        balloon.set_acked_features(avail);
         let mem = default_mem();
         let q = VirtQueue::new(GuestAddress(0), &mem, 16);
         balloon.set_queue(INFLATE_INDEX, q.create_queue());
@@ -1954,8 +2077,10 @@ pub(crate) mod tests {
         assert_eq!(balloon.stats_polling_interval_s(), 2);
         assert!(!balloon.stats_timer.is_armed());
 
-        // The guest re-programs the queues and activates the device again,
-        // which picks up the interval set while it was inactive.
+        // The guest re-negotiates features, re-programs the queues, and
+        // activates the device again, which picks up the interval set while
+        // it was inactive.
+        balloon.set_acked_features(avail);
         balloon.set_queue(INFLATE_INDEX, q.create_queue());
         balloon.set_queue(DEFLATE_INDEX, q.create_queue());
         balloon.set_queue(STATS_INDEX, q.create_queue());
@@ -2032,6 +2157,8 @@ pub(crate) mod tests {
 
         for tc in &cases {
             let mut balloon = Balloon::new(0, true, 1, false, false).unwrap();
+            let avail = balloon.avail_features();
+            balloon.set_acked_features(avail);
             let mem = default_mem();
             let statsq = VirtQueue::new(GuestAddress(0), &mem, 16);
             balloon.set_queue(INFLATE_INDEX, statsq.create_queue());
@@ -2073,5 +2200,331 @@ pub(crate) mod tests {
                 tc.stats_updated,
             );
         }
+    }
+
+    #[test]
+    fn test_activate_with_declined_optional_features() {
+        let combinations = iproduct!(
+            &[false, true], // stats
+            &[false, true], // hinting
+            &[false, true]  // reporting
+        );
+
+        for (&stats, &hinting, &reporting) in combinations {
+            let mem = default_mem();
+            let mut balloon = Balloon::new(0, true, 1, true, true).unwrap();
+            let mut acked = 1u64 << VIRTIO_F_VERSION_1;
+            if stats {
+                acked |= 1u64 << VIRTIO_BALLOON_F_STATS_VQ;
+            }
+            if hinting {
+                acked |= 1u64 << VIRTIO_BALLOON_F_FREE_PAGE_HINTING;
+            }
+            if reporting {
+                acked |= 1u64 << VIRTIO_BALLOON_F_FREE_PAGE_REPORTING;
+            }
+            balloon.set_acked_features(acked);
+
+            let expected_queues = BALLOON_MIN_NUM_QUEUES
+                + usize::from(stats)
+                + usize::from(hinting)
+                + usize::from(reporting);
+            assert_eq!(balloon.num_negotiated_queues(), expected_queues);
+            assert_eq!(balloon.stats_queue_idx(), stats.then_some(STATS_INDEX));
+            assert_eq!(
+                balloon.free_page_hinting_queue_idx(),
+                hinting.then_some(BALLOON_MIN_NUM_QUEUES + usize::from(stats))
+            );
+            assert_eq!(
+                balloon.free_page_reporting_queue_idx(),
+                reporting
+                    .then_some(BALLOON_MIN_NUM_QUEUES + usize::from(stats) + usize::from(hinting))
+            );
+
+            // Before activation, hinting start/stop must report DeviceNotActive
+            // without mutating last_cmd_id.
+            assert!(matches!(
+                balloon.start_hinting(Default::default()),
+                Err(BalloonError::DeviceNotActive)
+            ));
+            assert!(matches!(
+                balloon.stop_hinting(),
+                Err(BalloonError::DeviceNotActive)
+            ));
+            assert_eq!(balloon.hinting_state.last_cmd_id, 0);
+
+            // Leaving any negotiated queue unready must fail activation.
+            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+            for idx in 0..expected_queues - 1 {
+                balloon.set_queue(idx, vq.create_queue());
+            }
+            assert!(matches!(
+                balloon.activate(mem.clone(), default_interrupt()),
+                Err(ActivateError::QueueMemoryError(QueueError::NotReady))
+            ));
+
+            // Configure all negotiated queues; also leave a stray ready flag on
+            // an unnegotiated queue slot (if any) to verify activate() resets it.
+            balloon.set_queue(expected_queues - 1, vq.create_queue());
+            if expected_queues < balloon.queues.len() {
+                balloon.queues[expected_queues].config.ready = true;
+            }
+
+            balloon.activate(mem.clone(), default_interrupt()).unwrap();
+            assert!(balloon.is_activated());
+            assert_eq!(balloon.stats_timer.is_armed(), stats);
+            for q in &balloon.queues[expected_queues..] {
+                assert!(!q.config.ready);
+            }
+
+            // Host-configured config() must continue reporting offered options.
+            let cfg = balloon.config();
+            assert_eq!(cfg.stats_polling_interval_s, 1);
+            assert!(cfg.free_page_hinting);
+            assert!(cfg.free_page_reporting);
+
+            // Updating stats polling interval must not arm timer when stats
+            // were not negotiated, while latest_stats() remains readable with
+            // empty guest-reported fields.
+            balloon.update_stats_polling_interval(2).unwrap();
+            assert_eq!(balloon.stats_timer.is_armed(), stats);
+            assert!(balloon.latest_stats().unwrap().free_memory.is_none());
+
+            // Hinting APIs must honor negotiated feature state.
+            if hinting {
+                balloon.start_hinting(Default::default()).unwrap();
+                balloon.get_hinting_status().unwrap();
+                balloon.stop_hinting().unwrap();
+            } else {
+                assert!(matches!(
+                    balloon.start_hinting(Default::default()),
+                    Err(BalloonError::HintingNotEnabled)
+                ));
+                assert!(matches!(
+                    balloon.get_hinting_status(),
+                    Err(BalloonError::HintingNotEnabled)
+                ));
+                assert!(matches!(
+                    balloon.stop_hinting(),
+                    Err(BalloonError::HintingNotEnabled)
+                ));
+            }
+
+            // process_virtio_queues must only touch negotiated queues.
+            balloon.process_virtio_queues().unwrap();
+
+            // Replace queue_evts with non-blocking fds to inspect notify_queue_events
+            // and kick() precisely.
+            balloon.queue_evts = (0..balloon.queues.len())
+                .map(|_| EventFd::new(EFD_NONBLOCK).unwrap())
+                .collect();
+            balloon
+                .interrupt_trigger()
+                .ack_interrupt(VirtioInterruptType::Config);
+
+            balloon.kick();
+            assert_eq!(
+                balloon
+                    .interrupt_trigger()
+                    .has_pending_interrupt(VirtioInterruptType::Config),
+                hinting
+            );
+            for (idx, evt) in balloon.queue_evts.iter().enumerate() {
+                let notified = evt.read().is_ok();
+                assert_eq!(
+                    notified,
+                    idx < expected_queues,
+                    "queue {idx} notification mismatch for ({stats}, {hinting}, {reporting})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_dense_optional_queue_remapping() {
+        let page_size = host_page_size() as u64;
+        #[allow(clippy::cast_possible_truncation)]
+        let page_size_u32 = page_size as u32;
+        // Ensure enough guest memory for 5 virtqueues plus two host pages on both 4K and 64K hosts.
+        let mem = single_region_mem(
+            usize::try_from(align_up!(0x5000u64, page_size) + 2 * page_size).unwrap(),
+        );
+
+        // Case 1: offer {stats, hinting, reporting}, negotiate only {stats, reporting}.
+        // Reporting must map densely to queue 3 (not 4).
+        {
+            let mut balloon = Balloon::new(0, true, 1, true, true).unwrap();
+            let acked = (1u64 << VIRTIO_F_VERSION_1)
+                | (1u64 << VIRTIO_BALLOON_F_STATS_VQ)
+                | (1u64 << VIRTIO_BALLOON_F_FREE_PAGE_REPORTING);
+            balloon.set_acked_features(acked);
+            assert_eq!(balloon.free_page_reporting_queue_idx(), Some(3));
+
+            let mut th = VirtioTestHelper::<Balloon>::new(&mem, balloon);
+            th.activate_device(&mem);
+
+            let safe_addr = align_up!(th.data_address(), page_size);
+            th.add_scatter_gather(3, &[(0, safe_addr, page_size_u32, 0)]);
+            th.device().process_queue_event(3).unwrap();
+            assert_eq!(
+                th.device().metrics.free_page_report_freed.count(),
+                page_size
+            );
+        }
+
+        // Case 2: offer {stats, hinting, reporting}, negotiate only {hinting}.
+        // Hinting must map densely to queue 2 (not 3).
+        {
+            let mut balloon = Balloon::new(0, true, 1, true, true).unwrap();
+            let acked = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_BALLOON_F_FREE_PAGE_HINTING);
+            balloon.set_acked_features(acked);
+            assert_eq!(balloon.free_page_hinting_queue_idx(), Some(2));
+
+            let mut th = VirtioTestHelper::<Balloon>::new(&mem, balloon);
+            th.activate_device(&mem);
+            th.device().start_hinting(Default::default()).unwrap();
+            let host_cmd = th.device().get_hinting_status().unwrap().host_cmd;
+
+            let safe_addr = align_up!(th.data_address(), page_size);
+            mem.write_obj(host_cmd, GuestAddress::new(safe_addr))
+                .unwrap();
+            th.add_scatter_gather(
+                2,
+                &[
+                    (0, safe_addr, 4, VIRTQ_DESC_F_WRITE),
+                    (1, safe_addr + page_size, page_size_u32, VIRTQ_DESC_F_WRITE),
+                ],
+            );
+            th.device().process_queue_event(2).unwrap();
+            assert_eq!(th.device().metrics.free_page_hint_freed.count(), page_size);
+        }
+
+        // Case 3: offer {stats, hinting, reporting}, negotiate only {reporting}.
+        // Reporting must map densely to queue 2 (not 4).
+        {
+            let mut balloon = Balloon::new(0, true, 1, true, true).unwrap();
+            let acked =
+                (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_BALLOON_F_FREE_PAGE_REPORTING);
+            balloon.set_acked_features(acked);
+            assert_eq!(balloon.free_page_reporting_queue_idx(), Some(2));
+
+            let mut th = VirtioTestHelper::<Balloon>::new(&mem, balloon);
+            th.activate_device(&mem);
+
+            let safe_addr = align_up!(th.data_address(), page_size);
+            th.add_scatter_gather(2, &[(0, safe_addr, page_size_u32, 0)]);
+            th.device().process_queue_event(2).unwrap();
+            assert_eq!(
+                th.device().metrics.free_page_report_freed.count(),
+                page_size
+            );
+        }
+    }
+
+    #[test]
+    fn test_mmio_two_pass_feature_negotiation_declining_reporting() {
+        let write_u32 = |transport: &mut MmioTransport, offset: u64, val: u32| {
+            transport.write(0, offset, &val.to_le_bytes());
+        };
+        let read_u32 = |transport: &mut MmioTransport, offset: u64| -> u32 {
+            let mut buf = [0u8; 4];
+            transport.read(0, offset, &mut buf);
+            u32::from_le_bytes(buf)
+        };
+
+        let mem = default_mem();
+        let balloon = Arc::new(Mutex::new(Balloon::new(0, true, 1, true, true).unwrap()));
+        let irq_trigger = Arc::new(IrqTrigger::new());
+        let mut transport = MmioTransport::new(mem.clone(), irq_trigger, balloon.clone(), false);
+
+        // ACKNOWLEDGE | DRIVER
+        write_u32(&mut transport, 0x70, device_status::ACKNOWLEDGE);
+        write_u32(
+            &mut transport,
+            0x70,
+            device_status::ACKNOWLEDGE | device_status::DRIVER,
+        );
+
+        // Read offered feature pages 0 and 1.
+        write_u32(&mut transport, 0x14, 0);
+        let offered_lo = read_u32(&mut transport, 0x10);
+        write_u32(&mut transport, 0x14, 1);
+        let offered_hi = read_u32(&mut transport, 0x10);
+        assert_ne!(
+            offered_lo & (1u32 << VIRTIO_BALLOON_F_FREE_PAGE_REPORTING),
+            0
+        );
+
+        // Pass 1 (before drv->validate()): guest writes all offered features.
+        write_u32(&mut transport, 0x24, 0);
+        write_u32(&mut transport, 0x20, offered_lo);
+        write_u32(&mut transport, 0x24, 1);
+        write_u32(&mut transport, 0x20, offered_hi);
+
+        // Pass 2 (after virtballoon_validate() clears FREE_PAGE_REPORTING,
+        // e.g. under init_on_free=1): guest rewrites page 0 without reporting.
+        let narrowed_lo = offered_lo & !(1u32 << VIRTIO_BALLOON_F_FREE_PAGE_REPORTING);
+        write_u32(&mut transport, 0x24, 0);
+        write_u32(&mut transport, 0x20, narrowed_lo);
+        write_u32(&mut transport, 0x24, 1);
+        write_u32(&mut transport, 0x20, offered_hi);
+
+        // Set FEATURES_OK.
+        let features_ok =
+            device_status::ACKNOWLEDGE | device_status::DRIVER | device_status::FEATURES_OK;
+        write_u32(&mut transport, 0x70, features_ok);
+        assert_eq!(read_u32(&mut transport, 0x70), features_ok);
+
+        // Configure only the 4 negotiated queues (inflate, deflate, stats, hinting),
+        // leaving queue 4 unconfigured.
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        let q = vq.create_queue();
+        for qidx in 0..4u32 {
+            write_u32(&mut transport, 0x30, qidx);
+            write_u32(&mut transport, 0x38, u32::from(q.config.size));
+            write_u32(
+                &mut transport,
+                0x80,
+                u32::try_from(q.config.desc_table_address.0 & 0xFFFF_FFFF).unwrap(),
+            );
+            write_u32(
+                &mut transport,
+                0x84,
+                u32::try_from(q.config.desc_table_address.0 >> 32).unwrap(),
+            );
+            write_u32(
+                &mut transport,
+                0x90,
+                u32::try_from(q.config.avail_ring_address.0 & 0xFFFF_FFFF).unwrap(),
+            );
+            write_u32(
+                &mut transport,
+                0x94,
+                u32::try_from(q.config.avail_ring_address.0 >> 32).unwrap(),
+            );
+            write_u32(
+                &mut transport,
+                0xa0,
+                u32::try_from(q.config.used_ring_address.0 & 0xFFFF_FFFF).unwrap(),
+            );
+            write_u32(
+                &mut transport,
+                0xa4,
+                u32::try_from(q.config.used_ring_address.0 >> 32).unwrap(),
+            );
+            write_u32(&mut transport, 0x44, 1);
+        }
+
+        // Set DRIVER_OK -> activation must succeed without DEVICE_NEEDS_RESET.
+        let driver_ok = features_ok | device_status::DRIVER_OK;
+        write_u32(&mut transport, 0x70, driver_ok);
+        assert_eq!(read_u32(&mut transport, 0x70), driver_ok);
+
+        let dev = balloon.lock().unwrap();
+        assert!(dev.is_activated());
+        assert!(dev.stats_negotiated());
+        assert!(dev.free_page_hinting_negotiated());
+        assert!(!dev.free_page_reporting_negotiated());
+        assert_eq!(dev.num_negotiated_queues(), 4);
     }
 }
