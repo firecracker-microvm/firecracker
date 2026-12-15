@@ -288,9 +288,6 @@ def test_snapshot_create_latency(
 ):
     """Measure the latency of creating a Full snapshot"""
 
-    if secret_free and snapshot_type.needs_dirty_page_tracking:
-        pytest.skip("secret freedom and dirty pgae tracking are mutually exclusive")
-
     vm = uvm
     vm.memory_monitor = None
     vm.spawn()
