@@ -66,6 +66,14 @@ the patch that it names when that group is next refreshed:
   in `0046`.
 - `0003` tests that the kvmclock follows its page.
 
+`94-arm64-userfault-fix/` fixes `15-kvm-mem-userfault`. Fold the fix into the
+patch that it names when that group is next refreshed:
+
+- `0001` makes arm64 map only single pages at stage 2 while `KVM_MEM_USERFAULT`
+  is enabled, as `0053` says it does. It mapped a block wherever the host mapped
+  the memory with one, as it does THP and HugeTLB memory, and a vCPU then read
+  the rest of the block without an exit to userspace. It belongs in `0053`.
+
 `95-gmem-unbind-fix/` restores upstream commit ae431059e75d ("KVM: guest_memfd:
 Remove bindings on memslot deletion when gmem is dying"). `05-numa/0008` reverts
 it, as the guest_memfd NUMA series was written for a tree without it, and

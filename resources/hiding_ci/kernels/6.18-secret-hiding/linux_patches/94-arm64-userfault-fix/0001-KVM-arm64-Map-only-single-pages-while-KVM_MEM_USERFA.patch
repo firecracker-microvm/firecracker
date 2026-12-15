@@ -1,0 +1,50 @@
+From e25c77aac3c69016560246701cdd0dd4e47848d0 Mon Sep 17 00:00:00 2001
+From: Jack Thomson <jackabt@amazon.com>
+Date: Tue, 15 Dec 2026 14:55:35 +0000
+Subject: [PATCH 1/2] KVM: arm64: Map only single pages while KVM_MEM_USERFAULT
+ is enabled
+
+A vCPU has to exit to userspace for each page of a memslot whose bit is
+set in the userfault bitmap, so "KVM: arm64: Add support for
+KVM_MEM_USERFAULT" restricts the stage-2 mappings of such a memslot to
+PAGE_SIZE, "just like when dirty logging is enabled".  It only gives
+user_mem_abort() a PAGE_SIZE vma_shift, though, and leaves force_pte
+false, which dirty logging sets.  transparent_hugepage_adjust() then
+maps a block wherever the host maps the memory with a PMD, as it does
+for THP and HugeTLB memory.  Once userspace has resolved the userfault
+of one page of the block, the vCPU accesses the others without an exit.
+
+Set force_pte for a memslot with KVM_MEM_USERFAULT, as for one with
+dirty logging.  This also keeps the shadow stage-2 of a nested guest to
+pages.
+
+Signed-off-by: Jack Thomson <jackabt@amazon.com>
+---
+ arch/arm64/kvm/mmu.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index d459a1948..f38d3a402 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1618,7 +1618,7 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
+ 	gfn_t gfn;
+ 	kvm_pfn_t pfn;
+ 	bool logging_active = memslot_is_logging(memslot);
+-	bool force_pte = logging_active;
++	bool force_pte = logging_active || kvm_memslot_userfault(memslot);
+ 	long vma_pagesize, fault_granule;
+ 	enum kvm_pgtable_prot prot = KVM_PGTABLE_PROT_R;
+ 	struct kvm_pgtable *pgt;
+@@ -1651,7 +1651,7 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
+ 		return -EFAULT;
+ 	}
+ 
+-	if (force_pte || kvm_memslot_userfault(memslot))
++	if (force_pte)
+ 		vma_shift = PAGE_SHIFT;
+ 	else
+ 		vma_shift = get_vma_page_shift(vma);
+-- 
+2.53.0
+
