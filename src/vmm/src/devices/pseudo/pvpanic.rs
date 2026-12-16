@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::logger::{error, info};
+use crate::logger::{METRICS, StoreMetric, error, info};
 use crate::snapshot::Persist;
 use crate::vmm_config::pvpanic::PvPanicAction;
 use crate::vstate::bus::{BusDevice, BusWriteAction};
@@ -119,6 +119,10 @@ impl BusDevice for PvPanic {
                     "pvpanic: guest panicked and is handling the crash itself (event={:#x})",
                     data[0]
                 );
+                // Latch the metric directly here instead of adding a second eventfd:
+                // CRASH_LOADED does not pause the VM, and the latched value is emitted on
+                // periodic or explicit flushes and on VM exit via `Drop for Vmm`.
+                METRICS.vmm.guest_crash_loaded_count.store(1);
             }
             PvPanicEvent::Panicked | PvPanicEvent::CrashLoaded | PvPanicEvent::Ignore => {}
         }
@@ -191,16 +195,21 @@ mod tests {
             ));
             dev.panic_evt.read().unwrap_err();
         }
+        METRICS.vmm.guest_crash_loaded_count.store(0);
         assert!(!dev.crash_loaded_reported);
         assert!(matches!(
             dev.write(0, 0, &[PVPANIC_CRASH_LOADED]),
             BusWriteAction::Continue
         ));
         assert!(dev.crash_loaded_reported);
+        assert_eq!(METRICS.vmm.guest_crash_loaded_count.fetch(), 1);
+        METRICS.vmm.guest_crash_loaded_count.store(0);
+        // A repeated CRASH_LOADED write on the same device instance is ignored.
         assert!(matches!(
             dev.write(0, 0, &[PVPANIC_CRASH_LOADED]),
             BusWriteAction::Continue
         ));
+        assert_eq!(METRICS.vmm.guest_crash_loaded_count.fetch(), 0);
         dev.panic_evt.read().unwrap_err();
         assert!(matches!(
             dev.write(0, 0, &[PVPANIC_PANICKED]),
