@@ -20,6 +20,8 @@ use crate::utils::usize_to_u64;
 pub enum BusWriteAction {
     /// Continue guest execution.
     Continue,
+    /// Complete pending KVM I/O, then pause the current vCPU without an unsolicited response.
+    PauseVcpu,
 }
 
 /// Trait for devices that respond to reads or writes in an arbitrary address space.
