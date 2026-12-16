@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- [#6569](https://github.com/firecracker-microvm/firecracker/issues/6569): The
+  `--config-file` JSON now accepts a `serial` section matching the `PUT /serial`
+  request body, and rejects unknown top-level keys instead of silently ignoring
+  them.
 - [#6226](https://github.com/firecracker-microvm/firecracker/pull/6226),
   [#6227](https://github.com/firecracker-microvm/firecracker/pull/6227),
   [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228),
