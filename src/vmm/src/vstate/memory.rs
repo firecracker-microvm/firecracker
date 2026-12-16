@@ -83,6 +83,18 @@ pub enum MemoryError {
     SeekError(std::io::Error),
     /// Volatile memory error: {0}
     VolatileMemoryError(vm_memory::VolatileMemoryError),
+    /// Cannot open snapshot memory layer {0}: {1}
+    LayerOpen(usize, std::io::Error),
+    /// Snapshot memory layer {0} is smaller than guest memory
+    LayerSize(usize),
+    /// Snapshot memory layer {0} is on hugetlbfs, which cannot report its data extents
+    LayerHugetlbfs(usize),
+    /// Cannot find the data extents of snapshot memory layer {0}: {1}
+    LayerSeek(usize, std::io::Error),
+    /// Data extent at {1:#x} of snapshot memory layer {0} is not aligned to the host page size
+    LayerUnaligned(usize, u64),
+    /// Cannot map a data extent of snapshot memory layer {0}: {1}
+    LayerMmap(usize, std::io::Error),
 }
 
 impl From<vm_memory::VolatileMemoryError> for MemoryError {
@@ -1116,6 +1128,136 @@ pub fn snapshot_file(
     )
 }
 
+/// Maps the data extents of each layer in `layers` over guest memory restored from a snapshot
+/// memory file with [`snapshot_file`], so every guest page maps the newest layer holding it.
+///
+/// `layers` are listed oldest first. Each is a sparse memory file laid out like the one guest
+/// memory was restored from, as a diff snapshot memory file is: a data extent at file offset `o`
+/// replaces the guest memory mapped from offset `o` of the file below, with the same
+/// `MAP_PRIVATE` copy-on-write semantics. Data extents are found with `SEEK_DATA`/`SEEK_HOLE`, so
+/// a layer must keep its holes. The kernel then serves each page from the page cache of the file
+/// holding it, shared by every microVM restored from the same layers.
+///
+/// The new mappings get the `huge_pages` madvise flags, as [`snapshot_file`] gives the mapping
+/// they replace.
+///
+/// Returns the number of extents mapped. Each one splits the guest memory mapping, so it counts
+/// against `vm.max_map_count`.
+pub fn map_snapshot_file_layers(
+    regions: &[GuestRegionMmap],
+    layers: &[std::path::PathBuf],
+    huge_pages: HugePageConfig,
+) -> Result<usize, MemoryError> {
+    let page_size = host_page_size() as u64;
+    let mut mapped = 0;
+    for (index, path) in layers.iter().enumerate() {
+        let layer = File::open(path).map_err(|err| MemoryError::LayerOpen(index, err))?;
+        if is_hugetlbfs(&layer).map_err(|err| MemoryError::LayerOpen(index, err))? {
+            return Err(MemoryError::LayerHugetlbfs(index));
+        }
+        let layer_size = layer
+            .metadata()
+            .map_err(|err| MemoryError::LayerOpen(index, err))?
+            .len();
+        for region in regions {
+            let Some(file_offset) = region.file_offset() else {
+                continue;
+            };
+            let start = file_offset.start();
+            let end = start + region.len();
+            if end > layer_size {
+                return Err(MemoryError::LayerSize(index));
+            }
+            let extents = data_extents(&layer, start, end)
+                .map_err(|err| MemoryError::LayerSeek(index, err))?;
+            for (data, hole) in extents {
+                if data % page_size != 0 || (hole % page_size != 0 && hole != end) {
+                    return Err(MemoryError::LayerUnaligned(index, data));
+                }
+                // SAFETY: `[data, hole)` lies within the region's file range, so the target lies
+                // within the region's mapping, which this replaces in place with the same
+                // protection and private copy-on-write semantics.
+                let ret = unsafe {
+                    libc::mmap(
+                        region.as_ptr().add(u64_to_usize(data - start)).cast(),
+                        u64_to_usize(hole - data),
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                        layer.as_raw_fd(),
+                        data.cast_signed(),
+                    )
+                };
+                if ret == libc::MAP_FAILED {
+                    return Err(MemoryError::LayerMmap(index, io::Error::last_os_error()));
+                }
+                mapped += 1;
+            }
+        }
+    }
+    if mapped > 0 {
+        for region in regions {
+            // SAFETY: The region's mapping is live, and madvise only changes its paging hints.
+            let ret = unsafe {
+                libc::madvise(
+                    region.as_ptr().cast(),
+                    region.size(),
+                    huge_pages.madvise_flags(),
+                )
+            };
+            if ret != 0 {
+                return Err(MemoryError::Madvise(io::Error::last_os_error()));
+            }
+        }
+    }
+    Ok(mapped)
+}
+
+/// Returns the `[data, hole)` extents of `file` that start within `[start, end)`, clipped to `end`.
+fn data_extents(file: &File, start: u64, end: u64) -> io::Result<Vec<(u64, u64)>> {
+    let fd = file.as_raw_fd();
+    let mut extents = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        // SAFETY: lseek on an open descriptor has no other preconditions.
+        let data = unsafe { libc::lseek(fd, pos.cast_signed(), libc::SEEK_DATA) };
+        if data < 0 {
+            let err = io::Error::last_os_error();
+            // ENXIO: no data at or after `pos`.
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            }
+            return Err(err);
+        }
+        let data = data.cast_unsigned();
+        if data >= end {
+            break;
+        }
+        // SAFETY: As above.
+        let hole = unsafe { libc::lseek(fd, data.cast_signed(), libc::SEEK_HOLE) };
+        if hole < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let hole = hole.cast_unsigned().min(end);
+        extents.push((data, hole));
+        pos = hole;
+    }
+    Ok(extents)
+}
+
+/// Whether `file` is on hugetlbfs, whose files report no holes.
+fn is_hugetlbfs(file: &File) -> io::Result<bool> {
+    const HUGETLBFS_MAGIC: u64 = 0x9584_58f6;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `stat` is valid for writes of a `statfs`, and the descriptor is open.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstatfs` succeeded, so it initialized `stat`.
+    // `f_type` is signed on glibc and unsigned on musl; the magic is its low 32 bits.
+    let f_type = i128::from(unsafe { stat.assume_init() }.f_type);
+    Ok(f_type & 0xffff_ffff == i128::from(HUGETLBFS_MAGIC))
+}
+
 /// Marks as dirty the `len` bytes of guest memory mapped at host address `ptr`.
 ///
 /// `[ptr, ptr + len)` must lie within a single region of `mem`, as ranges resolved with
@@ -1541,6 +1683,148 @@ mod tests {
         ];
         let guest_regions = snapshot_file(file, &regions, false, HugePageConfig::None).unwrap();
         assert_eq!(guest_regions.len(), 3);
+    }
+
+    #[test]
+    fn test_map_snapshot_file_layers() {
+        let page_size = host_page_size();
+        let pages = 8;
+        // tmpfs reports data extents exactly; other filesystems may round them up.
+        let dir = if std::path::Path::new("/dev/shm").is_dir() {
+            "/dev/shm"
+        } else {
+            "/tmp"
+        };
+        let make = |name: &str| {
+            let path = std::path::PathBuf::from(format!(
+                "{dir}/fc-layer-test-{}-{name}",
+                std::process::id()
+            ));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            file.set_len((pages * page_size) as u64).unwrap();
+            (path, file)
+        };
+        let (bottom_path, mut bottom) = make("bottom");
+        bottom.write_all(&vec![1u8; pages * page_size]).unwrap();
+        bottom.rewind().unwrap();
+        // Two layers over the bottom file: the newest one wins where both hold a page.
+        let (diff1_path, diff1) = make("diff1");
+        diff1
+            .write_all_at(&vec![2u8; 2 * page_size], (2 * page_size) as u64)
+            .unwrap();
+        let (diff2_path, diff2) = make("diff2");
+        diff2
+            .write_all_at(&vec![3u8; page_size], (3 * page_size) as u64)
+            .unwrap();
+        diff2
+            .write_all_at(&vec![3u8; page_size], (6 * page_size) as u64)
+            .unwrap();
+
+        // Two regions, so the second one maps layers from a non-zero file offset.
+        let regions = [
+            (GuestAddress(0), 4 * page_size),
+            (GuestAddress(0x100_0000), 4 * page_size),
+        ];
+        let guest = snapshot_file(bottom, &regions, false, HugePageConfig::None).unwrap();
+        let mapped = map_snapshot_file_layers(
+            &guest,
+            &[diff1_path.clone(), diff2_path.clone()],
+            HugePageConfig::None,
+        )
+        .unwrap();
+        assert_eq!(mapped, 3);
+
+        let byte = |region: usize, page: usize| {
+            let mut b = [0u8; 1];
+            guest[region]
+                .read_slice(&mut b, MemoryRegionAddress((page * page_size) as u64))
+                .unwrap();
+            b[0]
+        };
+        let seen: Vec<u8> = (0..pages).map(|p| byte(p / 4, p % 4)).collect();
+        assert_eq!(seen, vec![1, 1, 2, 3, 1, 1, 3, 1]);
+
+        // Guest writes stay private: the layer files are unchanged.
+        guest[0]
+            .write_slice(&[9], MemoryRegionAddress((2 * page_size) as u64))
+            .unwrap();
+        let mut b = [0u8; 1];
+        diff1.read_exact_at(&mut b, (2 * page_size) as u64).unwrap();
+        assert_eq!(b[0], 2);
+
+        // A layer smaller than guest memory is rejected.
+        let (short_path, short) = make("short");
+        short.set_len(page_size as u64).unwrap();
+        assert!(matches!(
+            map_snapshot_file_layers(
+                &guest,
+                &[diff1_path.clone(), short_path.clone()],
+                HugePageConfig::None
+            ),
+            Err(MemoryError::LayerSize(1))
+        ));
+
+        // With transparent huge pages, the layer's mapping keeps the hint the base mapping has.
+        let (thp_path, thp) = make("thp");
+        thp.write_all_at(&vec![4u8; page_size], 0).unwrap();
+        let (thp_bottom_path, thp_bottom) = make("thp-bottom");
+        let thp_guest = snapshot_file(
+            thp_bottom,
+            &regions[..1],
+            false,
+            HugePageConfig::Transparent,
+        )
+        .unwrap();
+        map_snapshot_file_layers(
+            &thp_guest,
+            std::slice::from_ref(&thp_path),
+            HugePageConfig::Transparent,
+        )
+        .unwrap();
+        assert!(vma_flags(thp_guest[0].as_ptr() as usize).contains(&"hg".to_string()));
+
+        for path in [
+            bottom_path,
+            diff1_path,
+            diff2_path,
+            short_path,
+            thp_path,
+            thp_bottom_path,
+        ] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// The `VmFlags` of the mapping containing `addr`, from `/proc/self/smaps`.
+    fn vma_flags(addr: usize) -> Vec<String> {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut in_vma = false;
+        for line in smaps.lines() {
+            if let Some(flags) = line.strip_prefix("VmFlags:") {
+                if in_vma {
+                    return flags.split_whitespace().map(str::to_string).collect();
+                }
+                continue;
+            }
+            // Each mapping starts with a line like `7f0000000000-7f0000200000 rw-p ...`.
+            let range = line.split(' ').next().unwrap_or_default();
+            let bounds = range.split_once('-').and_then(|(start, end)| {
+                Some((
+                    usize::from_str_radix(start, 16).ok()?,
+                    usize::from_str_radix(end, 16).ok()?,
+                ))
+            });
+            if let Some((start, end)) = bounds {
+                in_vma = (start..end).contains(&addr);
+            }
+        }
+        panic!("no mapping contains {addr:#x}");
     }
 
     #[test]
