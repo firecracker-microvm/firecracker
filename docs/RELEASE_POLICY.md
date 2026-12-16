@@ -90,6 +90,7 @@ months have passed since release time.
 
 | Release | Release Date | Latest Patch | Min. end of support | Official end of Support         |
 | ------: | -----------: | -----------: | ------------------: | :------------------------------ |
+|   v1.19 |   2026-12-16 |      v1.19.0 |          2027-06-16 | Supported                       |
 |   v1.18 |   2026-11-09 |      v1.18.0 |          2027-05-09 | Supported                       |
 |   v1.17 |   2026-09-10 |      v1.17.0 |          2027-03-10 | Supported                       |
 |   v1.16 |   2026-06-03 |      v1.16.2 |          2026-12-03 | 2026-12-03 (end of 6mo support) |
