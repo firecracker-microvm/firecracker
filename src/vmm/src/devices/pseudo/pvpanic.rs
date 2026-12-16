@@ -5,9 +5,11 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::logger::{error, info};
+use crate::snapshot::Persist;
 use crate::vmm_config::pvpanic::PvPanicAction;
 use crate::vstate::bus::{BusDevice, BusWriteAction};
 
@@ -38,6 +40,19 @@ impl PvPanicEvent {
             Self::Ignore
         }
     }
+}
+
+/// Serializable pvpanic state.
+///
+/// The notification eventfd is recreated on restore, while `panic_action` and
+/// `panicked` are preserved across save and restore.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
+pub struct PvPanicState {
+    /// Action to request when the guest reports a panic.
+    pub panic_action: PvPanicAction,
+    /// Whether the guest had already reported a panic when saved.
+    pub panicked: bool,
 }
 
 /// QEMU-compatible pvpanic device with a single byte register at offset zero.
@@ -108,6 +123,30 @@ impl BusDevice for PvPanic {
             PvPanicEvent::Panicked | PvPanicEvent::CrashLoaded | PvPanicEvent::Ignore => {}
         }
         BusWriteAction::Continue
+    }
+}
+
+impl Persist<'_> for PvPanic {
+    type State = PvPanicState;
+    type ConstructorArgs = ();
+    type Error = std::io::Error;
+
+    fn save(&self) -> Self::State {
+        PvPanicState {
+            panic_action: self.panic_action,
+            panicked: self.panic_reported,
+        }
+    }
+
+    fn restore(_: Self::ConstructorArgs, state: &Self::State) -> Result<Self, Self::Error> {
+        let panic_evt = Arc::new(EventFd::new(libc::EFD_NONBLOCK)?);
+        Ok(Self {
+            panic_evt,
+            panic_action: state.panic_action,
+            panic_reported: state.panicked,
+            // Per-process log/metric deduplication only; not persisted in snapshots.
+            crash_loaded_reported: false,
+        })
     }
 }
 
@@ -218,5 +257,46 @@ mod tests {
             BusWriteAction::PauseVcpu
         ));
         assert_eq!(dev.panic_evt.read().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_device_save_restore() {
+        let mut dev = device(PvPanicAction::Pause);
+        let healthy_state = dev.save();
+        assert_eq!(
+            healthy_state,
+            PvPanicState {
+                panic_action: PvPanicAction::Pause,
+                panicked: false,
+            }
+        );
+
+        // Restoring a healthy snapshot keeps the device armed.
+        let mut restored_healthy = PvPanic::restore((), &healthy_state).unwrap();
+        assert_eq!(restored_healthy.save(), healthy_state);
+        assert!(matches!(
+            restored_healthy.write(0, 0, &[PVPANIC_PANICKED]),
+            BusWriteAction::PauseVcpu
+        ));
+        assert_eq!(restored_healthy.panic_evt.read().unwrap(), 1);
+        assert!(restored_healthy.save().panicked);
+
+        // Restoring a panicked snapshot preserves `panicked` and does not rearm reporting.
+        let _ = dev.write(0, 0, &[PVPANIC_PANICKED]);
+        let panicked_state = dev.save();
+        assert_eq!(
+            panicked_state,
+            PvPanicState {
+                panic_action: PvPanicAction::Pause,
+                panicked: true,
+            }
+        );
+        let mut restored_panicked = PvPanic::restore((), &panicked_state).unwrap();
+        assert_eq!(restored_panicked.save(), panicked_state);
+        assert!(matches!(
+            restored_panicked.write(0, 0, &[PVPANIC_PANICKED]),
+            BusWriteAction::Continue
+        ));
+        restored_panicked.panic_evt.read().unwrap_err();
     }
 }

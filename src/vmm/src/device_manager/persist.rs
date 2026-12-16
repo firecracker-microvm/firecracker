@@ -17,6 +17,7 @@ use crate::devices::acpi::vmclock::{VmClock, VmClockState};
 use crate::devices::acpi::vmgenid::{VMGenIDState, VmGenId};
 #[cfg(target_arch = "aarch64")]
 use crate::devices::legacy::{PL061Device, PL061State, RTCDevice};
+use crate::devices::pseudo::{PvPanic, PvPanicState};
 use crate::devices::virtio::balloon::Balloon;
 use crate::devices::virtio::balloon::persist::{BalloonConstructorArgs, BalloonState};
 use crate::devices::virtio::block::device::Block;
@@ -203,7 +204,10 @@ pub struct ACPIDeviceManagerState {
 
 /// Holds the states of the non-virtio (platform) devices connected over the MMIO transport.
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct MMIOPlatformDevicesState {
+    /// State of the pvpanic device, if enabled.
+    pub pvpanic: Option<PvPanicState>,
     #[cfg(target_arch = "aarch64")]
     /// State of the serial device in MMIO space.
     pub serial: Option<MMIODeviceInfo>,
@@ -255,6 +259,10 @@ impl<'a> Persist<'a> for MMIOPlatformDevices {
 
     fn save(&self) -> Self::State {
         MMIOPlatformDevicesState {
+            pvpanic: self
+                .pvpanic
+                .as_ref()
+                .map(|device| device.inner.lock().expect("Poisoned lock").save()),
             #[cfg(target_arch = "aarch64")]
             serial: self.serial.as_ref().map(|device| device.resources),
             #[cfg(target_arch = "aarch64")]
@@ -269,13 +277,18 @@ impl<'a> Persist<'a> for MMIOPlatformDevices {
         }
     }
 
-    #[allow(unused_variables)]
-    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
     fn restore(
         constructor_args: Self::ConstructorArgs,
         state: &Self::State,
     ) -> Result<Self, Self::Error> {
         let mut platform_devices = MMIOPlatformDevices::new();
+
+        if let Some(pvpanic_state) = &state.pvpanic {
+            let pvpanic =
+                PvPanic::restore((), pvpanic_state).map_err(MmioError::CreatePvPanicEvent)?;
+            platform_devices
+                .register_mmio_pvpanic(&constructor_args.vm.common.mmio_bus, pvpanic)?;
+        }
 
         #[cfg(target_arch = "aarch64")]
         {
@@ -702,6 +715,7 @@ mod tests {
     use crate::device_manager;
     #[cfg(target_arch = "aarch64")]
     use crate::device_manager::tests::default_device_manager;
+    use crate::devices::pseudo::pvpanic::PVPANIC_PANICKED;
     use crate::devices::virtio::block::CacheType;
     use crate::resources::VmmConfig;
     #[cfg(target_arch = "aarch64")]
@@ -711,7 +725,9 @@ mod tests {
     use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
     use crate::vmm_config::net::NetworkInterfaceConfig;
     use crate::vmm_config::pmem::PmemConfig;
+    use crate::vmm_config::pvpanic::PvPanicAction;
     use crate::vmm_config::vsock::VsockDeviceConfig;
+    use crate::vstate::bus::BusWriteAction;
     #[cfg(target_arch = "aarch64")]
     use crate::{EventManager, Kvm};
 
@@ -949,6 +965,11 @@ mod tests {
                 memory_hotplug_config,
             );
 
+            let vm = vmm.vm.as_kvm().unwrap();
+            vmm.device_manager
+                .attach_pvpanic_device(vm, PvPanicAction::Pause)
+                .unwrap();
+
             let device_state = vmm.device_manager.save();
             serialized_data = bitcode::serialize(&device_state).unwrap();
         }
@@ -979,6 +1000,43 @@ mod tests {
             pmem_devices,
         };
         let _restored_dev_manager = MMIOVirtioDevices::restore(restore_args, mmio_state).unwrap();
+        let allocator_before = bitcode::serialize(&kvm_vm.resource_allocator().save()).unwrap();
+        let restored_platform = MMIOPlatformDevices::restore(
+            MMIOPlatformDevicesConstructorArgs {
+                vm: &kvm_vm,
+                event_manager: &mut event_manager,
+                vm_resources,
+                serial_state: device_manager_state.serial_state.as_ref(),
+            },
+            &device_manager_state.mmio_platform_state,
+        )
+        .unwrap();
+        assert_eq!(
+            restored_platform.save(),
+            device_manager_state.mmio_platform_state
+        );
+        assert_eq!(
+            bitcode::serialize(&kvm_vm.resource_allocator().save()).unwrap(),
+            allocator_before
+        );
+        let pvpanic = restored_platform.pvpanic.as_ref().unwrap();
+        assert_eq!(pvpanic.resources.addr, crate::arch::PVPANIC_MEM_START);
+        assert_eq!(pvpanic.resources.len, MMIO_LEN);
+        assert_eq!(pvpanic.resources.gsi, None);
+        assert!(Arc::ptr_eq(
+            &pvpanic.panic_evt,
+            pvpanic.inner.lock().unwrap().panic_evt()
+        ));
+        assert!(matches!(
+            kvm_vm
+                .common
+                .mmio_bus
+                .write(pvpanic.resources.addr, &[PVPANIC_PANICKED])
+                .unwrap(),
+            BusWriteAction::PauseVcpu
+        ));
+        assert_eq!(pvpanic.panic_evt.read().unwrap(), 1);
+        assert!(restored_platform.save().pvpanic.unwrap().panicked);
 
         let expected_vm_resources = format!(
             r#"{{
