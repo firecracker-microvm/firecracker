@@ -735,7 +735,7 @@ pub(crate) mod tests {
     use crate::seccomp::get_empty_filters;
     use crate::utils::mib_to_bytes;
     use crate::utils::signal::validate_signal_num;
-    use crate::vstate::bus::BusDevice;
+    use crate::vstate::bus::{BusDevice, BusWriteAction};
     use crate::vstate::memory::{GuestAddress, GuestMemoryMmap};
     use crate::vstate::vcpu::VcpuError as EmulationError;
     use crate::vstate::vm::tests::setup_vm_with_memory;
@@ -745,8 +745,8 @@ pub(crate) mod tests {
     impl BusDevice for DummyDevice {
         fn read(&mut self, _base: u64, _offset: u64, _data: &mut [u8]) {}
 
-        fn write(&mut self, _base: u64, _offset: u64, _data: &[u8]) -> Option<Arc<Barrier>> {
-            None
+        fn write(&mut self, _base: u64, _offset: u64, _data: &[u8]) -> BusWriteAction {
+            BusWriteAction::Continue
         }
     }
 
