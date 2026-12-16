@@ -16,15 +16,19 @@ on safety and security. Thanks go to:
 
 Contributors to the Firecracker repository:
 
+- 14sea <wanhuaning@gmail.com>
 - Aaqa Ishtyaq <aaqaishtyaq@gmail.com>
+- Aaron Ang <aaron.angyd@gmail.com>
 - Aaron Hill <aa1ronham@gmail.com>
+- Aaron Lo <aaronlo0929@gmail.com>
 - Aaron O'Mullan <aaron.omullan@gmail.com>
 - Abhijeet Kasurde <akasurde@redhat.com>
-- acatangiu <adrian@parity.io>
 - acsmyth <54330152+acsmyth@users.noreply.github.com>
 - Adam Jensen <adam@acj.sh>
 - Adam Leskis <leskis@gmail.com>
-- Adrian Catangiu <acatan@amazon.com>
+- Adnan Khan <adnanek@amazon.com>
+- Adrian Catangiu <adrian@parity.io>
+- aerosouund <aerosound161@gmail.com>
 - Ahmed Abouzied <ahmedaabouzied44@gmail.com>
 - Akhil Mohan <akhilerm@gmail.com>
 - Alakesh <alakeshh@amazon.com>
@@ -37,6 +41,7 @@ Contributors to the Firecracker repository:
 - Alexandru Cihodaru <cihodar@amazon.com>
 - Alexandru-Cezar Sardan <alsardan@amazon.com>
 - Alin Dima <alindima@amazon.com>
+- Anastassios Nanos <ananos@nubificus.co.uk>
 - Anatoli Babenia <anatoli@rainforce.org>
 - Andrea Manzini <andrea.manzini@suse.com>
 - Andreea Florescu <fandree@amazon.com>
@@ -56,7 +61,7 @@ Contributors to the Firecracker repository:
 - Aussie Schnore <aussiev123@yahoo.com>
 - Austin Vazquez <macedonv@amazon.com>
 - Ayato Tokubi <tokubi.ayato@gmail.com>
-- Babis Chalios <bchalios@amazon.es>
+- Babis Chalios <mail@bchalios.io>
 - Bartosz Zbytniewski <bartosz.zbytniewski.dev@gmail.com>
 - Begley Brothers Inc <begleybrothers@gmail.com>
 - Ben Holmes <bencwholmes@gmail.com>
@@ -67,11 +72,15 @@ Contributors to the Firecracker repository:
 - Bogdan Ionita <bci@amazon.com>
 - Brandon Duffany <brandon@buildbuddy.io>
 - Brandon Pike <bpike@amazon.com>
+- Branislav Brzak <branislav.brzak@stealthium.io>
 - Caleb Albers <7110138+CalebAlbers@users.noreply.github.com>
+- Calvin Tjoaquinn <calvintjoa23@gmail.com>
 - Cam Mannett <camden.mannett@protonmail.ch>
 - Carlos López <carlos.lopez@suse.com>
+- Changeun Park <g3un@protonmail.ch>
 - chaos matrix <mythsphoenix@outlook.com>
 - Char1ee <xingjianli59@gmail.com>
+- Chengyu Zhu <hudsonzhu@tencent.com>
 - Chinmay Kousik <chinmaykousik1@gmail.com>
 - Chris Christensen <christianchristensen@gmail.com>
 - Christian González <cgonzalez@opennebula.io>
@@ -87,6 +96,7 @@ Contributors to the Firecracker repository:
 - Damien Stanton <damien.stanton@gmail.com>
 - Dan Horobeanu <dhr@amazon.com>
 - Dan Lemmond <d.j.lemmond@gmail.com>
+- Daniel Alejandro Dominguez Diaz <danielfromarg@gmail.com>
 - David Michael <fedora.dm0@gmail.com>
 - David Nguyen <nguydavi@amazon.com>
 - David Son <davbson@amazon.com>
@@ -97,6 +107,8 @@ Contributors to the Firecracker repository:
 - Derek Manwaring <derekmn@amazon.com>
 - Diana Popa <dpopa@amazon.com>
 - Dmitrii <dmitrii.ustiugov@epfl.ch>
+- DontPanicO <dontpanic.call0@gmail.com>
+- Dov Alperin <git@dov.dev>
 - Echo-Head-Wall <101990236+Echo-Head-Wall@users.noreply.github.com>
 - Eddie Cazares <Ecazares15@utexas.edu>
 - Eduard Kyvenko <eduard.kyvenko@gmail.com>
@@ -110,9 +122,11 @@ Contributors to the Firecracker repository:
 - Gabriel Ionescu <gbi@amazon.com>
 - Gabriel Kopper <41166074+gckopper@users.noreply.github.com>
 - Garrett Squire <garrettsquire@gmail.com>
+- Gaspard TORTERAT--SLANDA <gaspard.torterat-slanda@epita.fr>
 - George Pisaltu <gpl@amazon.com>
 - George Siton <geosit@amazon.com>
 - german gomez <germangb42@gmail.com>
+- Gianmaria Rovelli <grovelli@amazon.com>
 - Gilad Naaman <gilad@naaman.io>
 - Greg Dunn <gregdunn@amazon.com>
 - Gregory Brzeski <gregory@brzeski.pl>
@@ -125,10 +139,13 @@ Contributors to the Firecracker repository:
 - Henri Yandell <hyandell@users.noreply.github.com>
 - Hermes <hermes.espinola@gmail.com>
 - Himanshu Neema <himanshun.iitkgp@gmail.com>
+- Hongyi Shen <wilbeibi@gmail.com>
 - HQ01 <qh384@nyu.edu>
 - huang-jl <1046678590@qq.com>
 - Iggy Jackson <iggy@theiggy.com>
 - ihciah <ihciah@gmail.com>
+- Ilias Stamatis <ilstam@amazon.com>
+- immanuwell <pchpr.00@list.ru>
 - Ioana Chirca <chioana@amazon.com>
 - Ishwor Gurung <me@ishworgurung.com>
 - Iulian Barbu <iul@amazon.com>
@@ -138,38 +155,42 @@ Contributors to the Firecracker repository:
 - James Curtis <jxcurtis@amazon.co.uk>
 - James Turnbull <james@lovedthanlost.net>
 - Javier Romero <xavinux@gmail.com>
+- Jay Chung <jaehoc@amazon.com>
 - Jeff Widman <jeff@jeffwidman.com>
 - Jerome Gravel-Niquet <jeromegn@gmail.com>
 - Jing Yang <k.jingyang@gmail.com>
+- jiyao.gao <gao.jiyao@linux.alibaba.com>
 - joaoleal <devjoaoleal1006@gmail.com>
 - Joel Winarske <joel.winarske@linux.com>
+- Jonas Savulionis <jonas@esnet.lt>
 - jonas serrano <jonas.corp@gmail.com>
 - Jonathan Browne <12983479+JBYoshi@users.noreply.github.com>
 - Jonathan Woollett-Light <jcawl@amazon.co.uk>
-- Josh Abraham <sinisterpatrician@gmail.com>
 - Josh McConnell <jmcconnell26@qub.ac.uk>
 - Joshua Abraham <sinisterpatrician@gmail.com>
 - Julian Stecklina <js@alien8.de>
+- Junren Chen <jrchen@amazon.com>
 - Justus Adam <justbldr@amazon.com>
 - Ján Mochňak <mochja@users.noreply.github.com>
 - kanpov <karpovanton729@gmail.com>
 - karthik nedunchezhiyan <karthik.n@zohocorp.com>
 - KarthikVelayutham <karthik.velayutham@gmail.com>
 - Kazuyoshi Kato <katokazu@amazon.com>
-- keyangxie <keyang.xie@gmail.com>
+- Kevin Wang <kevmo314@gmail.com>
 - Kornel <kornel@cloudflare.com>
 - Krishna Kumar T <krishna.thokala2010@gmail.com>
 - krk <keremkat@gmail.com>
-- kumargu <kumargu@amazon.com>
+- KutluhanETH <kutluhaneth46@users.noreply.github.com>
 - Laura Loghin <lauralg@amazon.com>
 - lifupan <lifupan@gmail.com>
+- Lisa Goh <lisa.shannon.goh@gmail.com>
 - Liu Jiang <gerry@linux.alibaba.com>
 - Liviu Berciu <lberciu@amazon.com>
 - Lloyd <lloydmeta@gmail.com>
-- lloydmeta <lloydmeta@gmail.com>
 - longxiangqiao <longxiangqiao@qq.com>
 - Lorenzo Fontana <fontanalorenz@gmail.com>
 - LOU Xun <aquarhead@ela.build>
+- lucas gelfond <lucasgelfond@gmail.com>
 - Lucas Zanela <me@lucaszanella.com>
 - Lukas Schwerdtfeger <lukas.schwerdtfeger@gmail.com>
 - Luminita Voicu <lumivo@amazon.com>
@@ -178,6 +199,7 @@ Contributors to the Firecracker repository:
 - Manohar Castelino <manohar.r.castelino@intel.com>
 - Marc Brooker <mbrooker@amazon.com>
 - Marco Cali <xmarcalx@amazon.co.uk>
+- Marco Marangoni <mamarang@amazon.com>
 - Marco Vedovati <mvedovati@suse.com>
 - Markus Ziller <web+github@markusziller.de>
 - Masatoshi Higuchi <matt9ucci@gmail.com>
@@ -192,21 +214,26 @@ Contributors to the Firecracker repository:
 - Michael Saah <msaah@linode.com>
 - Mihai Stan <stanmihai17cs@gmail.com>
 - milahu <milahu@gmail.com>
+- MohibShaikh <mohibuddin9@gmail.com>
 - moricho <ikeda.morito@gmail.com>
 - Muki Kiboigo <muki@kiboigo.com>
 - Muskaan Singla <msinglaa@amazon.com>
+- mzh <1113584652@qq.com>
 - Narek Galstyan <narekg@berkeley.edu>
 - Nathan Hoang <nathanhoang5@gmail.com>
 - Nathan Sizemore <nathanrsizemore@gmail.com>
+- Nick Rogers <1903140+rogersnm@users.noreply.github.com>
 - Nicolas Mesa <nicolasmesa@gmail.com>
 - NikeNano <niklas.sven.hansson@gmail.com>
-- Nikita Kalyazin <kalyazin@amazon.co.uk>
+- Nikita Kalyazin <nikita.kalyazin@e2b.dev>
 - Nikita Zakirov <zakironi@amazon.com>
 - Nikolay Edigaryev <edigaryev@gmail.com>
+- Noa Levi <275430404+lphuc2250gma@users.noreply.github.com>
 - Noah Meyerhans <nmeyerha@amazon.com>
 - not required <bertdeb@gmail.com>
 - one230six <723682061@qq.com>
 - Pablo Barbáchano <pablob@amazon.com>
+- Patrick Ribbsaeter <233187023+patrickswedish@users.noreply.github.com>
 - Patrick Roy <roypat@amazon.co.uk>
 - Paweł Bęza <pawel.beza99@gmail.com>
 - Peng Tao <bergwolf@gmail.com>
@@ -214,7 +241,10 @@ Contributors to the Firecracker repository:
 - Peter Hrvola <peter.hrvola@hotmail.com>
 - Petre Eftime <epetre@amazon.com>
 - Petros Angelatos <petrosagg@gmail.com>
+- Pierre Bertholom <pbertho@amazon.com>
+- pista <pyh5523@gmail.com>
 - Piyush Jain <piyushkj@cs.utexas.edu>
+- Plori AI Team <agent@plori.ai>
 - python273 <iam@python273.pw>
 - Radu Iliescu <riliescu@amazon.com>
 - Radu Matei Lăcraru <ral@amazon.com>
@@ -222,6 +252,8 @@ Contributors to the Firecracker repository:
 - Ram Sripracha <ramsri@amazon.com>
 - rares <raresgmihalcea@gmail.com>
 - razn <rezwele@gmail.com>
+- Rekas <aure369@gmail.com>
+- Remo Andreoli <andrremo@amazon.com>
 - Ria <juthi_paul@utexas.edu>
 - Riccardo Mancini <mancio@amazon.com>
 - Richard Case <richard@weave.works>
@@ -232,6 +264,7 @@ Contributors to the Firecracker repository:
 - Rolf Neugebauer <neugebar@amazon.com>
 - Ryan Russell <git@ryanrussell.org>
 - Ryan Summerlin <summerlinryan@gmail.com>
+- RyanJHamby <ryanhamby22@gmail.com>
 - Sam Jackson <sam@clique.app>
 - Samuel Knox <knoxsa@oregonstate.edu>
 - Samuel Ortiz <sameo@linux.intel.com>
@@ -246,9 +279,10 @@ Contributors to the Firecracker repository:
 - Shion Yamashita <shioyama1118@gmail.com>
 - singwm <singwm@amazon.com>
 - sladynnunes <snunes@usc.edu>
-- Sripracha <ramsri@amazon.com>
+- snigenigmatic <kaustubhc.1105@gmail.com>
 - Stefan Nita <32079871+stefannita01@users.noreply.github.com>
 - StemCll <lydjotj6f@mozmail.com>
+- Steven Passynkov <passynkovsteven@gmail.com>
 - Steven Wirges <steven.wirges@gmail.com>
 - Sudan Landge <sudanl@amazon.co.uk>
 - sundar.preston.789@gmail.com <sundar.preston.789@gmail.com>
@@ -266,24 +300,28 @@ Contributors to the Firecracker repository:
 - Trăistaru Andrei Cristian <atc@amazon.com>
 - Tyler Anton <tyler@debian.anton>
 - Urvil Patel <patelurvil38@gmail.com>
+- Vaibhav Srivastava <vaibhavsri1712@gmail.com>
 - Vibha Acharya <vibharya@amazon.co.uk>
 - Volker Simonis <volker.simonis@gmail.com>
 - Wei Yang <richard.weiyang@linux.alibaba.com>
 - Weixiao Huang <hwx.simle@gmail.com>
+- Wes Mason <wes@1stvamp.org>
 - Wesley Norris <repnop@outlook.com>
 - William Hammond <william.t.hammond@gmail.com>
 - wllenyj <wllenyj@linux.alibaba.com>
 - wt-l00 <ei13suke@gmail.com>
 - Xiangpeng Hao <haoxiangpeng123@gmail.com>
+- Xiaoshuang Guo <guoxiaoshuang2@gmail.com>
 - xibz <impactbchang@gmail.com>
 - xiekeyang <keyang.xie@gmail.com>
 - Ye Sijun <junnplus@gmail.com>
 - Yichen Zhang <jakezhang2020@gmail.com>
-- YLyu <lyuyuan92@gmail.com>
-- YUAN LYU <lyuyuan92@gmail.com>
+- Yuan Lyu <lyuyuan92@gmail.com>
 - Yuval Kohavi <yuval.kohavi@gmail.com>
 - Yılmaz ŞEN <yilmazsen94@gmail.com>
 - Zhenyu Qi <qzydustin@hotmail.com>
+- Zhiheng Tao <junchuan.tzh@antgroup.com>
 - Zi Shen Lim <zlim.lnx@gmail.com>
 - Zicklag <zicklag@katharostech.com>
 - Дамјан Георгиевски <gdamjan@gmail.com>
+- 刘顺钰 <shunyu.liu@chaitin.com>
