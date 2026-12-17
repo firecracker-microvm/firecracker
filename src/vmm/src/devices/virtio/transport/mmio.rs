@@ -1297,7 +1297,40 @@ pub(crate) mod tests {
         dummy_dev.set_acked_features(16);
         dummy_dev.set_avail_features(8);
         dummy_dev.ack_features_by_page(0, 8);
-        assert_eq!(dummy_dev.acked_features(), 24);
+        assert_eq!(dummy_dev.acked_features(), 8);
+    }
+
+    /// Linux's `virtio_dev_probe()` writes the driver features, lets the driver's `validate()`
+    /// clear some, and writes them again before `FEATURES_OK`. The second write must leave the
+    /// cleared features un-acked.
+    #[test]
+    fn test_driver_features_written_again() {
+        let m = single_region_mem(0x1000);
+        let interrupt = Arc::new(IrqTrigger::new());
+        let dummy_dev = Arc::new(Mutex::new(DummyDevice::new()));
+        dummy_dev
+            .lock()
+            .unwrap()
+            .set_avail_features((1 << 32) | 0b11);
+        let mut d = MmioTransport::new(m, interrupt, dummy_dev.clone(), false);
+        set_device_status(&mut d, device_status::ACKNOWLEDGE);
+        set_device_status(&mut d, device_status::ACKNOWLEDGE | device_status::DRIVER);
+
+        // Linux's vm_finalize_features() writes page 1, then page 0.
+        let finalize_features = |d: &mut MmioTransport, features: u64| {
+            let mut buf = [0u8; 4];
+            for page in [1u32, 0] {
+                write_le_u32(&mut buf, page);
+                d.write(0x0, 0x24, &buf);
+                write_le_u32(&mut buf, (features >> (32 * page)) as u32);
+                d.write(0x0, 0x20, &buf);
+            }
+        };
+
+        finalize_features(&mut d, (1 << 32) | 0b11);
+        finalize_features(&mut d, (1 << 32) | 0b01);
+
+        assert_eq!(dummy_dev.lock().unwrap().acked_features(), (1 << 32) | 0b01);
     }
 
     #[test]
