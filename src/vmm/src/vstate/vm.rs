@@ -697,11 +697,12 @@ impl KvmVm {
                 .len();
 
             // Here we only truncate the file if the size mismatches.
-            // - For full snapshots, the entire file's contents will be overwritten anyway. We have
-            //   to avoid truncating here to deal with the edge case where it represents the
-            //   snapshot file from which this very microVM was loaded (as modifying the memory file
-            //   would be reflected in the mmap of the file, meaning a truncate operation would zero
-            //   out guest memory, and thus corrupt the VM).
+            // - For full snapshots, all plugged memory will be overwritten anyway, while the ranges
+            //   of unplugged slots are skipped and keep the file's previous contents. We have to
+            //   avoid truncating here to deal with the edge case where it represents the snapshot
+            //   file from which this very microVM was loaded (as modifying the memory file would be
+            //   reflected in the mmap of the file, meaning a truncate operation would zero out
+            //   guest memory, and thus corrupt the VM).
             // - For diff snapshots, we want to merge the diff layer directly into the file.
             if file_size != expected_size {
                 file.set_len(0)
