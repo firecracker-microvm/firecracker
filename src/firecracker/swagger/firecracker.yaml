@@ -1734,6 +1734,9 @@ definitions:
         $ref: "#/definitions/Vsock"
       entropy:
         $ref: "#/definitions/EntropyDevice"
+      pvpanic:
+        $ref: "#/definitions/PvPanic"
+        description: Null when disabled; otherwise the effective panic action.
       device-passthrough:
         type: array
         description: Configurations for all device passthrough devices.
@@ -2294,6 +2297,19 @@ definitions:
         enum:
           - Paused
           - Resumed
+
+  PvPanic:
+    type: object
+    additionalProperties: false
+    description: Enables guest panic reporting over MMIO.
+    properties:
+      panic_action:
+        type: string
+        enum: [none, pause]
+        default: none
+        description:
+          none reports the panic without pausing. pause also pauses the microVM.
+          Neither action disables the device.
 
   EntropyDevice:
     type: object
