@@ -56,8 +56,13 @@ def build_cmd(
     warmup_time: int | None = DEFAULT_WARMUP_SEC,
     write_logs: bool = True,
     readonly: bool = False,
+    split_file: bool = False,
 ) -> str:
-    """Build fio cmd"""
+    """Build fio cmd
+
+    With `split_file`, the jobs divide `file_size_mb` between them, so that no
+    two of them touch the same block.
+    """
 
     cmd = (
         CmdBuilder("fio")
@@ -66,6 +71,9 @@ def build_cmd(
     )
 
     if file_size_mb:
+        if split_file:
+            file_size_mb = int(file_size_mb) // num_jobs
+            cmd = cmd.with_arg(f"--offset_increment={file_size_mb}M")
         cmd = cmd.with_arg(f"--size={file_size_mb}M")
 
     cmd = cmd.with_arg(f"--bs={block_size}")
