@@ -414,7 +414,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "cpu-template-helper"
-version = "1.19.0-dev"
+version = "1.20.0-dev"
 dependencies = [
  "clap",
  "displaydoc",
@@ -599,7 +599,7 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "firecracker"
-version = "1.19.0-dev"
+version = "1.20.0-dev"
 dependencies = [
  "cargo_toml",
  "displaydoc",
@@ -795,7 +795,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jailer"
-version = "1.19.0-dev"
+version = "1.20.0-dev"
 dependencies = [
  "libc",
  "log-instrument",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "rebase-snap"
-version = "1.19.0-dev"
+version = "1.20.0-dev"
 dependencies = [
  "displaydoc",
  "libc",
@@ -1318,7 +1318,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seccompiler"
-version = "1.19.0-dev"
+version = "1.20.0-dev"
 dependencies = [
  "bitcode",
  "clap",
@@ -1418,7 +1418,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "snapshot-editor"
-version = "1.19.0-dev"
+version = "1.20.0-dev"
 dependencies = [
  "clap",
  "clap-num",
