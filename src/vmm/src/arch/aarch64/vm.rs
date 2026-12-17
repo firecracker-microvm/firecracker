@@ -36,8 +36,8 @@ pub struct KvmVm {
     pub common: VmCommon,
     // On aarch64 we need to keep around the fd obtained by creating the VGIC device.
     irqchip_handle: OnceLock<crate::arch::aarch64::gic::GICDevice>,
-    // Guest counters to write again on the next resume, see `KvmVm::defer_clock_restore`.
-    deferred_counters: Mutex<Option<Aarch64RegisterVec>>,
+    // Guest counters to write again on the next resume, see `KvmVm::keep_guest_clocks`.
+    kept_counters: Mutex<Option<Aarch64RegisterVec>>,
 }
 
 /// Error type for [`KvmVm::restore_state`]
@@ -93,7 +93,7 @@ impl KvmVm {
         Ok(KvmVm {
             common,
             irqchip_handle: OnceLock::new(),
-            deferred_counters: Mutex::new(None),
+            kept_counters: Mutex::new(None),
         })
     }
 
@@ -161,41 +161,37 @@ impl KvmVm {
     ///
     /// KVM keeps one offset per counter for the whole VM, so the counters of the first vCPU stand
     /// for those of all vCPUs.
-    pub(crate) fn defer_clock_restore(&self, _: &VmState, vcpu_states: &[VcpuState]) {
+    pub(crate) fn keep_guest_clocks(&self, _: &VmState, vcpu_states: &[VcpuState]) {
         let vcpu0 = vcpu_states
             .first()
             .expect("a microVM has at least one vCPU");
-        *self.deferred_counters.lock().expect("Poisoned lock") = Some(vcpu0.counters());
+        *self.kept_counters.lock().expect("Poisoned lock") = Some(vcpu0.counters());
     }
 
-    /// Writes the guest counters kept by [`KvmVm::defer_clock_restore`], if any, on vCPU 0.
+    /// Writes the guest counters kept by [`KvmVm::keep_guest_clocks`], if any, on vCPU 0.
     ///
     /// The vCPUs must be paused. Writing the counters on one vCPU moves them for all vCPUs.
-    pub(crate) fn write_deferred_clocks_to_kvm(&self) -> Result<(), VmmError> {
-        let mut deferred = self.deferred_counters.lock().expect("Poisoned lock");
-        let Some(counters) = deferred.as_ref() else {
+    pub(crate) fn restore_guest_clocks(&self) -> Result<(), VmmError> {
+        let mut kept = self.kept_counters.lock().expect("Poisoned lock");
+        let Some(counters) = kept.as_ref() else {
             return Ok(());
         };
         self.vcpus_handles()
             .first_mut()
             .ok_or(VmmError::VcpuMessage)?
             .restore_clock(counters.clone())?;
-        *deferred = None;
+        *kept = None;
         Ok(())
     }
 
-    /// Copies the guest counters kept by [`KvmVm::defer_clock_restore`], if any, into
+    /// Copies the guest counters kept by [`KvmVm::keep_guest_clocks`], if any, into
     /// `vcpu_states`.
     ///
     /// A snapshot of a restored microVM that was never resumed then carries the guest counters of
     /// the snapshot it was restored from.
-    pub(crate) fn copy_deferred_clocks_to_snapshot(
-        &self,
-        _: &mut VmState,
-        vcpu_states: &mut [VcpuState],
-    ) {
-        let deferred = self.deferred_counters.lock().expect("Poisoned lock");
-        let Some(counters) = deferred.as_ref() else {
+    pub(crate) fn save_kept_guest_clocks(&self, _: &mut VmState, vcpu_states: &mut [VcpuState]) {
+        let kept = self.kept_counters.lock().expect("Poisoned lock");
+        let Some(counters) = kept.as_ref() else {
             return;
         };
         for state in vcpu_states {
@@ -245,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn test_copy_deferred_clocks_to_snapshot() {
+    fn test_save_kept_guest_clocks() {
         let vm = setup_vm_with_memory(0x1000);
         let mut vm_state = VmState::default();
         let mut states = vec![
@@ -253,13 +249,13 @@ mod tests {
             state_with(&[(KVM_REG_ARM_TIMER_CNT, 1001), (MIDR_EL1, 7)]),
         ];
 
-        // Nothing is deferred yet, so the states keep their own counters.
-        vm.copy_deferred_clocks_to_snapshot(&mut vm_state, &mut states);
+        // Nothing is kept yet, so the states keep their own counters.
+        vm.save_kept_guest_clocks(&mut vm_state, &mut states);
         assert_eq!(reg_value(&states[0], KVM_REG_ARM_TIMER_CNT), 1000);
         assert_eq!(reg_value(&states[1], KVM_REG_ARM_TIMER_CNT), 1001);
 
-        vm.defer_clock_restore(&vm_state, &[state_with(&[(KVM_REG_ARM_TIMER_CNT, 5)])]);
-        vm.copy_deferred_clocks_to_snapshot(&mut vm_state, &mut states);
+        vm.keep_guest_clocks(&vm_state, &[state_with(&[(KVM_REG_ARM_TIMER_CNT, 5)])]);
+        vm.save_kept_guest_clocks(&mut vm_state, &mut states);
         for state in &states {
             assert_eq!(reg_value(state, KVM_REG_ARM_TIMER_CNT), 5);
             assert_eq!(reg_value(state, MIDR_EL1), 7);

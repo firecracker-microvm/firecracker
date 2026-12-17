@@ -529,7 +529,7 @@ impl Vmm {
             .vm
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
-        kvm_vm.write_deferred_clocks_to_kvm()?;
+        kvm_vm.restore_guest_clocks()?;
         self.device_manager.kick_virtio_devices();
         kvm_vm.resume_vcpus()?;
         self.instance_info.state = VmState::Running;
@@ -620,7 +620,7 @@ impl Vmm {
                     .map_err(MicrovmStateError::SaveVmState)?
             }
         };
-        kvm_vm.copy_deferred_clocks_to_snapshot(&mut vm_state, &mut vcpu_states);
+        kvm_vm.save_kept_guest_clocks(&mut vm_state, &mut vcpu_states);
 
         Ok(MicrovmState {
             vm_info: vm_info.clone(),

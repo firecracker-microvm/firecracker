@@ -495,7 +495,7 @@ impl KvmVcpu {
     pub fn restore_clock(&self, restore: &TscRestore) -> Result<Option<i64>, KvmVcpuError> {
         let (offset, deadline) = match *restore {
             // Shift the TSC offset by however far the guest TSC ran past the saved value.
-            TscRestore::Rewind(state) if self.tsc_offset_attr => {
+            TscRestore::Lead(state) if self.tsc_offset_attr => {
                 let ahead = self.get_msr(MSR_IA32_TSC)?.wrapping_sub(state.tsc);
                 let offset = self
                     .get_tsc_offset()
@@ -507,7 +507,7 @@ impl KvmVcpu {
             }
             // KVM takes a write within a second of the running TSC as a request to synchronize
             // the vCPUs and ignores its value, so move the TSC far away first.
-            TscRestore::Rewind(state) => {
+            TscRestore::Lead(state) => {
                 self.set_msr(MSR_IA32_TSC, state.tsc.wrapping_add(1 << 62))?;
                 self.set_msr(MSR_IA32_TSC, state.tsc)?;
                 (None, state.deadline)
@@ -1042,13 +1042,14 @@ pub struct TscState {
     pub deadline: Option<u64>,
 }
 
-/// How to move the guest TSC of a paused vCPU back to its value in a snapshot.
+/// How to move the guest TSC of a paused vCPU back to its value in a snapshot. The vCPUs of a
+/// microVM run on one TSC: one of them leads, and the others follow it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TscRestore {
     /// Move the TSC back to the saved value: through the TSC offset where KVM exposes it, with a
     /// write to the TSC MSR otherwise.
-    Rewind(TscState),
-    /// Follow the vCPU of the microVM that did so, to keep running on its TSC.
+    Lead(TscState),
+    /// Follow the vCPU of the microVM that led, to keep running on its TSC.
     Follow {
         /// TSC offset that vCPU ended up with, where KVM exposes it.
         offset: Option<i64>,
@@ -1194,7 +1195,7 @@ pub(crate) mod tests {
         assert_eq!(vcpu.get_msr(MSR_IA32_TSC_DEADLINE).unwrap(), 0);
 
         let saved = state.tsc_state().unwrap();
-        vcpu.restore_clock(&TscRestore::Rewind(saved)).unwrap();
+        vcpu.restore_clock(&TscRestore::Lead(saved)).unwrap();
         assert_eq!(vcpu.get_msr(MSR_IA32_TSC_DEADLINE).unwrap(), deadline);
     }
 
@@ -1210,7 +1211,7 @@ pub(crate) mod tests {
         vcpu.set_msr(MSR_IA32_TSC, ahead).unwrap();
         assert!(vcpu.get_msr(MSR_IA32_TSC).unwrap() >= ahead);
 
-        let offset = vcpu.restore_clock(&TscRestore::Rewind(saved)).unwrap();
+        let offset = vcpu.restore_clock(&TscRestore::Lead(saved)).unwrap();
         assert_eq!(offset.is_some(), vcpu.supports_tsc_offset_attr());
         // Only the time spent in this test separates the two values, far less than 2^40 ticks.
         let elapsed = vcpu.get_msr(MSR_IA32_TSC).unwrap().wrapping_sub(saved.tsc);
@@ -1250,7 +1251,7 @@ pub(crate) mod tests {
         // the two values, far less than 2^40 ticks.
         vcpu.set_msr(MSR_IA32_TSC, far).unwrap();
         other.set_msr(MSR_IA32_TSC, far).unwrap();
-        let offset = vcpu.restore_clock(&TscRestore::Rewind(saved)).unwrap();
+        let offset = vcpu.restore_clock(&TscRestore::Lead(saved)).unwrap();
         assert_eq!(offset, None);
         assert!(ticks_past_saved(&vcpu) < 1 << 40);
         // A second vCPU that follows the first one runs on the same TSC.
@@ -1267,7 +1268,7 @@ pub(crate) mod tests {
         vcpu.set_msr(MSR_IA32_TSC, far).unwrap();
         vcpu.set_msr(MSR_IA32_TSC, saved.tsc.wrapping_add(half_second))
             .unwrap();
-        vcpu.restore_clock(&TscRestore::Rewind(saved)).unwrap();
+        vcpu.restore_clock(&TscRestore::Lead(saved)).unwrap();
         assert!(ticks_past_saved(&vcpu) < half_second);
     }
 
