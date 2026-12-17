@@ -1017,13 +1017,76 @@ def test_clocksource_snapshot_restore(
 
 
 @pytest.mark.parametrize("clocksource", CLOCK_SOURCES)
-def test_paused_restore_hides_pause(uvm, microvm_factory, clocksource):
-    """Check that a microVM loaded paused does not see the time until its resume.
+@pytest.mark.parametrize("clock_realtime", [False, True])
+def test_paused_restore_guest_clock(uvm, microvm_factory, clocksource, clock_realtime):
+    """Check how much time the guest of a microVM that was loaded paused sees pass.
 
-    KVM runs the guest clocks from the moment the snapshot is loaded. Firecracker
-    restores them again on the first resume, so the guest clock continues from
-    the snapshot however long the microVM stayed paused, rather than jumping by
-    that long.
+    Firecracker restores the guest clocks on the first resume, right before the
+    vCPUs run. The guest clock therefore continues from the snapshot however long
+    the microVM stayed paused, rather than jumping by that long.
+
+    With `clock_realtime`, the first resume also advances the kvmclock by the
+    real time since the snapshot. Only a guest that reads time from the kvmclock
+    sees that time pass.
+    """
+    if clock_realtime and global_props.cpu_architecture != "x86_64":
+        pytest.skip("clock_realtime is only supported on x86_64")
+    if clock_realtime and global_props.host_linux_version_tpl < (5, 16):
+        pytest.skip("clock_realtime is not supported on Linux < 5.16")
+
+    boot_args = (
+        "reboot=k panic=1 nomodule swiotlb=noforce console=ttyS0"
+        f" clocksource={clocksource}"
+    )
+
+    vm = uvm
+    vm.spawn()
+    vm.basic_config(vcpu_count=2, mem_size_mib=256, boot_args=boot_args)
+    vm.add_net_iface()
+    vm.start()
+
+    if read_guest_clocksource(vm) != clocksource:
+        pytest.skip(f"Clocksource {clocksource} not available")
+
+    guest_before = read_guest_monotonic(vm)
+    host_before = time.monotonic()
+    snapshot = vm.snapshot_full()
+    vm.kill()
+
+    restored_vm = microvm_factory.build()
+    restored_vm.spawn()
+    restored_vm.restore_from_snapshot(
+        snapshot, resume=False, clock_realtime=clock_realtime
+    )
+    pause_seconds = 10
+    time.sleep(pause_seconds)
+    restored_vm.resume()
+
+    guest_delta = read_guest_monotonic(restored_vm) - guest_before
+    host_delta = time.monotonic() - host_before
+    if clock_realtime and clocksource == "kvm-clock":
+        assert (
+            abs(guest_delta - host_delta) < pause_seconds / 2
+        ), f"Guest clock moved {guest_delta:.3f}s in {host_delta:.3f}s of real time"
+    else:
+        assert (
+            0 <= guest_delta < pause_seconds / 2
+        ), f"Guest clock moved {guest_delta:.3f}s across a {pause_seconds}s pause"
+
+    check_guest_monotonic_across_vcpus(restored_vm)
+    assert read_guest_clocksource(restored_vm) == clocksource
+
+
+@pytest.mark.parametrize("clocksource", CLOCK_SOURCES)
+def test_snapshot_before_first_resume_keeps_guest_clock(
+    uvm, microvm_factory, clocksource
+):
+    """Check the snapshot of a microVM that was loaded, but not resumed since.
+
+    Until the first resume restores them, the guest clocks that KVM holds for
+    such a microVM are not those of its guest. Its snapshot carries the ones of
+    the snapshot it was loaded from, so the guest clock continues from there
+    when it is loaded in turn.
     """
     boot_args = (
         "reboot=k panic=1 nomodule swiotlb=noforce console=ttyS0"
@@ -1043,13 +1106,18 @@ def test_paused_restore_hides_pause(uvm, microvm_factory, clocksource):
     snapshot = vm.snapshot_full()
     vm.kill()
 
-    restored_vm = microvm_factory.build()
-    restored_vm.spawn()
-    restored_vm.restore_from_snapshot(snapshot, resume=False)
+    unresumed_vm = microvm_factory.build()
+    unresumed_vm.spawn()
+    unresumed_vm.restore_from_snapshot(snapshot, resume=False)
     pause_seconds = 10
     time.sleep(pause_seconds)
-    restored_vm.resume()
+    unresumed_snapshot = unresumed_vm.snapshot_full()
+    # KVM reports no TSC deadline before the first resume. That is not the lost
+    # timer interrupt that Firecracker otherwise takes a zero deadline for.
+    assert "MSR_IA32_TSC_DEADLINE is 0" not in unresumed_vm.log_data
+    unresumed_vm.kill()
 
+    restored_vm = microvm_factory.build_from_snapshot(unresumed_snapshot)
     guest_delta = read_guest_monotonic(restored_vm) - guest_before
     assert (
         0 <= guest_delta < pause_seconds / 2

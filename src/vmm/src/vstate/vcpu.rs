@@ -1238,7 +1238,7 @@ pub(crate) mod tests {
         #[cfg(target_arch = "aarch64")]
         let restore = || state.counters();
         #[cfg(target_arch = "x86_64")]
-        let restore = || ClockRestore::Rewind(state.tsc_state().unwrap());
+        let restore = || ClockRestore::Lead(state.tsc_state().unwrap());
 
         // The guest clock can be restored on a paused vCPU.
         vcpu_handle.restore_clock(restore()).unwrap();

@@ -12,11 +12,33 @@ and this project adheres to
 
 ### Changed
 
+- [#6612](https://github.com/firecracker-microvm/firecracker/pull/6612):
+  Firecracker now restores the guest clocks of a snapshot at a single point for
+  every `PUT /snapshot/load`: the first resume of the microVM, right before its
+  vCPUs run. Until now, only loads with `resume_vm: false` and without
+  `clock_realtime: true` did so, and other loads restored them while loading the
+  snapshot. This changes the following for the guest:
+  - With `resume_vm: true`, the guest clocks no longer start running before the
+    vCPUs do, for the time the rest of the load takes.
+  - On x86_64, with `resume_vm: false` and `clock_realtime: true`, the TSC no
+    longer advances by the time the microVM stays paused after the load. It
+    continues from the snapshot, as it does for every other load. kvmclock still
+    advances by the time that passed since the snapshot was taken.
+
 ### Deprecated
 
 ### Removed
 
 ### Fixed
+
+- [#6612](https://github.com/firecracker-microvm/firecracker/pull/6612): Fixed
+  the guest TSC not being restored on x86_64 hosts running Linux 5.10 or 6.1,
+  when a guest that had run for less than about a second was snapshotted and the
+  snapshot was loaded with `resume_vm: true` or `clock_realtime: true`. KVM took
+  the TSC written while loading as a request to synchronize it with the TSC of
+  the new vCPU and ignored its value. The TSC of the guest restarted from zero,
+  and its timers stalled until the TSC caught up with its value in the snapshot,
+  for up to a second.
 
 ## [1.19.0]
 
