@@ -94,6 +94,9 @@ dev container automatically, so setting them on the host before invoking
 - `FC_TEST_DEVELOPMENT_ENVIRONMENT=1` — skip tests that depend on specific host
   configurations that don't add any value when running on a development
   environment.
+- `FC_TEST_BLOCK_DEVICE=<path>` — the host block device which the
+  [host block device tests](#host-block-device-tests) read. They are skipped
+  without it.
 
 ### VFIO passthrough tests
 
@@ -128,6 +131,23 @@ echo | sudo tee /sys/bus/pci/devices/<SBDF>/driver_override
 echo <SBDF> | sudo tee /sys/bus/pci/drivers/vfio-pci/unbind
 echo <SBDF> | sudo tee /sys/bus/pci/drivers_probe
 ```
+
+### Host block device tests
+
+`test_block_device_read_performance` in
+`integration_tests/performance/test_block.py` backs a drive with a whole host
+block device instead of a file. It is skipped unless the device is named in
+`FC_TEST_BLOCK_DEVICE`:
+
+```sh
+FC_TEST_BLOCK_DEVICE=/dev/nvme1n1 tools/devtool -y test -- -m nonci integration_tests/performance/test_block.py::test_block_device_read_performance
+```
+
+The test only reads from the device.
+
+The device can be the one the VFIO passthrough tests use, as long as the two do
+not run at the same time. In CI, where those tests leave it without a driver, it
+is given back to the host driver and stays there.
 
 ### Output
 

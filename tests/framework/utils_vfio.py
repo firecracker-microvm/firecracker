@@ -119,3 +119,17 @@ def vfio_nvme_rebind(pci_device_path, driver_override):
     driver_override_path.write_text(driver_override + "\n", encoding="ascii")
     vfio_nvme_unbind(pci_device_path)
     PCI_DRIVERS_PROBE_PATH.write_text(pci_device_path.name, encoding="ascii")
+
+
+def vfio_nvme_hand_back(device, allow_unclaimed):
+    """
+    Hand the NVMe PCI device of `device` back to the host driver, if a previous
+    run left it on vfio-pci or without a driver, and return whether it was.
+    `device` and `allow_unclaimed` are as in `vfio_nvme_find_pci_device`.
+    """
+    pci_device_path = vfio_nvme_find_pci_device(device, allow_unclaimed)
+    # Never take a device away from the host driver
+    if vfio_nvme_driver_name(pci_device_path) not in (None, "vfio-pci"):
+        return False
+    vfio_nvme_rebind(pci_device_path, "")
+    return True

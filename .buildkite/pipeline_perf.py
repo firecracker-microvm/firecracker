@@ -28,6 +28,14 @@ perf_test = {
         "devtool_opts": "-c 1-10 -m 0",
         "enclave": True,
     },
+    "virtio-block-ebs": {
+        "label": "virtio-block-ebs",
+        "tests": "integration_tests/performance/test_block.py::test_block_device_read_performance",
+        "devtool_opts": "-c 1-10 -m 0",
+        # The spare EBS volume of the CI instances, which the VFIO tests use too
+        "env": {"FC_TEST_BLOCK_DEVICE": "/dev/sdf"},
+        "enclave": True,
+    },
     "vhost-user-block": {
         "label": "vhost-user-block",
         "tests": "integration_tests/performance/test_block.py::test_block_vhost_user_performance",
@@ -203,6 +211,7 @@ for test in tests:
             test_script_opts,
             devtool_opts="--ab" if REVISION_A else None,
             pre_commands=download_command(artifacts),
+            env=test.get("env", {}),
         )
 
 # Stores the info about pinning tests to agents with particular kernel versions.
