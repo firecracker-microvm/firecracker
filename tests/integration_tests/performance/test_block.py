@@ -13,8 +13,6 @@ from framework.artifacts import ACPI_GUEST_KERNELS, pin_guest_kernel
 from framework.utils import check_output, track_cpu_utilization
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
-pytestmark = pin_guest_kernel(ACPI_GUEST_KERNELS)
-
 # size of the block device used in the test, in MB
 BLOCK_DEVICE_SIZE_MB = 2048
 
@@ -124,6 +122,7 @@ def emit_fio_metrics(logs_dir, metrics):
 
 
 @pytest.mark.nonci
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
 @pytest.mark.parametrize(
     "vcpu_count",
     [1, 2],
@@ -191,6 +190,7 @@ def test_block_performance(
 
 
 @pytest.mark.nonci
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
 @pytest.mark.parametrize("vcpus", [1, 2], ids=["1vcpu", "2vcpu"])
 @pytest.mark.parametrize("fio_block_size", [4096], ids=["bs4096"])
 @pytest.mark.parametrize("fio_engine", [fio.Engine.LIBAIO, fio.Engine.PSYNC])
@@ -249,6 +249,7 @@ def test_block_vmdk_performance(
 
 
 @pytest.mark.nonci
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
 @pin_vm_backend(VM_BACKEND_KVM)
 @pytest.mark.parametrize("vcpus", [1, 2], ids=["1vcpu", "2vcpu"])
 @pytest.mark.parametrize("fio_mode", [fio.Mode.RANDREAD])
