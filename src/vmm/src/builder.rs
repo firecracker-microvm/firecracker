@@ -502,62 +502,6 @@ pub enum BuildMicrovmFromSnapshotError {
     RestoreVcpus(#[from] VcpuError),
     /// Failed to restore devices: {0}
     RestoreDevices(#[from] DeviceManagerPersistError),
-    /// clock_realtime is not supported on aarch64.
-    UnsupportedClockRealtime,
-}
-
-/// Align restored TSC offsets before starting any vCPU threads.
-#[cfg(target_arch = "x86_64")]
-fn synchronize_tsc_offsets(vcpus: &[crate::Vcpu]) {
-    let reference = vcpus
-        .first()
-        .expect("TSC synchronization requires at least one vCPU");
-    // KVM_VCPU_TSC_OFFSET is supported since Linux 5.16 (commit 828ca89628bf).
-    // Probe the attribute to keep restore best-effort on older hosts.
-    if !reference.kvm_vcpu.supports_tsc_offset_attr() {
-        crate::logger::debug!("KVM does not support TSC offset synchronization");
-        return;
-    }
-    let offset = match reference.kvm_vcpu.get_tsc_offset() {
-        Ok(offset) => offset,
-        Err(err) => {
-            crate::logger::warn!("Failed to read vCPU 0 TSC offset: {err}");
-            return;
-        }
-    };
-
-    let mut synchronized = true;
-    for vcpu in vcpus {
-        if let Err(err) = vcpu.kvm_vcpu.set_tsc_offset(offset) {
-            crate::logger::warn!(
-                "Failed to synchronize vCPU {} TSC offset: {err}",
-                vcpu.kvm_vcpu.index
-            );
-            synchronized = false;
-        }
-    }
-    if synchronized {
-        crate::logger::debug!("Synchronized all vCPU TSC offsets to {offset}");
-    }
-}
-
-/// Restore the TSCs before arming any LAPIC timer. Offset synchronization is best effort,
-/// but the deadline must also be restored on hosts without the offset attribute.
-#[cfg(target_arch = "x86_64")]
-fn restore_tscs(
-    vcpus: &[crate::Vcpu],
-    states: &[crate::vstate::vcpu::VcpuState],
-    defer_clocks: bool,
-) -> Result<(), VcpuError> {
-    synchronize_tsc_offsets(vcpus);
-    if !defer_clocks {
-        for (vcpu, state) in vcpus.iter().zip(states) {
-            vcpu.kvm_vcpu
-                .restore_tsc_deadline(state.tsc_state().and_then(|tsc| tsc.deadline))
-                .map_err(VcpuError::VcpuResponse)?;
-        }
-    }
-    Ok(())
 }
 
 /// Builds and starts a microVM based on the provided MicrovmState.
@@ -565,7 +509,8 @@ fn restore_tscs(
 /// An `Arc` reference of the built `Vmm` is also plugged in the `EventManager`, while another
 /// is returned.
 ///
-/// A paused, non-realtime load keeps the saved guest clocks for the first resume.
+/// The vCPUs are left paused. The first `Vmm::resume_vm()` restores the guest clocks of the
+/// snapshot, right before the vCPUs run.
 #[allow(clippy::too_many_arguments)]
 pub fn build_microvm_from_snapshot(
     instance_info: &InstanceInfo,
@@ -576,7 +521,6 @@ pub fn build_microvm_from_snapshot(
     seccomp_filters: &BpfThreadMap,
     vm_resources: &mut VmResources,
     clock_realtime: bool,
-    resume_vm: bool,
 ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
     // Build Vmm.
     debug!("event_start: build microvm from snapshot");
@@ -627,16 +571,8 @@ pub fn build_microvm_from_snapshot(
             .map_err(BuildMicrovmFromSnapshotError::RestoreVcpus)?;
     }
 
-    // A paused, non-realtime load arms its timers when it restores the clocks on first resume.
-    let defer_clocks = !resume_vm && !clock_realtime;
-    #[cfg(target_arch = "x86_64")]
-    restore_tscs(&vcpus, &microvm_state.vcpu_states, defer_clocks)?;
-
     #[cfg(target_arch = "aarch64")]
     {
-        if clock_realtime {
-            return Err(BuildMicrovmFromSnapshotError::UnsupportedClockRealtime);
-        }
         let mpidrs = construct_kvm_mpidrs(&microvm_state.vcpu_states);
         // Restore kvm vm state.
         kvm_vm.restore_state(&mpidrs, &microvm_state.vm_state)?;
@@ -644,17 +580,15 @@ pub fn build_microvm_from_snapshot(
 
     // Restore kvm vm state.
     #[cfg(target_arch = "x86_64")]
-    kvm_vm.restore_state(&microvm_state.vm_state, clock_realtime)?;
+    kvm_vm.restore_state(&microvm_state.vm_state)?;
 
-    // KVM runs the guest clocks from the moment they are restored. Unless the microVM is resumed
-    // right away, or is asked to catch up with real time, restore them again on resume.
-    if defer_clocks {
-        kvm_vm.keep_guest_clocks(
-            &microvm_state.vm_state,
-            &microvm_state.vcpu_states,
-            clock_realtime,
-        )?;
-    }
+    // KVM runs the guest clocks from the moment they are written, also while the vCPUs are
+    // paused. Keep the ones of the snapshot for the first resume to restore.
+    kvm_vm.keep_guest_clocks(
+        &microvm_state.vm_state,
+        &microvm_state.vcpu_states,
+        clock_realtime,
+    )?;
 
     // Restore the boot source config paths.
     vm_resources.boot_source.config = microvm_state.vm_info.boot_source;
@@ -1029,172 +963,6 @@ pub(crate) mod tests {
                 cache_type,
             }
         }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn test_synchronize_tsc_offsets() {
-        for offsets in [
-            &[-5_000_000_000_i64][..],
-            &[-5_000_000_000, 5_000_000_000][..],
-            &[5_000_000_000, 5_000_000_000][..],
-        ] {
-            let count = u8::try_from(offsets.len()).unwrap();
-            let source_vm = setup_vm_with_memory(0x1000);
-            let source_vcpus = source_vm.create_vcpus(count).unwrap();
-            if !source_vcpus[0].kvm_vcpu.supports_tsc_offset_attr() {
-                eprintln!("Skipping TSC offset synchronization: KVM attribute unavailable");
-                return;
-            }
-            let vm_state = source_vm.save_state().unwrap();
-            let states: Vec<_> = source_vcpus
-                .iter()
-                .map(|vcpu| vcpu.kvm_vcpu.save_state().unwrap())
-                .collect();
-
-            let vm = setup_vm_with_memory(0x1000);
-            let mut vcpus = vm.create_vcpus(count).unwrap();
-            for ((vcpu, state), &offset) in vcpus.iter_mut().zip(&states).zip(offsets) {
-                vcpu.kvm_vcpu.restore_state(state).unwrap();
-                // Establish exact offsets without depending on KVM's MSR-write heuristics.
-                vcpu.kvm_vcpu.set_tsc_offset(offset).unwrap();
-                assert_eq!(vcpu.kvm_vcpu.get_tsc_offset().unwrap(), offset);
-            }
-
-            synchronize_tsc_offsets(&vcpus);
-            for vcpu in &vcpus {
-                assert_eq!(vcpu.kvm_vcpu.get_tsc_offset().unwrap(), offsets[0]);
-            }
-
-            // The subsequent VM clock restore must preserve the synchronized offsets.
-            vm.restore_state(&vm_state, false).unwrap();
-            for vcpu in &vcpus {
-                assert_eq!(vcpu.kvm_vcpu.get_tsc_offset().unwrap(), offsets[0]);
-            }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn test_timer_delivery_after_restoring_skewed_tscs() {
-        use kvm_bindings::KVM_MP_STATE_RUNNABLE;
-        use kvm_ioctls::VcpuExit;
-        use vm_memory::Bytes;
-        use zerocopy::IntoBytes;
-
-        use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE};
-        use crate::cpu_config::x86_64::cpuid::Cpuid;
-        use crate::utils::byte_order;
-
-        // Spurious interrupt vector register (SVR).
-        const SPURIOUS_VECTOR_REG_OFFSET: usize = 0xf0;
-        const APIC_ENABLED: u32 = 1 << 8;
-
-        // Local vector table (LVT) timer register.
-        const LVT_TIMER_REG_OFFSET: usize = 0x320;
-        const TIMER_MODE_TSC_DEADLINE: u32 = 0b10 << 17;
-        const TIMER_VECTOR: u32 = 0xec; // Interrupt vector for the local APIC timer.
-
-        // Interrupt request register (IRR).
-        // There is one 32-bit register every 16 bytes, with one bit per vector.
-        const IRR_BASE_OFFSET: usize = 0x200;
-        const TIMER_IRR_OFFSET: usize = IRR_BASE_OFFSET + (TIMER_VECTOR as usize / 32) * 16;
-        const TIMER_IRR_MASK: u32 = 1 << (TIMER_VECTOR % 32);
-
-        // Restores two vCPUs whose saved TSCs are `tscs` seconds, both with a TSC deadline at
-        // 119 seconds, and returns whether each one has its timer interrupt pending once the
-        // TSCs are synchronized and the deadlines armed.
-        let timers_pending = |tscs: [u64; 2]| -> Option<Vec<bool>> {
-            let vm = setup_vm_with_memory(0x1000);
-            let cpuid = Cpuid::try_from(vm.kvm().supported_cpuid.clone()).unwrap();
-            let mut vcpus = vm.create_vcpus(2).unwrap();
-            if !vcpus[0].kvm_vcpu.supports_tsc_offset_attr() {
-                return None;
-            }
-
-            let mut states = Vec::new();
-            let tsc_hz = u64::from(vcpus[0].kvm_vcpu.get_tsc_khz().unwrap()) * 1000;
-            // Simulate a delay between vCPU restores (e.g., waiting for a page from a UFFD
-            // handler) during which the TSC of the first vCPU kept advancing.
-            for (vcpu, tsc) in vcpus.iter_mut().zip(tscs) {
-                let vcpu = &mut vcpu.kvm_vcpu;
-                vcpu.configure_cpuid(&cpuid, 2, false).unwrap();
-                let mut state = vcpu.save_state().unwrap();
-
-                // Make the vCPU runnable with its entry point at guest physical address 0.
-                state.sregs.cs.base = 0;
-                state.sregs.cs.selector = 0;
-                state.regs.rip = 0;
-                state.mp_state.mp_state = KVM_MP_STATE_RUNNABLE;
-
-                // Enable the local APIC and configure its TSC-deadline timer.
-                let regs = state.lapic.regs.as_mut_bytes();
-                for (offset, value) in [
-                    (SPURIOUS_VECTOR_REG_OFFSET, APIC_ENABLED),
-                    (LVT_TIMER_REG_OFFSET, TIMER_MODE_TSC_DEADLINE | TIMER_VECTOR),
-                ] {
-                    byte_order::write_le_u32(&mut regs[offset..], value);
-                }
-
-                for (index, value) in [
-                    (MSR_IA32_TSC, tsc * tsc_hz),
-                    (MSR_IA32_TSC_DEADLINE, 119 * tsc_hz),
-                ] {
-                    let msr = state
-                        .saved_msrs
-                        .iter_mut()
-                        .flat_map(|chunk| chunk.as_mut_slice())
-                        .find(|entry| entry.index == index)
-                        .unwrap();
-                    msr.data = value;
-                }
-                vcpu.restore_state(&state).unwrap();
-                states.push(state);
-            }
-
-            // Every vCPU takes the TSC offset of the first one before any timer is armed.
-            restore_tscs(&vcpus, &states, false).unwrap();
-
-            // OUT to an unused port (0xff here) makes KVM_RUN return to the test with
-            // KVM_EXIT_IO.
-            let guest_code = [0xe6, 0xff]; // out 0xff, al
-            vm.guest_memory()
-                .write_slice(&guest_code, GuestAddress(0))
-                .unwrap();
-
-            // Maskable interrupts are disabled (IF=0), so a timer interrupt stays pending in
-            // the IRR.
-            let pending = vcpus
-                .iter_mut()
-                .map(|vcpu| {
-                    let fd = &mut vcpu.kvm_vcpu.fd;
-                    loop {
-                        match fd.run() {
-                            Ok(VcpuExit::IoOut(0xff, _)) => break,
-                            Err(e) if e.errno() == libc::EINTR => continue,
-                            other => panic!("expected guest OUT to port 0xff, got {other:?}"),
-                        }
-                    }
-                    let lapic = fd.get_lapic().unwrap();
-                    let irr_word = &lapic.regs[TIMER_IRR_OFFSET..TIMER_IRR_OFFSET + 4];
-                    byte_order::read_le_u32(irr_word.as_bytes()) & TIMER_IRR_MASK != 0
-                })
-                .collect();
-            Some(pending)
-        };
-
-        // The second vCPU moves forward past its deadline: both timers are overdue.
-        let Some(pending) = timers_pending([120, 60]) else {
-            eprintln!("Skipping: KVM TSC offset attribute unavailable");
-            return;
-        };
-        assert_eq!(pending, [true, true], "an overdue timer was lost");
-
-        // The second vCPU moves back before its deadline: both timers are due in about 59
-        // seconds. A deadline armed before the TSC moved back, and not armed again, would post
-        // its interrupt right away.
-        let pending = timers_pending([60, 120]).unwrap();
-        assert_eq!(pending, [false, false], "a timer fired early");
     }
 
     fn cmdline_contains(cmdline: &Cmdline, slug: &str) -> bool {

@@ -203,31 +203,19 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Restores the KVM VM state.
+    /// Restores the KVM VM state, except for the kvmclock, see [`KvmVm::keep_guest_clocks`].
     ///
     /// # Errors
     ///
     /// When:
     /// - [`kvm_ioctls::VmFd::set_pit`] errors.
-    /// - [`kvm_ioctls::VmFd::set_clock`] errors.
     /// - [`kvm_ioctls::VmFd::set_irqchip`] errors.
     /// - [`kvm_ioctls::VmFd::set_irqchip`] errors.
     /// - [`kvm_ioctls::VmFd::set_irqchip`] errors.
-    pub fn restore_state(&self, state: &VmState, clock_realtime: bool) -> Result<(), KvmVmError> {
+    pub fn restore_state(&self, state: &VmState) -> Result<(), KvmVmError> {
         self.fd()
             .set_pit2(&state.pitstate)
             .map_err(KvmVmError::SetPit2)?;
-        let mut clock = state.clock;
-        clock.flags = if clock_realtime {
-            // clock_realtime needs to be present in the snapshot
-            if clock.flags & KVM_CLOCK_REALTIME == 0 {
-                return Err(KvmVmError::ClockRealtimeNotInState);
-            }
-            KVM_CLOCK_REALTIME
-        } else {
-            0
-        };
-        self.fd().set_clock(&clock).map_err(KvmVmError::SetClock)?;
         self.fd()
             .set_irqchip(&state.pic_master)
             .map_err(KvmVmError::SetIrqChipPicMaster)?;
@@ -366,7 +354,8 @@ impl KvmVm {
 
         // The kvmclock, as the first resume would set it now. Record the real time of this
         // snapshot with it, so that a later `clock_realtime` load advances the kvmclock from
-        // this snapshot and not from the one that was loaded.
+        // this snapshot and not from the one that was loaded. KVM reports no real time for a
+        // kvmclock that is yet to be set, so read it here.
         let realtime = get_time_ns(ClockType::Real);
         let since_loaded_snapshot_ns = if clocks.clock_realtime {
             realtime.saturating_sub(clocks.kvmclock.realtime)
@@ -487,13 +476,12 @@ impl fmt::Debug for VmState {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Barrier, Mutex, mpsc};
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     use kvm_bindings::{
         KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
         KVM_PIT_SPEAKER_DUMMY, kvm_clock_data,
     };
-    use kvm_ioctls::Cap;
     use utils::time::{ClockType, get_time_ns};
 
     use crate::arch::KvmVmError;
@@ -587,51 +575,7 @@ mod tests {
         let vm = setup_vm_with_memory(0x1000);
         vm.setup_irqchip().unwrap();
 
-        vm.restore_state(&vm_state, false).unwrap();
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn test_vm_save_restore_state_kvm_clock_realtime() {
-        let vm = setup_vm_with_memory(0x1000);
-        vm.setup_irqchip().unwrap();
-
-        let clock_realtime_supported = vm
-            .kvm()
-            .fd
-            .check_extension_int(Cap::AdjustClock)
-            .cast_unsigned()
-            & KVM_CLOCK_REALTIME
-            != 0;
-
-        // mock a state without realtime information
-        let mut vm_state = vm.save_state().unwrap();
-        vm_state.clock.flags &= !KVM_CLOCK_REALTIME;
-
-        let vm = setup_vm_with_memory(0x1000);
-        vm.setup_irqchip().unwrap();
-
-        let res = vm.restore_state(&vm_state, true);
-        assert!(res == Err(KvmVmError::ClockRealtimeNotInState));
-
-        // mock a state with realtime information
-        vm_state.clock.flags |= KVM_CLOCK_REALTIME;
-        vm_state.clock.realtime = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            .try_into()
-            .unwrap();
-
-        let vm = setup_vm_with_memory(0x1000);
-        vm.setup_irqchip().unwrap();
-
-        let res = vm.restore_state(&vm_state, true);
-        if clock_realtime_supported {
-            res.unwrap()
-        } else {
-            assert!(matches!(res, Err(KvmVmError::SetClock(err)) if err.errno() == libc::EINVAL))
-        }
+        vm.restore_state(&vm_state).unwrap();
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -649,18 +593,18 @@ mod tests {
         // Try to restore an invalid PIC Master chip ID
         let orig_master_chip_id = vm_state.pic_master.chip_id;
         vm_state.pic_master.chip_id = KVM_NR_IRQCHIPS;
-        vm.restore_state(&vm_state, false).unwrap_err();
+        vm.restore_state(&vm_state).unwrap_err();
         vm_state.pic_master.chip_id = orig_master_chip_id;
 
         // Try to restore an invalid PIC Slave chip ID
         let orig_slave_chip_id = vm_state.pic_slave.chip_id;
         vm_state.pic_slave.chip_id = KVM_NR_IRQCHIPS;
-        vm.restore_state(&vm_state, false).unwrap_err();
+        vm.restore_state(&vm_state).unwrap_err();
         vm_state.pic_slave.chip_id = orig_slave_chip_id;
 
         // Try to restore an invalid IOPIC chip ID
         vm_state.ioapic.chip_id = KVM_NR_IRQCHIPS;
-        vm.restore_state(&vm_state, false).unwrap_err();
+        vm.restore_state(&vm_state).unwrap_err();
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -674,7 +618,21 @@ mod tests {
         let serialized_data = bitcode::serialize(&state).unwrap();
         let restored_state: VmState = bitcode::deserialize(&serialized_data).unwrap();
 
-        vm.restore_state(&restored_state, false).unwrap();
+        vm.restore_state(&restored_state).unwrap();
+    }
+
+    #[test]
+    fn test_restore_state_leaves_kvmclock() {
+        let vm = setup_vm_with_memory(0x1000);
+        vm.setup_irqchip().unwrap();
+        let mut state = vm.save_state().unwrap();
+        // A snapshot whose kvmclock is far from the one of a VM created a moment ago.
+        state.clock.clock = 1 << 50;
+
+        let vm = setup_vm_with_memory(0x1000);
+        vm.setup_irqchip().unwrap();
+        vm.restore_state(&state).unwrap();
+        assert!(kvmclock(&vm) < MINUTE_NS);
     }
 
     #[test]

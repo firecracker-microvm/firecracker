@@ -524,6 +524,9 @@ impl Vmm {
     }
 
     /// Sends a resume command to the vCPUs.
+    ///
+    /// The first resume after a snapshot load restores the guest clocks of the snapshot before
+    /// the vCPUs run.
     pub fn resume_vm(&mut self) -> Result<(), VmmError> {
         let kvm_vm = self
             .vm
@@ -620,6 +623,7 @@ impl Vmm {
                     .map_err(MicrovmStateError::SaveVmState)?
             }
         };
+        // Until the first resume after a snapshot load, the guest clocks are the kept ones.
         kvm_vm.save_kept_guest_clocks(&mut vm_state, &mut vcpu_states);
 
         Ok(MicrovmState {

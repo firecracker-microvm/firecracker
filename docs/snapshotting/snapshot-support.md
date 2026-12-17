@@ -546,13 +546,20 @@ TSC-based clock source (for example `tsc`). Otherwise KVM does not save the
 realtime clock in the snapshot, and loading it with `clock_realtime: true` fails
 with `clock_realtime requested but not present in the snapshot state`.
 
-The time a microVM spends paused between `LoadSnapshot` and its first resume is
-hidden from the guest as well: its clocks continue from the snapshot. Loads with
-`clock_realtime: true` are the exception. A snapshot taken before that first
-resume records the guest time of the snapshot that was loaded. Firecracker reads
-the realtime clock for such a snapshot itself, so loading it with
-`clock_realtime: true` does not need a TSC-based clock source on the host that
-created it.
+Firecracker restores the guest clocks on the first resume after `LoadSnapshot`,
+whether the request resumes the microVM itself (`resume_vm: true`) or leaves it
+paused. The time a microVM spends paused between `LoadSnapshot` and its first
+resume is therefore hidden from the guest as well: its clocks continue from the
+snapshot. With `clock_realtime: true`, the first resume advances `kvm-clock` by
+the time that passed since the snapshot was taken, which includes that pause.
+The TSC continues from the snapshot in either case.
+
+A snapshot taken before that first resume records the guest clocks of the
+snapshot that was loaded. If that snapshot was loaded with
+`clock_realtime: true`, the new one records `kvm-clock` advanced by the time
+that passed between the two snapshots. Firecracker reads the realtime clock for
+such a snapshot itself, so loading it with `clock_realtime: true` does not need
+a TSC-based clock source on the host that created it.
 
 #### Overriding host resources
 

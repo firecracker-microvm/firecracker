@@ -884,8 +884,8 @@ impl KvmVcpu {
         self.fd.set_tsc_khz(tsc_freq).map_err(SetTscError)
     }
 
-    /// Restores the vCPU except for its TSC deadline. The caller must restore the deadline
-    /// after synchronizing the TSCs, or leave it to [`Self::restore_clock`] on first resume.
+    /// Restores the vCPU except for its TSC deadline, which is left to [`Self::restore_clock`]
+    /// on the first resume.
     pub fn restore_state(&mut self, state: &VcpuState) -> Result<(), KvmVcpuError> {
         // Ordering requirements:
         //
