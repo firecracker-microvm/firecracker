@@ -182,6 +182,9 @@ pub struct KvmVcpu {
     ///
     /// Probed at creation, as the seccomp filter of the vCPU thread does not allow the probe.
     tsc_offset_attr: bool,
+    /// Whether [`Self::restore_state`] left the guest clock of this vCPU to a
+    /// [`Self::restore_clock`] that is yet to come. KVM does not hold that clock until then.
+    clock_restore_pending: bool,
 }
 
 /// Vcpu peripherals
@@ -214,6 +217,7 @@ impl KvmVcpu {
             msrs_to_save: vm.msrs_to_save().to_vec(),
             xsave2_size: vm.xsave2_size(),
             tsc_offset_attr,
+            clock_restore_pending: false,
         })
     }
 
@@ -500,7 +504,7 @@ impl KvmVcpu {
     /// that it already raised.
     ///
     /// Returns the resulting TSC offset where KVM exposes it. The vCPU must not be running.
-    pub fn restore_clock(&self, restore: &TscRestore) -> Result<Option<i64>, KvmVcpuError> {
+    pub fn restore_clock(&mut self, restore: &TscRestore) -> Result<Option<i64>, KvmVcpuError> {
         // Step 1: Set the TSC.
         let (offset, deadline) = match *restore {
             // Shift the TSC offset by however far the TSC is from the saved value.
@@ -540,6 +544,8 @@ impl KvmVcpu {
         } else {
             warn!("No saved TSC deadline for vCPU {}", self.index);
         }
+
+        self.clock_restore_pending = false;
         Ok(offset)
     }
 
@@ -679,7 +685,11 @@ impl KvmVcpu {
             msr_chunks.push(chunk);
         }
 
-        Self::fix_zero_tsc_deadline_msr(&mut msr_chunks);
+        // While the guest clock is still to be restored, KVM has no TSC deadline to report: the
+        // zero it returns is not the lost timer interrupt that the fix is for.
+        if !self.clock_restore_pending {
+            Self::fix_zero_tsc_deadline_msr(&mut msr_chunks);
+        }
 
         let deferred = Self::extract_deferred_msrs(&mut msr_chunks)?;
         msr_chunks.push(deferred);
@@ -956,6 +966,8 @@ impl KvmVcpu {
                 self.set_msrs(&msrs)?;
             }
         }
+        // A state without a TSC has no guest clock to restore.
+        self.clock_restore_pending = state.tsc_state().is_some();
         // After CPUID: KVM only has the register if the guest CPUID has SHSTK.
         if let Some(guest_ssp) = state.guest_ssp {
             self.set_guest_ssp(guest_ssp)
@@ -1173,8 +1185,9 @@ pub(crate) mod tests {
         (vm, vcpu)
     }
 
-    #[test]
-    fn test_restore_state_leaves_guest_clock() {
+    /// Returns the state of a new vCPU whose LAPIC timer is in TSC-deadline mode, with `tsc` and
+    /// `deadline` as the only saved MSRs.
+    fn state_with_guest_clock(tsc: u64, deadline: u64) -> VcpuState {
         use zerocopy::IntoBytes;
 
         use crate::utils::byte_order;
@@ -1189,12 +1202,18 @@ pub(crate) mod tests {
         byte_order::write_le_u32(&mut regs[0x320..], (2 << 17) | 0xec); // TSC deadline mode.
 
         // Put both MSRs in the same chunk: they are told apart from the others by index.
-        let tsc = 1 << 50;
-        let deadline = 1 << 62;
         state.saved_msrs = vec![msrs_from_entries(&[
             (MSR_IA32_TSC, tsc),
             (MSR_IA32_TSC_DEADLINE, deadline),
         ])];
+        state
+    }
+
+    #[test]
+    fn test_restore_state_leaves_guest_clock() {
+        let tsc = 1 << 50;
+        let deadline = 1 << 62;
+        let state = state_with_guest_clock(tsc, deadline);
         let (_vm, mut vcpu) = setup_vcpu(0x1000);
 
         // Restoring the state writes neither MSR: the TSC still counts from the creation of
@@ -1211,8 +1230,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_zero_tsc_deadline_fix_waits_for_clock_restore() {
+        // A vCPU whose timer was not armed when its state was saved.
+        let state = state_with_guest_clock(1 << 50, 0);
+        let (_vm, mut vcpu) = setup_vcpu(0x1000);
+        vcpu.restore_state(&state).unwrap();
+
+        // KVM has no deadline to report until the clock is restored. That is not the lost timer
+        // interrupt that a zero deadline otherwise stands for, so it is left alone.
+        let unrestored = vcpu.save_state().unwrap().tsc_state().unwrap();
+        assert_eq!(unrestored.deadline, Some(0));
+
+        // Once the clock is restored, a zero deadline is replaced with the TSC again.
+        let saved = state.tsc_state().unwrap();
+        vcpu.restore_clock(&TscRestore::Lead(saved)).unwrap();
+        let restored = vcpu.save_state().unwrap().tsc_state().unwrap();
+        assert_eq!(restored.deadline, Some(restored.tsc));
+    }
+
+    #[test]
     fn test_restore_clock() {
-        let (vm, vcpu) = setup_vcpu(0x10000);
+        let (vm, mut vcpu) = setup_vcpu(0x10000);
         let saved = TscState {
             tsc: vcpu.get_msr(MSR_IA32_TSC).unwrap(),
             deadline: None,
@@ -1234,7 +1272,7 @@ pub(crate) mod tests {
 
         // A second vCPU given the offset of the first one runs on the same TSC.
         if let Some(offset) = offset {
-            let other = KvmVcpu::new(1, &vm).unwrap();
+            let mut other = KvmVcpu::new(1, &vm).unwrap();
             let follow = TscRestore::Follow {
                 offset: Some(offset),
                 state: saved,

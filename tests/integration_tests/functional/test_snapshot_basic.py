@@ -1075,3 +1075,53 @@ def test_paused_restore_guest_clock(uvm, microvm_factory, clocksource, clock_rea
 
     check_guest_monotonic_across_vcpus(restored_vm)
     assert read_guest_clocksource(restored_vm) == clocksource
+
+
+@pytest.mark.parametrize("clocksource", CLOCK_SOURCES)
+def test_snapshot_before_first_resume_keeps_guest_clock(
+    uvm, microvm_factory, clocksource
+):
+    """Check the snapshot of a microVM that was loaded, but not resumed since.
+
+    Until the first resume restores them, the guest clocks that KVM holds for
+    such a microVM are not those of its guest. Its snapshot carries the ones of
+    the snapshot it was loaded from, so the guest clock continues from there
+    when it is loaded in turn.
+    """
+    boot_args = (
+        "reboot=k panic=1 nomodule swiotlb=noforce console=ttyS0"
+        f" clocksource={clocksource}"
+    )
+
+    vm = uvm
+    vm.spawn()
+    vm.basic_config(vcpu_count=2, mem_size_mib=256, boot_args=boot_args)
+    vm.add_net_iface()
+    vm.start()
+
+    if read_guest_clocksource(vm) != clocksource:
+        pytest.skip(f"Clocksource {clocksource} not available")
+
+    guest_before = read_guest_monotonic(vm)
+    snapshot = vm.snapshot_full()
+    vm.kill()
+
+    unresumed_vm = microvm_factory.build()
+    unresumed_vm.spawn()
+    unresumed_vm.restore_from_snapshot(snapshot, resume=False)
+    pause_seconds = 10
+    time.sleep(pause_seconds)
+    unresumed_snapshot = unresumed_vm.snapshot_full()
+    # KVM reports no TSC deadline before the first resume. That is not the lost
+    # timer interrupt that Firecracker otherwise takes a zero deadline for.
+    assert "MSR_IA32_TSC_DEADLINE is 0" not in unresumed_vm.log_data
+    unresumed_vm.kill()
+
+    restored_vm = microvm_factory.build_from_snapshot(unresumed_snapshot)
+    guest_delta = read_guest_monotonic(restored_vm) - guest_before
+    assert (
+        0 <= guest_delta < pause_seconds / 2
+    ), f"Guest clock moved {guest_delta:.3f}s across a {pause_seconds}s pause"
+
+    check_guest_monotonic_across_vcpus(restored_vm)
+    assert read_guest_clocksource(restored_vm) == clocksource
