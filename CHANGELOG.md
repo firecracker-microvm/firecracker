@@ -12,6 +12,17 @@ and this project adheres to
 
 ### Changed
 
+- [#6589](https://github.com/firecracker-microvm/firecracker/pull/6589): On
+  x86_64, guests no longer see VMX (Intel) or SVM (AMD) in their CPUID unless a
+  custom CPU template sets the bit. Previously, guests without a CPU template,
+  or with a custom one that did not clear the bit, saw it on hosts with nested
+  virtualization enabled. On AMD, CPUID leaf 0x8000000A is zeroed for guests
+  without SVM, including those using the T2A template. Snapshots of guests that
+  see the bit now save their nested virtualization state. On Intel hosts with
+  nested virtualization disabled in KVM, creating a snapshot of a guest whose
+  CPU template sets VMX now fails. We recommend against setting the bit; see
+  [Nested virtualization](docs/prod-host-setup.md#nested-virtualization).
+
 ### Deprecated
 
 ### Removed

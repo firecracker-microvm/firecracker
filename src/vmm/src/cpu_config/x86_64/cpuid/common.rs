@@ -3,11 +3,15 @@
 #![allow(clippy::restriction)]
 
 use crate::arch::x86_64::generated::msr_index::{
-    MSR_IA32_BNDCFGS, MSR_IA32_CR_PAT, MSR_IA32_INT_SSP_TAB, MSR_IA32_PL0_SSP, MSR_IA32_PL1_SSP,
-    MSR_IA32_PL2_SSP, MSR_IA32_PL3_SSP, MSR_IA32_S_CET, MSR_IA32_U_CET, MSR_MTRRdefType,
+    MSR_AMD64_TSC_RATIO, MSR_IA32_BNDCFGS, MSR_IA32_CR_PAT, MSR_IA32_INT_SSP_TAB, MSR_IA32_PL0_SSP,
+    MSR_IA32_PL1_SSP, MSR_IA32_PL2_SSP, MSR_IA32_PL3_SSP, MSR_IA32_S_CET, MSR_IA32_U_CET,
+    MSR_IA32_VMX_BASIC, MSR_IA32_VMX_CR0_FIXED0, MSR_IA32_VMX_CR4_FIXED0,
+    MSR_IA32_VMX_EPT_VPID_CAP, MSR_IA32_VMX_MISC, MSR_IA32_VMX_PROCBASED_CTLS2,
+    MSR_IA32_VMX_TRUE_ENTRY_CTLS, MSR_IA32_VMX_TRUE_EXIT_CTLS, MSR_IA32_VMX_TRUE_PINBASED_CTLS,
+    MSR_IA32_VMX_TRUE_PROCBASED_CTLS, MSR_IA32_VMX_VMCS_ENUM, MSR_IA32_VMX_VMFUNC, MSR_MTRRdefType,
     MSR_MTRRfix4K_C0000, MSR_MTRRfix4K_C8000, MSR_MTRRfix4K_D0000, MSR_MTRRfix4K_D8000,
     MSR_MTRRfix4K_E0000, MSR_MTRRfix4K_E8000, MSR_MTRRfix4K_F0000, MSR_MTRRfix4K_F8000,
-    MSR_MTRRfix16K_80000, MSR_MTRRfix16K_A0000, MSR_MTRRfix64K_00000,
+    MSR_MTRRfix16K_80000, MSR_MTRRfix16K_A0000, MSR_MTRRfix64K_00000, MSR_VM_HSAVE_PA,
 };
 
 /// Error type for [`get_cpuid`].
@@ -65,6 +69,15 @@ pub fn get_vendor_id_from_host() -> Result<[u8; 12], GetCpuidError> {
 /// Shadow Stack
 pub(crate) const SHSTK_BITINDEX: u32 = 7;
 
+/// Virtual Machine Extensions
+const VMX_BITINDEX: u32 = 5;
+
+/// Secure Virtual Machine
+const SVM_BITINDEX: u32 = 2;
+
+/// MSR based TSC rate control
+const TSCRATEMSR_BITINDEX: u32 = 4;
+
 /// Scans through the CPUID and determines if a feature bit is set.
 // TODO: This currently involves a linear search which would be improved
 //       when we'll refactor the cpuid crate.
@@ -83,6 +96,12 @@ macro_rules! cpuid_is_feature_set {
     }};
 }
 pub(crate) use cpuid_is_feature_set;
+
+/// Returns whether the CPUID offers VMX or SVM, i.e. lets the guest run nested guests.
+pub(crate) fn cpuid_has_nested_virt(cpuid: &kvm_bindings::CpuId) -> bool {
+    cpuid_is_feature_set!(cpuid, 0x1, 0, ecx, VMX_BITINDEX)
+        || cpuid_is_feature_set!(cpuid, 0x8000_0001, 0, ecx, SVM_BITINDEX)
+}
 
 /// Returns MSRs to be saved based on CPUID features that are enabled.
 pub(crate) fn msrs_to_save_by_cpuid(cpuid: &kvm_bindings::CpuId) -> Vec<u32> {
@@ -165,6 +184,42 @@ pub(crate) fn msrs_to_save_by_cpuid(cpuid: &kvm_bindings::CpuId) -> Vec<u32> {
     );
     cpuid_msr_dep!(0x7, 0, edx, IBT_BITINDEX, [MSR_IA32_U_CET, MSR_IA32_S_CET]);
 
+    // VMX capability MSRs, so that a restored guest keeps the nested VMX features it saw at boot
+    // rather than those the restoring host offers. Only the ones KVM lets userspace write are
+    // listed (see `vmx_set_vmx_msr()`); the others are derived from these and from CPUID.
+    cpuid_msr_dep!(
+        0x1,
+        0,
+        ecx,
+        VMX_BITINDEX,
+        [
+            MSR_IA32_VMX_BASIC,
+            MSR_IA32_VMX_TRUE_PINBASED_CTLS,
+            MSR_IA32_VMX_TRUE_PROCBASED_CTLS,
+            MSR_IA32_VMX_TRUE_EXIT_CTLS,
+            MSR_IA32_VMX_TRUE_ENTRY_CTLS,
+            MSR_IA32_VMX_MISC,
+            MSR_IA32_VMX_CR0_FIXED0,
+            MSR_IA32_VMX_CR4_FIXED0,
+            MSR_IA32_VMX_VMCS_ENUM,
+            MSR_IA32_VMX_PROCBASED_CTLS2,
+            MSR_IA32_VMX_EPT_VPID_CAP,
+            MSR_IA32_VMX_VMFUNC,
+        ]
+    );
+
+    // Host save area of a nested hypervisor using SVM.
+    cpuid_msr_dep!(0x8000_0001, 0, ecx, SVM_BITINDEX, [MSR_VM_HSAVE_PA]);
+
+    // TSC ratio that a nested hypervisor using SVM sets for its guests.
+    cpuid_msr_dep!(
+        0x8000_000a,
+        0,
+        edx,
+        TSCRATEMSR_BITINDEX,
+        [MSR_AMD64_TSC_RATIO]
+    );
+
     msrs
 }
 
@@ -188,15 +243,20 @@ mod tests {
         );
     }
 
-    fn leaf7_cpuid(ecx: u32, edx: u32) -> kvm_bindings::CpuId {
+    /// Returns a CPUID with a single leaf.
+    fn leaf_cpuid(function: u32, ecx: u32, edx: u32) -> kvm_bindings::CpuId {
         kvm_bindings::CpuId::from_entries(&[kvm_bindings::kvm_cpuid_entry2 {
-            function: 0x7,
+            function,
             index: 0,
             ecx,
             edx,
             ..Default::default()
         }])
         .unwrap()
+    }
+
+    fn leaf7_cpuid(ecx: u32, edx: u32) -> kvm_bindings::CpuId {
+        leaf_cpuid(0x7, ecx, edx)
     }
 
     #[test]
@@ -227,5 +287,21 @@ mod tests {
             let msrs = msrs_to_save_by_cpuid(&cpuid);
             assert!(u_s_cet.iter().chain(&ssp).all(|msr| msrs.contains(msr)));
         }
+    }
+
+    #[test]
+    fn test_msrs_to_save_by_cpuid_nested_virt() {
+        let msrs = msrs_to_save_by_cpuid(&leaf_cpuid(0x1, !(1 << VMX_BITINDEX), 0));
+        assert!(!msrs.contains(&MSR_IA32_VMX_BASIC));
+
+        let msrs = msrs_to_save_by_cpuid(&leaf_cpuid(0x1, 1 << VMX_BITINDEX, 0));
+        assert!(msrs.contains(&MSR_IA32_VMX_BASIC));
+        assert!(msrs.contains(&MSR_IA32_VMX_VMFUNC));
+
+        let msrs = msrs_to_save_by_cpuid(&leaf_cpuid(0x8000_0001, 1 << SVM_BITINDEX, 0));
+        assert_eq!(msrs, vec![MSR_VM_HSAVE_PA]);
+
+        let msrs = msrs_to_save_by_cpuid(&leaf_cpuid(0x8000_000a, 0, 1 << TSCRATEMSR_BITINDEX));
+        assert_eq!(msrs, vec![MSR_AMD64_TSC_RATIO]);
     }
 }

@@ -40,8 +40,18 @@ pub struct CpuConfiguration {
     pub msrs: BTreeMap<u32, u64>,
 }
 
+/// Builds the templated guest CPUID from the CPUID that KVM supports: applies the defaults that
+/// a CPU template can override, then the template.
+pub(crate) fn templated_cpuid(
+    mut supported_cpuid: Cpuid,
+    template: &CustomCpuTemplate,
+) -> Result<Cpuid, CpuConfigurationError> {
+    supported_cpuid.pre_normalize();
+    apply_template_to_cpuid(supported_cpuid, template)
+}
+
 /// Applies the CPUID modifiers from a CPU template.
-pub(crate) fn apply_template_to_cpuid(
+fn apply_template_to_cpuid(
     mut cpuid: Cpuid,
     template: &CustomCpuTemplate,
 ) -> Result<Cpuid, CpuConfigurationError> {
@@ -218,6 +228,39 @@ mod tests {
             apply_template_to_cpuid(empty_cpuid(), &template).unwrap_err(),
             CpuConfigurationError::CpuidFeatureNotSupported(0x3, 0x0)
         );
+    }
+
+    #[test]
+    fn test_templated_cpuid_nested_virt() {
+        const VMX: u32 = 1 << 5;
+        let leaf_1 = CpuidKey::leaf(0x1);
+        let mut entry = CpuidEntry::default();
+        entry.result.ecx = VMX;
+        let supported = Cpuid::Intel(IntelCpuid(BTreeMap::from([(leaf_1.clone(), entry)])));
+        let ecx = |cpuid: &Cpuid| cpuid.inner().get(&leaf_1).unwrap().result.ecx;
+
+        // KVM supports VMX, but an empty template leaves it hidden.
+        let cpuid = templated_cpuid(supported.clone(), &CustomCpuTemplate::default()).unwrap();
+        assert_eq!(ecx(&cpuid), 0);
+
+        // A template that sets VMX turns it back on.
+        let template = CustomCpuTemplate {
+            cpuid_modifiers: vec![CpuidLeafModifier {
+                leaf: 0x1,
+                subleaf: 0x0,
+                flags: KvmCpuidFlags::EMPTY,
+                modifiers: vec![CpuidRegisterModifier {
+                    register: CpuidRegister::Ecx,
+                    bitmap: RegisterValueFilter {
+                        filter: VMX,
+                        value: VMX,
+                    },
+                }],
+            }],
+            ..Default::default()
+        };
+        let cpuid = templated_cpuid(supported, &template).unwrap();
+        assert_eq!(ecx(&cpuid), VMX);
     }
 
     #[test]
