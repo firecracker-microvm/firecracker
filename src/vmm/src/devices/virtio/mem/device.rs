@@ -762,6 +762,7 @@ impl VirtioDevice for VirtioMem {
             q.initialize(&mem)
                 .map_err(ActivateError::QueueMemoryError)?;
         }
+        mem.allocate_discard_records();
 
         self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
         if self.activate_event.write(1).is_err() {

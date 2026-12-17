@@ -185,6 +185,7 @@ fn test_discard_range_on_memfd_notifies_uffd() {
             )
             .unwrap(),
     );
+    mem.allocate_discard_records();
     mem.write(&vec![1; 2 * page_size], GuestAddress(0)).unwrap();
     let region = mem.iter().next().unwrap();
     let host_addr = region.as_ptr() as usize;
