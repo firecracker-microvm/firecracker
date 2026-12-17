@@ -3,10 +3,12 @@
 
 use std::fmt;
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_vec};
 
+use crate::mmds::metrics::{self, MmdsMetrics};
 use crate::mmds::token::{MmdsTokenError as TokenError, TokenAuthority};
 
 /// The Mmds is the Microvm Metadata Service represented as an untyped json.
@@ -19,6 +21,7 @@ pub struct Mmds {
     data_store_limit: usize,
     imds_compat: bool,
     disable_host_get: bool,
+    pub(crate) metrics: Arc<MmdsMetrics>,
 }
 
 /// MMDS version.
@@ -84,6 +87,7 @@ impl Mmds {
             data_store_limit,
             imds_compat: false,
             disable_host_get: false,
+            metrics: metrics::register(),
         })
     }
 

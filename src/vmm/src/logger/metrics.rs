@@ -88,6 +88,7 @@ use crate::devices::virtio::pmem::metrics as pmem_metrics;
 use crate::devices::virtio::rng::metrics as entropy_metrics;
 use crate::devices::virtio::vhost_user_metrics;
 use crate::devices::virtio::vsock::metrics as vsock_metrics;
+use crate::mmds::metrics as mmds_metrics;
 
 /// Static instance used for handling metrics.
 pub static METRICS: Metrics = Metrics::new(FirecrackerMetrics::new());
@@ -614,57 +615,6 @@ impl LoggerSystemMetrics {
     }
 }
 
-/// Metrics for the MMDS functionality.
-#[derive(Debug, Default, Serialize)]
-pub struct MmdsMetrics {
-    /// Number of frames rerouted to MMDS.
-    pub rx_accepted: SharedIncMetric,
-    /// Number of errors while handling a frame through MMDS.
-    pub rx_accepted_err: SharedIncMetric,
-    /// Number of uncommon events encountered while processing packets through MMDS.
-    pub rx_accepted_unusual: SharedIncMetric,
-    /// The number of buffers which couldn't be parsed as valid Ethernet frames by the MMDS.
-    pub rx_bad_eth: SharedIncMetric,
-    /// The number of GET requests with invalid tokens.
-    pub rx_invalid_token: SharedIncMetric,
-    /// The number of GET requests with no tokens.
-    pub rx_no_token: SharedIncMetric,
-    /// The total number of successful receive operations by the MMDS.
-    pub rx_count: SharedIncMetric,
-    /// The total number of bytes sent by the MMDS.
-    pub tx_bytes: SharedIncMetric,
-    /// The total number of successful send operations by the MMDS.
-    pub tx_count: SharedIncMetric,
-    /// The number of errors raised by the MMDS while attempting to send frames/packets/segments.
-    pub tx_errors: SharedIncMetric,
-    /// The number of frames sent by the MMDS.
-    pub tx_frames: SharedIncMetric,
-    /// The number of connections successfully accepted by the MMDS TCP handler.
-    pub connections_created: SharedIncMetric,
-    /// The number of connections cleaned up by the MMDS TCP handler.
-    pub connections_destroyed: SharedIncMetric,
-}
-impl MmdsMetrics {
-    /// Const default construction.
-    pub const fn new() -> Self {
-        Self {
-            rx_accepted: SharedIncMetric::new(),
-            rx_accepted_err: SharedIncMetric::new(),
-            rx_accepted_unusual: SharedIncMetric::new(),
-            rx_bad_eth: SharedIncMetric::new(),
-            rx_invalid_token: SharedIncMetric::new(),
-            rx_no_token: SharedIncMetric::new(),
-            rx_count: SharedIncMetric::new(),
-            tx_bytes: SharedIncMetric::new(),
-            tx_count: SharedIncMetric::new(),
-            tx_errors: SharedIncMetric::new(),
-            tx_frames: SharedIncMetric::new(),
-            connections_created: SharedIncMetric::new(),
-            connections_destroyed: SharedIncMetric::new(),
-        }
-    }
-}
-
 /// Performance metrics related for the moment only to snapshots.
 // These store the duration of creating/loading a snapshot and of
 // pausing/resuming the microVM.
@@ -998,6 +948,7 @@ create_serialize_proxy!(VsockMetricsSerializeProxy, vsock_metrics);
 create_serialize_proxy!(PmemMetricsSerializeProxy, pmem_metrics);
 create_serialize_proxy!(LegacyDevMetricsSerializeProxy, legacy);
 create_serialize_proxy!(MemoryHotplugSerializeProxy, virtio_mem_metrics);
+create_serialize_proxy!(MmdsMetricsSerializeProxy, mmds_metrics);
 
 /// Structure storing all metrics while enforcing serialization support on them.
 #[derive(Debug, Default, Serialize)]
@@ -1028,8 +979,9 @@ pub struct FirecrackerMetrics {
     pub latencies_us: PerformanceMetrics,
     /// Logging related metrics.
     pub logger: LoggerSystemMetrics,
+    #[serde(flatten)]
     /// Metrics specific to MMDS functionality.
-    pub mmds: MmdsMetrics,
+    pub mmds_ser: MmdsMetricsSerializeProxy,
     #[serde(flatten)]
     /// A network device's related metrics.
     pub net_ser: NetMetricsSerializeProxy,
@@ -1078,7 +1030,7 @@ impl FirecrackerMetrics {
             legacy_dev_ser: LegacyDevMetricsSerializeProxy {},
             latencies_us: PerformanceMetrics::new(),
             logger: LoggerSystemMetrics::new(),
-            mmds: MmdsMetrics::new(),
+            mmds_ser: MmdsMetricsSerializeProxy {},
             net_ser: NetMetricsSerializeProxy {},
             patch_api_requests: PatchRequestsMetrics::new(),
             put_api_requests: PutRequestsMetrics::new(),
