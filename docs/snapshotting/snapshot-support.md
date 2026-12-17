@@ -549,7 +549,10 @@ with `clock_realtime requested but not present in the snapshot state`.
 The time a microVM spends paused between `LoadSnapshot` and its first resume is
 hidden from the guest as well: its clocks continue from the snapshot. Loads with
 `clock_realtime: true` are the exception. A snapshot taken before that first
-resume records the guest time of the snapshot that was loaded.
+resume records the guest time of the snapshot that was loaded. Firecracker reads
+the realtime clock for such a snapshot itself, so loading it with
+`clock_realtime: true` does not need a TSC-based clock source on the host that
+created it.
 
 #### Overriding host resources
 

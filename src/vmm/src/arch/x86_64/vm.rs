@@ -47,6 +47,8 @@ pub enum KvmVmError {
     SetClock(kvm_ioctls::Error),
     /// clock_realtime requested but not present in the snapshot state
     ClockRealtimeNotInState,
+    /// clock_realtime requested but not supported by KVM on this host
+    ClockRealtimeNotSupported,
     /// Set IrqChipPicMaster error: {0}
     SetIrqChipPicMaster(kvm_ioctls::Error),
     /// Set IrqChipPicSlave error: {0}
@@ -69,12 +71,15 @@ pub enum KvmVmError {
     ResourceAllocator(#[from] vm_allocator::Error),
 }
 
-/// Guest clocks of a restored snapshot, kept to restore them again when the vCPUs are resumed.
+/// Guest clocks of a loaded snapshot, with the `clock_realtime` request of the load.
 #[derive(Debug)]
 struct GuestClocks {
-    /// Guest kvmclock at snapshot time, in nanoseconds.
-    kvmclock_ns: u64,
-    /// The TSC state of each vCPU in the snapshot.
+    /// The kvmclock, along with the host real time it was read at where KVM reported that.
+    kvmclock: kvm_clock_data,
+    /// Whether the kvmclock is to advance by the real time that passed since the snapshot was
+    /// taken, as `clock_realtime` asks for when loading it.
+    clock_realtime: bool,
+    /// The TSC state of each vCPU.
     tsc: Vec<Option<TscState>>,
 }
 
@@ -90,7 +95,8 @@ pub struct KvmVm {
     xsave2_size: Option<usize>,
     /// Port IO bus
     pub pio_bus: Arc<Bus>,
-    /// Guest clocks to restore again on the next resume, see `KvmVm::keep_guest_clocks`.
+    /// Guest clocks of the snapshot this VM was loaded from, until its first resume restores
+    /// them, see [`KvmVm::keep_guest_clocks`].
     kept_clocks: Mutex<Option<GuestClocks>>,
 }
 
@@ -235,32 +241,67 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Keeps the guest clocks of a restored snapshot, to restore them again when the vCPUs are
-    /// next resumed.
+    /// Keeps the guest clocks of a loaded snapshot for [`KvmVm::restore_guest_clocks`].
     ///
-    /// KVM runs the kvmclock and the TSC of the guest from the moment they are restored, also
-    /// while the vCPUs are paused. Without restoring them again, a guest resumed some time after
-    /// its snapshot was loaded sees all that time pass at once.
-    pub(crate) fn keep_guest_clocks(&self, state: &VmState, vcpu_states: &[VcpuState]) {
+    /// KVM runs the kvmclock and the TSC of the guest from the moment they are written, also
+    /// while the vCPUs are paused. The first resume therefore restores them, right before the
+    /// vCPUs run, so that the guest does not see the time between the load and that resume pass.
+    ///
+    /// `clock_realtime` asks for the kvmclock to advance by the real time that passed since the
+    /// snapshot was taken.
+    ///
+    /// # Errors
+    ///
+    /// When `clock_realtime` is set, but the snapshot does not hold the real time it was taken
+    /// at, or KVM cannot advance the kvmclock by real time. Checking this here makes a request
+    /// that cannot be honored fail the load, not the resume.
+    pub(crate) fn keep_guest_clocks(
+        &self,
+        state: &VmState,
+        vcpu_states: &[VcpuState],
+        clock_realtime: bool,
+    ) -> Result<(), KvmVmError> {
+        if clock_realtime {
+            if state.clock.flags & KVM_CLOCK_REALTIME == 0 {
+                return Err(KvmVmError::ClockRealtimeNotInState);
+            }
+            if !self.supports_clock_realtime() {
+                return Err(KvmVmError::ClockRealtimeNotSupported);
+            }
+        }
+
         *self.kept_clocks.lock().expect("Poisoned lock") = Some(GuestClocks {
-            kvmclock_ns: state.clock.clock,
+            kvmclock: state.clock,
+            clock_realtime,
             tsc: vcpu_states.iter().map(VcpuState::tsc_state).collect(),
         });
+        Ok(())
     }
 
-    /// Restores the guest clocks kept by [`KvmVm::keep_guest_clocks`], if any.
+    /// Whether KVM can advance the kvmclock by the real time that passed since it was read
+    /// (`KVM_CLOCK_REALTIME`, since Linux 5.16).
     ///
-    /// The vCPUs must be paused. The first vCPU moves its TSC back to the value in the snapshot
-    /// and the other vCPUs follow it, so that they all keep running on one TSC.
+    /// For use while loading a snapshot: the seccomp filter that the VMM thread runs under
+    /// afterwards does not allow `KVM_CHECK_EXTENSION`.
+    fn supports_clock_realtime(&self) -> bool {
+        let flags = self.kvm().fd.check_extension_int(Cap::AdjustClock);
+        u32::try_from(flags).is_ok_and(|flags| flags & KVM_CLOCK_REALTIME != 0)
+    }
+
+    /// Restores the guest clocks kept by [`KvmVm::keep_guest_clocks`], if any, and forgets
+    /// them: only the first resume after a snapshot load restores guest clocks.
     ///
-    /// The kvmclock follows that TSC, so that the two guest clocks stay in step: it is set as far
-    /// past its value in the snapshot as the TSC is by then, which is the time the other vCPUs
-    /// took to follow it.
+    /// The vCPUs must be paused.
     pub(crate) fn restore_guest_clocks(&self) -> Result<(), VmmError> {
         let mut kept = self.kept_clocks.lock().expect("Poisoned lock");
         let Some(clocks) = kept.as_ref() else {
             return Ok(());
         };
+
+        // Step 1: Restore the TSC of each vCPU, and with it the TSC deadline.
+        //
+        // The first vCPU sets its TSC to its value in the snapshot and the other vCPUs follow
+        // it, so that they all run on one TSC.
         let mut handles = self.vcpus_handles();
         let mut states = handles
             .iter_mut()
@@ -270,30 +311,49 @@ impl KvmVm {
             Some((handle, state)) => handle.restore_clock(TscRestore::Lead(state))?,
             None => None,
         };
-        // The TSC runs on while the other vCPUs follow it, so count that time in. Setting the
-        // kvmclock before they have would make KVM stop deriving it from the TSC for a while.
-        let first_at_ns = get_time_ns(ClockType::Monotonic);
+        let led_at_ns = get_time_ns(ClockType::Monotonic);
         for (handle, state) in states {
             handle.restore_clock(TscRestore::Follow { offset, state })?;
         }
-        let ahead_ns = get_time_ns(ClockType::Monotonic) - first_at_ns;
-        self.fd()
-            .set_clock(&kvm_clock_data {
+
+        // Step 2: Restore the kvmclock.
+        //
+        // Setting it before all vCPUs run on one TSC would make KVM stop deriving it from the
+        // TSC for a while.
+        let kvmclock = if clocks.clock_realtime {
+            // KVM adds the real time that passed since the snapshot was taken.
+            kvm_clock_data {
+                clock: clocks.kvmclock.clock,
+                realtime: clocks.kvmclock.realtime,
+                flags: KVM_CLOCK_REALTIME,
+                ..Default::default()
+            }
+        } else {
+            // The TSC ran on while the other vCPUs followed it. Count that time in, so that
+            // the two guest clocks stay in step.
+            let ahead_ns = get_time_ns(ClockType::Monotonic) - led_at_ns;
+            kvm_clock_data {
                 // The kvmclock counts nanoseconds of guest uptime: one that overflows here, 584
                 // years of it, can only come from a malformed snapshot.
-                clock: clocks.kvmclock_ns.strict_add(ahead_ns),
+                clock: clocks.kvmclock.clock.strict_add(ahead_ns),
                 ..Default::default()
-            })
+            }
+        };
+        self.fd()
+            .set_clock(&kvmclock)
             .map_err(|err| VmError::Arch(KvmVmError::SetClock(err)))?;
+
         *kept = None;
         Ok(())
     }
 
-    /// Copies the guest clocks kept by [`KvmVm::keep_guest_clocks`], if any, into `state` and
-    /// `vcpu_states`.
+    /// Puts the guest clocks kept by [`KvmVm::keep_guest_clocks`], if any, into the snapshot
+    /// that `state` and `vcpu_states` are for.
     ///
-    /// A snapshot of a restored microVM that was never resumed then carries the guest clocks of
-    /// the snapshot it was restored from.
+    /// Until [`KvmVm::restore_guest_clocks`] writes them, the guest clocks that KVM holds are not
+    /// those of the guest, so what was read from it for the snapshot is replaced. The guest of a
+    /// microVM that was not resumed since its snapshot was loaded is still at the time of that
+    /// snapshot.
     pub(crate) fn save_kept_guest_clocks(
         &self,
         state: &mut VmState,
@@ -303,9 +363,24 @@ impl KvmVm {
         let Some(clocks) = kept.as_ref() else {
             return;
         };
-        // The guest is still at the saved kvmclock. Keep this host's timestamp and flags so a
-        // realtime restore advances from this snapshot, not its parent.
-        state.clock.clock = clocks.kvmclock_ns;
+
+        // The kvmclock, as the first resume would set it now. Record the real time of this
+        // snapshot with it, so that a later `clock_realtime` load advances the kvmclock from
+        // this snapshot and not from the one that was loaded.
+        let realtime = get_time_ns(ClockType::Real);
+        let since_loaded_snapshot_ns = if clocks.clock_realtime {
+            realtime.saturating_sub(clocks.kvmclock.realtime)
+        } else {
+            0
+        };
+        state.clock = kvm_clock_data {
+            // KVM does the same sum when it sets a kvmclock with `KVM_CLOCK_REALTIME`.
+            clock: clocks.kvmclock.clock.wrapping_add(since_loaded_snapshot_ns),
+            realtime,
+            flags: KVM_CLOCK_REALTIME,
+            ..Default::default()
+        };
+
         for (vcpu_state, tsc) in vcpu_states.iter_mut().zip(&clocks.tsc) {
             if let Some(tsc) = *tsc {
                 vcpu_state.set_tsc_state(tsc);
@@ -416,19 +491,46 @@ mod tests {
 
     use kvm_bindings::{
         KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
-        KVM_PIT_SPEAKER_DUMMY,
+        KVM_PIT_SPEAKER_DUMMY, kvm_clock_data,
     };
     use kvm_ioctls::Cap;
+    use utils::time::{ClockType, get_time_ns};
 
     use crate::arch::KvmVmError;
     use crate::arch::x86_64::generated::msr_index::MSR_IA32_TSC;
     use crate::arch::x86_64::vcpu::KvmVcpu;
     use crate::arch::x86_64::vcpu::tests::msrs_from_entries;
+    use crate::arch::x86_64::vm::KvmVm;
     use crate::seccomp::get_empty_filters;
     use crate::vstate::bus::BusDevice;
     use crate::vstate::vcpu::VcpuState;
     use crate::vstate::vm::VmState;
     use crate::vstate::vm::tests::{setup_vm, setup_vm_with_memory};
+
+    const MINUTE_NS: u64 = 60_000_000_000;
+    const HOUR_NS: u64 = 60 * MINUTE_NS;
+
+    /// Reads the kvmclock of `vm`.
+    fn kvmclock(vm: &KvmVm) -> u64 {
+        vm.fd().get_clock().unwrap().clock
+    }
+
+    /// Returns the state of a VM whose kvmclock is `clock`, as saved an hour ago.
+    fn state_with_kvmclock(clock: u64) -> VmState {
+        let mut state = VmState::default();
+        state.clock.clock = clock;
+        state.clock.realtime = get_time_ns(ClockType::Real) - HOUR_NS;
+        state.clock.flags = KVM_CLOCK_REALTIME;
+        state
+    }
+
+    /// Returns the state of a vCPU whose TSC is `tsc`.
+    fn state_with_tsc(tsc: u64) -> VcpuState {
+        VcpuState {
+            saved_msrs: vec![msrs_from_entries(&[(MSR_IA32_TSC, tsc)])],
+            ..Default::default()
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
@@ -576,59 +678,158 @@ mod tests {
     }
 
     #[test]
+    fn test_keep_guest_clocks_clock_realtime() {
+        // KVM can advance the kvmclock by real time since Linux 5.16.
+        let clock_realtime_supported = setup_vm()
+            .fd()
+            .set_clock(&kvm_clock_data {
+                flags: KVM_CLOCK_REALTIME,
+                ..Default::default()
+            })
+            .is_ok();
+        let vm = setup_vm();
+
+        // A snapshot without the real time it was taken at cannot be loaded with
+        // `clock_realtime`, but can be without.
+        let mut state = state_with_kvmclock(42);
+        state.clock.flags &= !KVM_CLOCK_REALTIME;
+        assert_eq!(
+            vm.keep_guest_clocks(&state, &[], true),
+            Err(KvmVmError::ClockRealtimeNotInState)
+        );
+        vm.keep_guest_clocks(&state, &[], false).unwrap();
+
+        // A snapshot with it can, where KVM can do what `clock_realtime` asks for.
+        let state = state_with_kvmclock(42);
+        let res = vm.keep_guest_clocks(&state, &[], true);
+        if clock_realtime_supported {
+            res.unwrap();
+        } else {
+            assert_eq!(res, Err(KvmVmError::ClockRealtimeNotSupported));
+        }
+    }
+
+    #[test]
     fn test_restore_guest_clocks() {
         let vm = setup_vm();
+        let ns_since = |vm: &KvmVm, clock: u64| kvmclock(vm).checked_sub(clock);
         // A snapshot whose kvmclock is far from the one of a VM created a moment ago.
-        let mut snapshot = VmState::default();
-        snapshot.clock.clock = 1 << 50;
-        vm.keep_guest_clocks(&snapshot, &[]);
+        let snapshot = state_with_kvmclock(1 << 50);
 
-        // This VM has no vCPU threads, so only the kvmclock is restored: it runs on from the
-        // kept value.
+        // A VM that was not loaded from a snapshot has no guest clocks to restore.
         vm.restore_guest_clocks().unwrap();
-        let elapsed = vm.fd().get_clock().unwrap().clock - snapshot.clock.clock;
+        assert!(kvmclock(&vm) < MINUTE_NS);
+
+        // Keeping the guest clocks of a snapshot does not write them.
+        vm.keep_guest_clocks(&snapshot, &[], false).unwrap();
+        assert!(kvmclock(&vm) < MINUTE_NS);
+
+        // The first resume does. This VM has no vCPU threads, so only the kvmclock is restored:
+        // it runs on from its value in the snapshot.
+        vm.restore_guest_clocks().unwrap();
+        assert!(ns_since(&vm, snapshot.clock.clock).is_some_and(|ns| ns < MINUTE_NS));
+
+        // Later resumes leave the kvmclock where it is.
+        let later = 1 << 40;
+        vm.fd()
+            .set_clock(&kvm_clock_data {
+                clock: later,
+                ..Default::default()
+            })
+            .unwrap();
+        vm.restore_guest_clocks().unwrap();
+        assert!(ns_since(&vm, later).is_some_and(|ns| ns < MINUTE_NS));
+    }
+
+    #[test]
+    fn test_restore_guest_clocks_clock_realtime() {
+        let vm = setup_vm();
+        if !vm.supports_clock_realtime() {
+            eprintln!("Skipping: KVM cannot advance the kvmclock by real time");
+            return;
+        }
+        // A snapshot taken an hour ago.
+        let snapshot = state_with_kvmclock(1 << 50);
+
+        // The first resume sets the kvmclock an hour past its value in the snapshot.
+        vm.keep_guest_clocks(&snapshot, &[], true).unwrap();
+        vm.restore_guest_clocks().unwrap();
+        let elapsed = kvmclock(&vm) - snapshot.clock.clock;
         assert!(
-            elapsed < 60_000_000_000,
-            "kvmclock is {elapsed} ns past the restored value"
+            (HOUR_NS..HOUR_NS + MINUTE_NS).contains(&elapsed),
+            "kvmclock is {elapsed} ns past its value in the snapshot"
         );
     }
 
     #[test]
     fn test_save_kept_guest_clocks() {
         let vm = setup_vm();
-        let state_with_tsc = |tsc| VcpuState {
-            saved_msrs: vec![msrs_from_entries(&[(MSR_IA32_TSC, tsc)])],
-            ..Default::default()
+        // What a new snapshot reads from KVM.
+        let from_kvm = || {
+            let mut state = VmState::default();
+            state.clock.clock = 2000;
+            state.clock.realtime = 3000;
+            (state, vec![state_with_tsc(1000), state_with_tsc(1001)])
         };
-        let mut vcpu_states = vec![state_with_tsc(1000), state_with_tsc(1001)];
-        // A new snapshot, with its own guest kvmclock, host timestamp and flags.
-        let mut state = VmState::default();
-        state.clock.clock = 2000;
-        state.clock.realtime = 3000;
-        state.clock.flags = KVM_CLOCK_REALTIME;
+        // Saves the kept guest clocks into such a snapshot. Also returns the real time before
+        // and after.
+        let save = |vm: &KvmVm| {
+            let (mut state, mut vcpu_states) = from_kvm();
+            let before = get_time_ns(ClockType::Real);
+            vm.save_kept_guest_clocks(&mut state, &mut vcpu_states);
+            let after = get_time_ns(ClockType::Real);
+            (state, vcpu_states, before..=after)
+        };
 
-        // Nothing is kept yet, so the snapshot keeps its own clocks.
-        vm.save_kept_guest_clocks(&mut state, &mut vcpu_states);
+        // A VM that was not loaded from a snapshot keeps no guest clocks: the snapshot has the
+        // ones of KVM.
+        let (state, vcpu_states, _) = save(&vm);
         assert_eq!(vcpu_states[0].tsc_state().unwrap().tsc, 1000);
         assert_eq!(state.clock.clock, 2000);
+        assert_eq!(state.clock.realtime, 3000);
 
-        // While guest clocks are kept, the snapshot takes the guest clocks to restore, but
-        // keeps its own host timestamp and flags.
-        let mut restored = VmState::default();
-        restored.clock.clock = 42;
-        vm.keep_guest_clocks(&restored, &[state_with_tsc(5), VcpuState::default()]);
-        vm.save_kept_guest_clocks(&mut state, &mut vcpu_states);
+        // Until the first resume, the snapshot has the guest clocks of the loaded snapshot. It
+        // records the real time it is taken at with them.
+        let loaded = state_with_kvmclock(42);
+        vm.keep_guest_clocks(&loaded, &[state_with_tsc(5), VcpuState::default()], false)
+            .unwrap();
+        let (state, vcpu_states, now) = save(&vm);
         assert_eq!(vcpu_states[0].tsc_state().unwrap().tsc, 5);
         assert_eq!(vcpu_states[1].tsc_state().unwrap().tsc, 1001);
         assert_eq!(state.clock.clock, 42);
-        assert_eq!(state.clock.realtime, 3000);
+        assert!(now.contains(&state.clock.realtime));
         assert_eq!(state.clock.flags, KVM_CLOCK_REALTIME);
 
-        // Once the clocks are written to KVM, a snapshot keeps its own clocks again.
+        // After the first resume, a snapshot has the guest clocks of KVM again.
         vm.restore_guest_clocks().unwrap();
-        vcpu_states[0] = state_with_tsc(1000);
-        vm.save_kept_guest_clocks(&mut state, &mut vcpu_states);
+        let (state, vcpu_states, _) = save(&vm);
         assert_eq!(vcpu_states[0].tsc_state().unwrap().tsc, 1000);
+        assert_eq!(state.clock.clock, 2000);
+        assert_eq!(state.clock.realtime, 3000);
+    }
+
+    #[test]
+    fn test_save_kept_guest_clocks_clock_realtime() {
+        let vm = setup_vm();
+        if !vm.supports_clock_realtime() {
+            eprintln!("Skipping: KVM cannot advance the kvmclock by real time");
+            return;
+        }
+        // A snapshot taken an hour ago, loaded with `clock_realtime`.
+        let loaded = state_with_kvmclock(42);
+        vm.keep_guest_clocks(&loaded, &[], true).unwrap();
+
+        // The first resume would advance the kvmclock by the real time that passed since the
+        // loaded snapshot was taken. A snapshot taken before has the kvmclock that far ahead.
+        let mut state = VmState::default();
+        let before = get_time_ns(ClockType::Real);
+        vm.save_kept_guest_clocks(&mut state, &mut []);
+        let after = get_time_ns(ClockType::Real);
+        assert!((before..=after).contains(&state.clock.realtime));
+        assert_eq!(
+            state.clock.clock,
+            loaded.clock.clock + (state.clock.realtime - loaded.clock.realtime)
+        );
     }
 
     /// Bus device that reports each write to it.
@@ -724,7 +925,8 @@ mod tests {
                 vcpu.set_tsc_offset(offset.wrapping_add_unsigned(paused_s * tsc_hz))
                     .unwrap();
             }
-            vm.keep_guest_clocks(&vm.save_state().unwrap(), &states);
+            vm.keep_guest_clocks(&vm.save_state().unwrap(), &states, false)
+                .unwrap();
 
             // The guest reports that it runs, then spins. Maskable interrupts are disabled
             // (IF=0), so a timer interrupt stays pending in the IRR.

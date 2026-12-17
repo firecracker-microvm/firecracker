@@ -649,7 +649,11 @@ pub fn build_microvm_from_snapshot(
     // KVM runs the guest clocks from the moment they are restored. Unless the microVM is resumed
     // right away, or is asked to catch up with real time, restore them again on resume.
     if defer_clocks {
-        kvm_vm.keep_guest_clocks(&microvm_state.vm_state, &microvm_state.vcpu_states);
+        kvm_vm.keep_guest_clocks(
+            &microvm_state.vm_state,
+            &microvm_state.vcpu_states,
+            clock_realtime,
+        )?;
     }
 
     // Restore the boot source config paths.

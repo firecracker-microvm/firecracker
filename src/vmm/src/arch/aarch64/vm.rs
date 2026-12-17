@@ -36,7 +36,8 @@ pub struct KvmVm {
     pub common: VmCommon,
     // On aarch64 we need to keep around the fd obtained by creating the VGIC device.
     irqchip_handle: OnceLock<crate::arch::aarch64::gic::GICDevice>,
-    // Guest counters to write again on the next resume, see `KvmVm::keep_guest_clocks`.
+    // Guest counters of the snapshot this VM was loaded from, until its first resume restores
+    // them, see `KvmVm::keep_guest_clocks`.
     kept_counters: Mutex<Option<Aarch64RegisterVec>>,
 }
 
@@ -51,6 +52,8 @@ pub enum KvmVmError {
     RestoreGic(crate::arch::aarch64::gic::GicError),
     /// Failed to restore resource allocator: {0}
     ResourceAllocator(#[from] vm_allocator::Error),
+    /// clock_realtime is not supported on aarch64.
+    ClockRealtimeNotSupported,
 }
 
 impl KvmVm {
@@ -151,26 +154,41 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Keeps the guest counters of a restored snapshot, to write them again when the vCPUs are
-    /// next resumed.
+    /// Keeps the guest counters of a loaded snapshot for [`KvmVm::restore_guest_clocks`].
     ///
-    /// Restoring the vCPU registers starts the guest counters, and KVM keeps them counting while
-    /// the vCPUs are paused. Without writing them again, a guest resumed some time after its
-    /// snapshot was loaded sees all that time pass at once, as if every vCPU had stalled for that
-    /// long, and reports RCU stalls.
+    /// KVM runs the guest counters from the moment they are written, also while the vCPUs are
+    /// paused. The first resume therefore restores them, right before the vCPUs run. Otherwise
+    /// the guest would see the time between the load and that resume pass at once, as if every
+    /// vCPU had stalled for that long, and report RCU stalls.
     ///
     /// KVM keeps one offset per counter for the whole VM, so the counters of the first vCPU stand
     /// for those of all vCPUs.
-    pub(crate) fn keep_guest_clocks(&self, _: &VmState, vcpu_states: &[VcpuState]) {
+    ///
+    /// # Errors
+    ///
+    /// When `clock_realtime` is set: aarch64 has no guest clock that KVM can advance by the
+    /// real time that passed since the snapshot was taken.
+    pub(crate) fn keep_guest_clocks(
+        &self,
+        _: &VmState,
+        vcpu_states: &[VcpuState],
+        clock_realtime: bool,
+    ) -> Result<(), KvmVmError> {
+        if clock_realtime {
+            return Err(KvmVmError::ClockRealtimeNotSupported);
+        }
+
         let vcpu0 = vcpu_states
             .first()
             .expect("a microVM has at least one vCPU");
         *self.kept_counters.lock().expect("Poisoned lock") = Some(vcpu0.counters());
+        Ok(())
     }
 
-    /// Writes the guest counters kept by [`KvmVm::keep_guest_clocks`], if any, on vCPU 0.
+    /// Restores the guest counters kept by [`KvmVm::keep_guest_clocks`], if any, and forgets
+    /// them: only the first resume after a snapshot load restores guest clocks.
     ///
-    /// The vCPUs must be paused. Writing the counters on one vCPU moves them for all vCPUs.
+    /// The vCPUs must be paused. Writing the counters on vCPU 0 moves them for all vCPUs.
     pub(crate) fn restore_guest_clocks(&self) -> Result<(), VmmError> {
         let mut kept = self.kept_counters.lock().expect("Poisoned lock");
         let Some(counters) = kept.as_ref() else {
@@ -184,11 +202,13 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Copies the guest counters kept by [`KvmVm::keep_guest_clocks`], if any, into
-    /// `vcpu_states`.
+    /// Puts the guest counters kept by [`KvmVm::keep_guest_clocks`], if any, into the snapshot
+    /// that `vcpu_states` are for.
     ///
-    /// A snapshot of a restored microVM that was never resumed then carries the guest counters of
-    /// the snapshot it was restored from.
+    /// Until [`KvmVm::restore_guest_clocks`] writes them, the guest counters that KVM holds are
+    /// not those of the guest, so what was read from it for the snapshot is replaced. The guest
+    /// of a microVM that was not resumed since its snapshot was loaded is still at the time of
+    /// that snapshot.
     pub(crate) fn save_kept_guest_clocks(&self, _: &mut VmState, vcpu_states: &mut [VcpuState]) {
         let kept = self.kept_counters.lock().expect("Poisoned lock");
         let Some(counters) = kept.as_ref() else {
@@ -241,20 +261,37 @@ mod tests {
     }
 
     #[test]
+    fn test_keep_guest_clocks_rejects_clock_realtime() {
+        let vm = setup_vm_with_memory(0x1000);
+        let loaded = [state_with(&[(KVM_REG_ARM_TIMER_CNT, 5)])];
+
+        assert_eq!(
+            vm.keep_guest_clocks(&VmState::default(), &loaded, true),
+            Err(KvmVmError::ClockRealtimeNotSupported)
+        );
+        vm.keep_guest_clocks(&VmState::default(), &loaded, false)
+            .unwrap();
+    }
+
+    #[test]
     fn test_save_kept_guest_clocks() {
         let vm = setup_vm_with_memory(0x1000);
         let mut vm_state = VmState::default();
+        // What a new snapshot reads from KVM.
         let mut states = vec![
             state_with(&[(KVM_REG_ARM_TIMER_CNT, 1000), (MIDR_EL1, 7)]),
             state_with(&[(KVM_REG_ARM_TIMER_CNT, 1001), (MIDR_EL1, 7)]),
         ];
 
-        // Nothing is kept yet, so the states keep their own counters.
+        // A VM that was not loaded from a snapshot keeps no guest counters: the snapshot has the
+        // ones of KVM.
         vm.save_kept_guest_clocks(&mut vm_state, &mut states);
         assert_eq!(reg_value(&states[0], KVM_REG_ARM_TIMER_CNT), 1000);
         assert_eq!(reg_value(&states[1], KVM_REG_ARM_TIMER_CNT), 1001);
 
-        vm.keep_guest_clocks(&vm_state, &[state_with(&[(KVM_REG_ARM_TIMER_CNT, 5)])]);
+        // Until the first resume, the snapshot has the guest counters of the loaded snapshot.
+        let loaded = [state_with(&[(KVM_REG_ARM_TIMER_CNT, 5)])];
+        vm.keep_guest_clocks(&vm_state, &loaded, false).unwrap();
         vm.save_kept_guest_clocks(&mut vm_state, &mut states);
         for state in &states {
             assert_eq!(reg_value(state, KVM_REG_ARM_TIMER_CNT), 5);
