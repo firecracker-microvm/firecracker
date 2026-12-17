@@ -488,6 +488,10 @@ pub struct PutRequestsMetrics {
     pub device_passthrough_count: SharedIncMetric,
     /// Number of failures in attaching a passthrough device.
     pub device_passthrough_fails: SharedIncMetric,
+    /// Number of PUTs for configuring the pvpanic device.
+    pub pvpanic_count: SharedIncMetric,
+    /// Number of failures in configuring the pvpanic device.
+    pub pvpanic_fails: SharedIncMetric,
 }
 impl PutRequestsMetrics {
     /// Const default construction.
@@ -523,6 +527,8 @@ impl PutRequestsMetrics {
             hotplug_memory_fails: SharedIncMetric::new(),
             device_passthrough_count: SharedIncMetric::new(),
             device_passthrough_fails: SharedIncMetric::new(),
+            pvpanic_count: SharedIncMetric::new(),
+            pvpanic_fails: SharedIncMetric::new(),
         }
     }
 }
