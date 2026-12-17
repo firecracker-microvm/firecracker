@@ -215,6 +215,7 @@ impl ParsedRequest {
                 }
                 VmmData::BalloonStats(stats) => Self::success_response_with_data(stats),
                 VmmData::VirtioMemStatus(data) => Self::success_response_with_data(data),
+                VmmData::SnapshotMemory(data) => Self::success_response_with_data(data),
                 VmmData::HintingStatus(hinting_status) => {
                     Self::success_response_with_data(hinting_status)
                 }
@@ -392,6 +393,7 @@ pub mod tests {
     use vmm::vmm_config::enclave::EnclaveConfig;
     use vmm::vmm_config::instance_info::InstanceInfo;
     use vmm::vmm_config::machine_config::MachineConfig;
+    use vmm::vmm_config::snapshot::{SnapshotMemoryLayout, SnapshotMemoryResponse};
 
     use super::*;
 
@@ -638,6 +640,9 @@ pub mod tests {
                 VmmData::VirtioMemStatus(data) => {
                     http_response(&serde_json::to_string(data).unwrap(), 200)
                 }
+                VmmData::SnapshotMemory(data) => {
+                    http_response(&serde_json::to_string(data).unwrap(), 200)
+                }
                 VmmData::HintingStatus(status) => {
                     http_response(&serde_json::to_string(status).unwrap(), 200)
                 }
@@ -675,6 +680,9 @@ pub mod tests {
         }));
         verify_ok_response_with(VmmData::HintingStatus(HintingStatus {
             ..Default::default()
+        }));
+        verify_ok_response_with(VmmData::SnapshotMemory(SnapshotMemoryResponse {
+            memory: SnapshotMemoryLayout::new(4096, Default::default(), Default::default()),
         }));
         verify_ok_response_with(VmmData::Empty);
         verify_ok_response_with(VmmData::EnclaveConfiguration(EnclaveConfig::default()));
