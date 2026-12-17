@@ -90,13 +90,25 @@ impl TryFrom<&Request> for ParsedRequest {
             (Method::Get, "", None) => parse_get_instance_info(),
             (Method::Get, "balloon", None) => parse_get_balloon(path_tokens),
             (Method::Get, "enclave", None) => parse_get_enclave(path_tokens),
-            (Method::Get, "version", None) => parse_get_version(),
-            (Method::Get, "vm", None) if path_tokens.next() == Some("config") => {
+            (Method::Get, "version", None) if path_tokens.all(|token| token.is_empty()) => {
+                parse_get_version()
+            }
+            (Method::Get, "vm", None)
+                if path_tokens.next() == Some("config")
+                    && path_tokens.all(|token| token.is_empty()) =>
+            {
                 Ok(ParsedRequest::new_sync(VmmAction::GetFullVmConfig))
             }
-            (Method::Get, "machine-config", None) => parse_get_machine_config(),
-            (Method::Get, "mmds", None) => parse_get_mmds(),
-            (Method::Get, "hotplug", None) if path_tokens.next() == Some("memory") => {
+            (Method::Get, "machine-config", None) if path_tokens.all(|token| token.is_empty()) => {
+                parse_get_machine_config()
+            }
+            (Method::Get, "mmds", None) if path_tokens.all(|token| token.is_empty()) => {
+                parse_get_mmds()
+            }
+            (Method::Get, "hotplug", None)
+                if path_tokens.next() == Some("memory")
+                    && path_tokens.all(|token| token.is_empty()) =>
+            {
                 parse_get_memory_hotplug()
             }
             (Method::Get, _, Some(_)) => method_to_error(Method::Get),
@@ -783,6 +795,51 @@ pub mod tests {
         connection.try_read().unwrap();
         let req = connection.pop_parsed_request().unwrap();
         ParsedRequest::try_from(&req).unwrap();
+    }
+
+    #[test]
+    fn test_try_from_get_rejects_extra_path_segments() {
+        let parse = |endpoint: &str| {
+            let (mut sender, receiver) = UnixStream::pair().unwrap();
+            let mut connection = HttpConnection::new(receiver);
+            sender
+                .write_all(http_request("GET", endpoint, None).as_bytes())
+                .unwrap();
+            connection.try_read().unwrap();
+            let req = connection.pop_parsed_request().unwrap();
+            ParsedRequest::try_from(&req)
+        };
+
+        for endpoint in [
+            "/mmds/extra",
+            "/version/extra",
+            "/machine-config/extra",
+            "/vm/config/extra",
+            "/hotplug/memory/extra",
+        ] {
+            assert!(
+                matches!(
+                    parse(endpoint),
+                    Err(RequestError::InvalidPathMethod(_, Method::Get))
+                ),
+                "GET {endpoint} should be rejected as an invalid path"
+            );
+        }
+
+        for endpoint in [
+            "/mmds",
+            "/mmds/",
+            "/version",
+            "/version/",
+            "/machine-config",
+            "/machine-config/",
+            "/vm/config",
+            "/vm/config/",
+            "/hotplug/memory",
+            "/hotplug/memory/",
+        ] {
+            parse(endpoint).unwrap();
+        }
     }
 
     #[test]
