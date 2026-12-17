@@ -877,8 +877,8 @@ mod tests {
                 vcpu.restore_state(&state).unwrap();
                 states.push(state);
 
-                // The load starts the TSC of the vCPU at its saved value, and it runs on for as
-                // long as the microVM stays paused.
+                // The load leaves the vCPU on the TSC that KVM started when it created the
+                // vCPU, which runs on for as long as the microVM stays paused.
                 let offset = vcpu.get_tsc_offset().unwrap();
                 vcpu.set_tsc_offset(offset.wrapping_add_unsigned(paused_s * tsc_hz))
                     .unwrap();
@@ -945,9 +945,9 @@ mod tests {
             Some(pending.collect())
         };
 
-        // Resumed right after the load, the second vCPU goes from a TSC of 60 seconds to the 120
-        // seconds of the first one, past its deadline: both timers are overdue. A deadline
-        // armed before the TSC is final would be due in about 59 seconds on the second vCPU.
+        // Resumed right after the load, the vCPUs go from a TSC near 0 to 120 seconds, past
+        // their deadline: both timers are overdue. A deadline armed before the TSC is final
+        // would be due in about 119 seconds.
         let Some(pending) = timers_pending(0, [120, 60]) else {
             eprintln!("Skipping: KVM TSC offset attribute unavailable");
             return;
