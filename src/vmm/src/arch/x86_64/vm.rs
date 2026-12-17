@@ -411,17 +411,21 @@ impl fmt::Debug for VmState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Barrier, Mutex, mpsc};
+    use std::time::{Duration, SystemTime};
+
     use kvm_bindings::{
         KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
         KVM_PIT_SPEAKER_DUMMY,
     };
     use kvm_ioctls::Cap;
-    use std::time::SystemTime;
 
     use crate::arch::KvmVmError;
     use crate::arch::x86_64::generated::msr_index::MSR_IA32_TSC;
     use crate::arch::x86_64::vcpu::KvmVcpu;
     use crate::arch::x86_64::vcpu::tests::msrs_from_entries;
+    use crate::seccomp::get_empty_filters;
+    use crate::vstate::bus::BusDevice;
     use crate::vstate::vcpu::VcpuState;
     use crate::vstate::vm::VmState;
     use crate::vstate::vm::tests::{setup_vm, setup_vm_with_memory};
@@ -625,5 +629,176 @@ mod tests {
         vcpu_states[0] = state_with_tsc(1000);
         vm.save_kept_guest_clocks(&mut state, &mut vcpu_states);
         assert_eq!(vcpu_states[0].tsc_state().unwrap().tsc, 1000);
+    }
+
+    /// Bus device that reports each write to it.
+    struct WriteReporter(mpsc::Sender<()>);
+
+    impl BusDevice for WriteReporter {
+        fn write(&mut self, _base: u64, _offset: u64, _data: &[u8]) -> Option<Arc<Barrier>> {
+            self.0.send(()).unwrap();
+            None
+        }
+    }
+
+    #[test]
+    fn test_restore_guest_clocks_arms_timers_on_final_tsc() {
+        use kvm_bindings::KVM_MP_STATE_RUNNABLE;
+        use vm_memory::{Bytes, GuestAddress};
+        use zerocopy::IntoBytes;
+
+        use crate::arch::x86_64::generated::msr_index::MSR_IA32_TSC_DEADLINE;
+        use crate::cpu_config::x86_64::cpuid::Cpuid;
+        use crate::utils::byte_order;
+
+        // Spurious interrupt vector register (SVR).
+        const SPURIOUS_VECTOR_REG_OFFSET: usize = 0xf0;
+        const APIC_ENABLED: u32 = 1 << 8;
+
+        // Local vector table (LVT) timer register.
+        const LVT_TIMER_REG_OFFSET: usize = 0x320;
+        const TIMER_MODE_TSC_DEADLINE: u32 = 0b10 << 17;
+        const TIMER_VECTOR: u32 = 0xec; // Interrupt vector for the local APIC timer.
+
+        // Interrupt request register (IRR).
+        // There is one 32-bit register every 16 bytes, with one bit per vector.
+        const IRR_BASE_OFFSET: usize = 0x200;
+        const TIMER_IRR_OFFSET: usize = IRR_BASE_OFFSET + (TIMER_VECTOR as usize / 32) * 16;
+        const TIMER_IRR_MASK: u32 = 1 << (TIMER_VECTOR % 32);
+
+        // I/O port that the guest writes to once it runs.
+        const GUEST_RAN_PORT: u8 = 0xff;
+
+        // Loads two vCPUs whose saved TSCs are `tscs` seconds, both with a TSC deadline at 119
+        // seconds, and resumes them `paused_s` seconds later. Returns whether each one has its
+        // timer interrupt pending by then.
+        let timers_pending = |paused_s: u64, tscs: [u64; 2]| -> Option<Vec<bool>> {
+            let vm = setup_vm_with_memory(0x1000);
+            let cpuid = Cpuid::try_from(vm.kvm().supported_cpuid.clone()).unwrap();
+            let mut vcpus = vm.create_vcpus(2).unwrap();
+            if !vcpus[0].kvm_vcpu.supports_tsc_offset_attr() {
+                return None;
+            }
+            let tsc_hz = u64::from(vcpus[0].kvm_vcpu.get_tsc_khz().unwrap()) * 1000;
+
+            // Step 1: Load the vCPUs, as from a snapshot.
+            let mut states = Vec::new();
+            for (vcpu, tsc) in vcpus.iter_mut().zip(tscs) {
+                let vcpu = &mut vcpu.kvm_vcpu;
+                vcpu.configure_cpuid(&cpuid, 2, false).unwrap();
+                let mut state = vcpu.save_state().unwrap();
+
+                // Make the vCPU runnable with its entry point at guest physical address 0.
+                state.sregs.cs.base = 0;
+                state.sregs.cs.selector = 0;
+                state.regs.rip = 0;
+                state.mp_state.mp_state = KVM_MP_STATE_RUNNABLE;
+
+                // Enable the local APIC and configure its TSC-deadline timer.
+                let regs = state.lapic.regs.as_mut_bytes();
+                for (offset, value) in [
+                    (SPURIOUS_VECTOR_REG_OFFSET, APIC_ENABLED),
+                    (LVT_TIMER_REG_OFFSET, TIMER_MODE_TSC_DEADLINE | TIMER_VECTOR),
+                ] {
+                    byte_order::write_le_u32(&mut regs[offset..], value);
+                }
+
+                for (index, value) in [
+                    (MSR_IA32_TSC, tsc * tsc_hz),
+                    (MSR_IA32_TSC_DEADLINE, 119 * tsc_hz),
+                ] {
+                    let msr = state
+                        .saved_msrs
+                        .iter_mut()
+                        .flat_map(|chunk| chunk.as_mut_slice())
+                        .find(|entry| entry.index == index)
+                        .unwrap();
+                    msr.data = value;
+                }
+                vcpu.restore_state(&state).unwrap();
+                states.push(state);
+
+                // The load starts the TSC of the vCPU at its saved value, and it runs on for as
+                // long as the microVM stays paused.
+                let offset = vcpu.get_tsc_offset().unwrap();
+                vcpu.set_tsc_offset(offset.wrapping_add_unsigned(paused_s * tsc_hz))
+                    .unwrap();
+            }
+            vm.keep_guest_clocks(&vm.save_state().unwrap(), &states);
+
+            // The guest reports that it runs, then spins. Maskable interrupts are disabled
+            // (IF=0), so a timer interrupt stays pending in the IRR.
+            let guest_code = [
+                0xe6,
+                GUEST_RAN_PORT, // out GUEST_RAN_PORT, al
+                0xeb,
+                0xfe, // jmp $
+            ];
+            vm.guest_memory()
+                .write_slice(&guest_code, GuestAddress(0))
+                .unwrap();
+            // The bus does not own its devices: `reporter` has to outlive the vCPU threads.
+            let (guest_ran_sender, guest_ran) = mpsc::channel();
+            let reporter = Arc::new(Mutex::new(WriteReporter(guest_ran_sender)));
+            vm.pio_bus
+                .insert(reporter.clone(), u64::from(GUEST_RAN_PORT), 1)
+                .unwrap();
+
+            // Step 2: Start the vCPU threads, paused.
+            let filter = get_empty_filters().remove("vcpu").unwrap();
+            let barrier = Arc::new(Barrier::new(vcpus.len() + 1));
+            for mut vcpu in vcpus {
+                vcpu.kvm_vcpu.set_pio_bus(vm.pio_bus.clone());
+                let handle = vcpu
+                    .start_threaded(&vm, filter.clone(), barrier.clone())
+                    .unwrap();
+                vm.vcpus_handles().push(handle);
+            }
+            barrier.wait();
+
+            // Step 3: Resume the vCPUs for the first time, until both ran.
+            vm.restore_guest_clocks().unwrap();
+            vm.resume_vcpus().unwrap();
+            let all_ran = tscs
+                .iter()
+                .all(|_| guest_ran.recv_timeout(Duration::from_secs(30)).is_ok());
+            vm.pause_vcpus().unwrap();
+            let resumed = vm.save_vcpu_states().unwrap();
+            vm.shutdown_vcpus();
+            assert!(all_ran, "a vCPU did not run");
+
+            // Every vCPU runs on the saved TSC of the first one.
+            for state in &resumed {
+                let tsc = state.tsc_state().unwrap().tsc;
+                assert!(
+                    tsc.checked_sub(tscs[0] * tsc_hz)
+                        .is_some_and(|ran| ran < 10 * tsc_hz),
+                    "a vCPU resumed at a TSC of {} seconds",
+                    tsc / tsc_hz
+                );
+            }
+
+            let pending = resumed.iter().map(|state| {
+                let irr_word = &state.lapic.regs[TIMER_IRR_OFFSET..TIMER_IRR_OFFSET + 4];
+                byte_order::read_le_u32(irr_word.as_bytes()) & TIMER_IRR_MASK != 0
+            });
+            Some(pending.collect())
+        };
+
+        // Resumed right after the load, the second vCPU goes from a TSC of 60 seconds to the 120
+        // seconds of the first one, past its deadline: both timers are overdue. A deadline
+        // armed before the TSC is final would be due in about 59 seconds on the second vCPU.
+        let Some(pending) = timers_pending(0, [120, 60]) else {
+            eprintln!("Skipping: KVM TSC offset attribute unavailable");
+            return;
+        };
+        assert_eq!(pending, [true, true], "an overdue timer was lost");
+
+        // Resumed 180 seconds after the load, the vCPUs go from a TSC past their deadline back
+        // to 60 seconds: both timers are due in about 59 seconds. A deadline armed before the
+        // TSC is final would post its interrupt right away, and moving the TSC back would not
+        // retract it.
+        let pending = timers_pending(180, [60, 120]).unwrap();
+        assert_eq!(pending, [false, false], "a timer fired early");
     }
 }
