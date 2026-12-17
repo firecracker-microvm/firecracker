@@ -302,7 +302,11 @@ impl KvmVcpu {
         Ok(state)
     }
 
-    /// Use provided state to populate KVM internal state.
+    /// Use provided state to populate KVM internal state, except for the guest counters.
+    ///
+    /// KVM runs the guest counters from the moment they are written, also while the vCPU is
+    /// paused. They are therefore left to [`Self::restore_clock`], which the first resume of
+    /// the microVM calls right before the vCPUs run.
     pub fn restore_state(&mut self, state: &VcpuState) -> Result<(), KvmVcpuError> {
         self.kvi = state.kvi;
 
@@ -323,10 +327,11 @@ impl KvmVcpu {
 
         // KVM_REG_ARM64_SVE_VLS needs to be skipped after vcpu is finalized.
         // If it is present it is handled in the code above.
+        // The guest counters are left to `restore_clock()`.
         for reg in state
             .regs
             .iter()
-            .filter(|reg| reg.id != KVM_REG_ARM64_SVE_VLS)
+            .filter(|reg| reg.id != KVM_REG_ARM64_SVE_VLS && !is_guest_counter(reg.id))
         {
             self.set_register(reg).map_err(KvmVcpuError::RestoreState)?;
         }
@@ -608,12 +613,17 @@ pub struct VcpuState {
     pub pvtime_ipa: Option<u64>,
 }
 
+/// Whether `reg_id` is a guest counter register: the guest clock of a microVM.
+fn is_guest_counter(reg_id: u64) -> bool {
+    matches!(reg_id, KVM_REG_ARM_TIMER_CNT | KVM_REG_ARM_PTIMER_CNT)
+}
+
 impl VcpuState {
     /// Returns the guest counter registers saved in this state.
     pub fn counters(&self) -> Aarch64RegisterVec {
         let mut counters = Aarch64RegisterVec::default();
         for reg in self.regs.iter() {
-            if matches!(reg.id, KVM_REG_ARM_TIMER_CNT | KVM_REG_ARM_PTIMER_CNT) {
+            if is_guest_counter(reg.id) {
                 counters.push(reg);
             }
         }
@@ -707,6 +717,15 @@ pub(crate) mod tests {
         let vcpu = KvmVcpu::new(0, &vm).unwrap();
 
         (vm, vcpu)
+    }
+
+    /// Reads the virtual counter of the guest from KVM.
+    fn virtual_counter(vcpu: &KvmVcpu) -> u64 {
+        let mut bytes = [0; 8];
+        vcpu.fd
+            .get_one_reg(KVM_REG_ARM_TIMER_CNT, &mut bytes)
+            .unwrap();
+        u64::from_le_bytes(bytes)
     }
 
     #[test]
@@ -984,24 +1003,47 @@ pub(crate) mod tests {
             .find(|reg| reg.id == KVM_REG_ARM_TIMER_CNT)
             .unwrap()
             .value::<u64, 8>();
-        let read_virtual_counter = || {
-            let mut bytes = [0; 8];
-            vcpu.fd
-                .get_one_reg(KVM_REG_ARM_TIMER_CNT, &mut bytes)
-                .unwrap();
-            u64::from_le_bytes(bytes)
-        };
 
-        // Move the virtual counter far past the saved value, as a long pause would.
-        let ahead = saved + (1 << 50);
+        // Move the virtual counter far from the saved value: where it runs before the guest
+        // clock is restored has nothing to do with the snapshot.
+        let far = saved + (1 << 50);
         vcpu.fd
-            .set_one_reg(KVM_REG_ARM_TIMER_CNT, &ahead.to_le_bytes())
+            .set_one_reg(KVM_REG_ARM_TIMER_CNT, &far.to_le_bytes())
             .unwrap();
-        assert!(read_virtual_counter() >= ahead);
+        assert!(virtual_counter(&vcpu) >= far);
 
         vcpu.restore_clock(&counters).unwrap();
-        let elapsed = read_virtual_counter() - saved;
+        let elapsed = virtual_counter(&vcpu) - saved;
         // Only the time spent in this test separates the two values, far less than 2^32 ticks.
+        assert!(
+            elapsed < 1 << 32,
+            "counter is {elapsed} ticks past the saved value"
+        );
+    }
+
+    #[test]
+    fn test_restore_state_leaves_guest_counters() {
+        let (_vm, vcpu) = setup_vcpu(0x10000);
+        let mut state = vcpu.save_state().unwrap();
+        // A snapshot whose virtual counter is far from the one of a VM created a moment ago.
+        let saved: u64 = 1 << 50;
+        state
+            .regs
+            .iter_mut()
+            .find(|reg| reg.id == KVM_REG_ARM_TIMER_CNT)
+            .unwrap()
+            .set_value::<u64, 8>(saved);
+
+        // Restoring the state does not write the virtual counter: it still counts from the
+        // creation of the vCPU.
+        let (restored_vm, mut restored_vcpu) = setup_vcpu_no_init(0x10000);
+        restored_vm.setup_irqchip(1).unwrap();
+        restored_vcpu.restore_state(&state).unwrap();
+        assert!(virtual_counter(&restored_vcpu) < saved);
+
+        // Restoring the clock does.
+        restored_vcpu.restore_clock(&state.counters()).unwrap();
+        let elapsed = virtual_counter(&restored_vcpu) - saved;
         assert!(
             elapsed < 1 << 32,
             "counter is {elapsed} ticks past the saved value"
