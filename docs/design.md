@@ -80,10 +80,11 @@ and memory-mapped I/O operations on devices models.
 
 All device emulation on the VMM thread is driven by a single epoll-based event
 loop, which also picks up the requests forwarded by the API thread. For as long
-as the microVM is `Paused`, whether by a pause request or because it was
-restored from a snapshot without being resumed, the VMM thread stops polling
-that event loop and only serves API requests. A `Paused` microVM therefore has
-neither its vCPUs nor its device models running (see
+as the microVM is `Paused` — whether by a pause request, because it was restored
+from a snapshot without being resumed, or after a guest panic with
+`panic_action` set to `pause` — the VMM thread stops polling that event loop and
+only serves API requests. A `Paused` microVM therefore has neither its vCPUs nor
+its device models running (see
 [snapshot support](snapshotting/snapshot-support.md#pausing-the-microvm)).
 
 ### Threat Containment

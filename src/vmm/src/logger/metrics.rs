@@ -488,6 +488,10 @@ pub struct PutRequestsMetrics {
     pub device_passthrough_count: SharedIncMetric,
     /// Number of failures in attaching a passthrough device.
     pub device_passthrough_fails: SharedIncMetric,
+    /// Number of PUTs for configuring the pvpanic device.
+    pub pvpanic_count: SharedIncMetric,
+    /// Number of failures in configuring the pvpanic device.
+    pub pvpanic_fails: SharedIncMetric,
 }
 impl PutRequestsMetrics {
     /// Const default construction.
@@ -523,6 +527,8 @@ impl PutRequestsMetrics {
             hotplug_memory_fails: SharedIncMetric::new(),
             device_passthrough_count: SharedIncMetric::new(),
             device_passthrough_fails: SharedIncMetric::new(),
+            pvpanic_count: SharedIncMetric::new(),
+            pvpanic_fails: SharedIncMetric::new(),
         }
     }
 }
@@ -904,12 +910,18 @@ impl InterruptMetrics {
 pub struct VmmMetrics {
     /// Metric for signaling a panic has occurred.
     pub panic_count: SharedStoreMetric,
+    /// Indicates whether a guest kernel panic has been reported (0 or 1).
+    pub guest_panic_count: SharedStoreMetric,
+    /// Indicates whether a guest reported handing a panic to a crash kernel (0 or 1).
+    pub guest_crash_loaded_count: SharedStoreMetric,
 }
 impl VmmMetrics {
     /// Const default construction.
     pub const fn new() -> Self {
         Self {
             panic_count: SharedStoreMetric::new(),
+            guest_panic_count: SharedStoreMetric::new(),
+            guest_crash_loaded_count: SharedStoreMetric::new(),
         }
     }
 }
@@ -1218,8 +1230,18 @@ mod tests {
 
     #[test]
     fn test_serialize() {
-        let s = serde_json::to_string(&FirecrackerMetrics::default());
-        s.unwrap();
+        let metrics = FirecrackerMetrics::new();
+        let value = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(value["vmm"]["guest_panic_count"], 0);
+        assert_eq!(value["vmm"]["guest_crash_loaded_count"], 0);
+        metrics.vmm.guest_panic_count.store(1);
+        metrics.vmm.guest_crash_loaded_count.store(1);
+        for _ in 0..2 {
+            let value = serde_json::to_value(&metrics).unwrap();
+            assert_eq!(value["vmm"]["guest_panic_count"], 1);
+            assert_eq!(value["vmm"]["guest_crash_loaded_count"], 1);
+            assert_eq!(value["vmm"]["panic_count"], 0);
+        }
     }
 
     #[test]

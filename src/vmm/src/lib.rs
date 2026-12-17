@@ -150,7 +150,7 @@ use crate::devices::virtio::net::Net;
 use crate::devices::virtio::pmem::device::Pmem;
 use crate::devices::virtio::rng::Entropy;
 use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
-use crate::logger::{METRICS, MetricsError, log_dev_preview_warning};
+use crate::logger::{IncMetric, METRICS, MetricsError, StoreMetric, log_dev_preview_warning};
 use crate::mmds::data_store::Mmds;
 use crate::nitro_enclave::enclave_vm::EnclaveVm;
 use crate::persist::{MicrovmState, MicrovmStateError, VmInfo};
@@ -168,6 +168,7 @@ use crate::vmm_config::machine_config::MachineConfig;
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::mmds::MmdsConfig;
 use crate::vmm_config::net::NetworkInterfaceConfig;
+use crate::vmm_config::pvpanic::{PvPanicAction, PvPanicConfig};
 use crate::vmm_config::snapshot::SnapshotType;
 use crate::vmm_config::vsock::VsockDeviceConfig;
 pub use crate::vstate::kvm::Kvm;
@@ -453,6 +454,10 @@ impl Vmm {
             network_interfaces: net,
             vsock,
             entropy,
+            pvpanic: self
+                .device_manager
+                .pvpanic_action()
+                .map(|panic_action| PvPanicConfig { panic_action }),
             pmem_devices: pmem,
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots
             serial_config: None,
@@ -529,6 +534,12 @@ impl Vmm {
             .vm
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
+        if self.instance_info.state == VmState::Running {
+            // Resuming a running VM is a no-op; returning early also avoids sending
+            // `VcpuEvent::Resume` to a vCPU that just self-paused on a pvpanic write
+            // before the main loop dispatches `pvpanic_evt`.
+            return Ok(());
+        }
         kvm_vm.write_deferred_clocks_to_kvm()?;
         self.device_manager.kick_virtio_devices();
         kvm_vm.resume_vcpus()?;
@@ -548,6 +559,13 @@ impl Vmm {
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
         kvm_vm.pause_vcpus()?;
         self.instance_info.state = VmState::Paused;
+        // A guest panic may have been signaled just before the vCPUs stopped (e.g.
+        // racing an API Pause). Drain it now so the warning and metric are not delayed
+        // until Resume, and a subsequent Resume is not immediately undone.
+        if self.drain_pvpanic_evt() {
+            Self::record_guest_panic();
+            Self::flush_panic_metrics();
+        }
         Ok(())
     }
 
@@ -916,6 +934,13 @@ impl Drop for Vmm {
             kvm_vm.shutdown_vcpus();
         }
 
+        // If the guest exited immediately after writing PANICKED (e.g. panic=-1 with
+        // panic_action=none), vcpus_exit_evt may have ended the event loop before
+        // pvpanic_evt was dispatched. Drain it here before writing the final metrics.
+        if self.drain_pvpanic_evt() {
+            Self::record_guest_panic();
+        }
+
         // The devices go with the Vmm; commit the dirty pages before dropping them.
         self.device_manager.commit_dirty();
 
@@ -950,6 +975,22 @@ impl MutEventSubscriber for Vmm {
             && event_set == EventSet::IN
         {
             let _ = evt.read();
+            return;
+        }
+
+        if let Some(evt) = self.device_manager.pvpanic_evt()
+            && source == evt.as_raw_fd()
+            && event_set == EventSet::IN
+        {
+            if self.drain_pvpanic_evt() {
+                Self::record_guest_panic();
+                if self.device_manager.pvpanic_action() == Some(PvPanicAction::Pause)
+                    && let Err(err) = self.pause_vm()
+                {
+                    error!("Failed to pause microVM after guest panic: {err}");
+                }
+                Self::flush_panic_metrics();
+            }
             return;
         }
 
@@ -1030,6 +1071,115 @@ impl MutEventSubscriber for Vmm {
             && let Err(err) = ops.add(Events::new(evt, EventSet::IN))
         {
             error!("Failed to register hot-unplug completion event: {}", err);
+        }
+        if let Some(evt) = self.device_manager.pvpanic_evt()
+            && let Err(err) = ops.add(Events::new(evt, EventSet::IN))
+        {
+            error!("Failed to register pvpanic event: {err}");
+            self.stop(FcExitCode::GenericError);
+        }
+    }
+}
+
+impl Vmm {
+    fn drain_pvpanic_evt(&self) -> bool {
+        self.device_manager
+            .pvpanic_evt()
+            .is_some_and(|evt| evt.read().is_ok())
+    }
+
+    fn record_guest_panic() {
+        warn!("Guest kernel panicked");
+        METRICS.vmm.guest_panic_count.store(1);
+    }
+
+    fn flush_panic_metrics() {
+        if let Err(err) = METRICS.write() {
+            METRICS.logger.missed_metrics_count.inc();
+            error!("Failed to write metrics after guest panic: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::tests::default_vmm;
+
+    #[test]
+    fn test_pending_pvpanic_drained_on_pause_and_drop() {
+        let mut vmm = default_vmm();
+        let vm = vmm.vm.as_kvm().unwrap();
+        vmm.device_manager
+            .attach_pvpanic_device(vm, PvPanicAction::Pause)
+            .unwrap();
+
+        // Cover a guest panic signaled while an API Pause is in flight: pause_vm()
+        // must drain the unread eventfd once vCPUs stop so the report is not delayed
+        // until Resume (which would also immediately re-pause the VM).
+        vmm.device_manager.pvpanic_evt().unwrap().write(1).unwrap();
+        METRICS.vmm.guest_panic_count.store(0);
+        vmm.pause_vm().unwrap();
+        assert_eq!(vmm.instance_info.state, VmState::Paused);
+        assert_eq!(METRICS.vmm.guest_panic_count.fetch(), 1);
+        vmm.device_manager
+            .pvpanic_evt()
+            .unwrap()
+            .read()
+            .unwrap_err();
+
+        // Cover a guest panic immediately followed by VM exit (e.g. panic=-1 with
+        // panic_action=none) where vcpus_exit_evt stops the loop before pvpanic_evt
+        // is dispatched: Drop must record the pending panic before final metrics flush.
+        vmm.device_manager.pvpanic_evt().unwrap().write(1).unwrap();
+        METRICS.vmm.guest_panic_count.store(0);
+        drop(vmm);
+        assert_eq!(METRICS.vmm.guest_panic_count.fetch(), 1);
+        METRICS.vmm.guest_panic_count.store(0);
+    }
+
+    #[test]
+    fn test_resume_running_vm_does_not_wake_paused_vcpu() {
+        let vm = Arc::new(crate::vstate::vm::tests::setup_vm_with_memory(
+            crate::utils::mib_to_bytes(128),
+        ));
+        let mut vcpus = vm.create_vcpus(1).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handle = vcpus
+            .pop()
+            .unwrap()
+            .start_threaded(&vm, Arc::new(Vec::new()), barrier.clone())
+            .unwrap();
+        vm.vcpus_handles().push(handle);
+        barrier.wait();
+
+        let mut vmm = Vmm {
+            instance_info: InstanceInfo {
+                state: VmState::Running,
+                ..InstanceInfo::default()
+            },
+            machine_config: MachineConfig::default(),
+            boot_source_config: BootSourceConfig::default(),
+            shutdown_exit_code: None,
+            vm: Vm::Kvm(vm),
+            device_manager: crate::device_manager::tests::default_device_manager(),
+            can_create_diff_snapshots: true,
+        };
+
+        // Simulates a vCPU that self-paused on a pvpanic write while `Vmm` is still
+        // `Running`: a concurrent `resume_vm()` must return early without sending
+        // `VcpuEvent::Resume` to the vCPU thread.
+        vmm.resume_vm().unwrap();
+
+        // A paused vCPU handles `DumpCpuConfig` in `Vcpu::paused()`, whereas a
+        // running vCPU rejects it with `NotAllowed` (or exits if unconfigured).
+        {
+            let mut handles = vmm.vm.as_kvm().unwrap().vcpus_handles();
+            handles[0].send_event(VcpuEvent::DumpCpuConfig).unwrap();
+            assert!(!matches!(
+                handles[0].response_receiver().recv().unwrap(),
+                VcpuResponse::NotAllowed(_) | VcpuResponse::Exited(_)
+            ));
         }
     }
 }

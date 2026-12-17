@@ -363,8 +363,8 @@ the message names it. Machine-config fields that fail this way are `huge_pages`,
 `smt`, `cpu_template`, `track_dirty_pages` and `pcie_hotplug_ports`, and in
 builds with GDB support `gdb_socket_path`; leave them unset. A CPU template set
 through `PUT /cpu-config` fails the same way. Devices that fail this way are the
-balloon, pmem, memory hotplug and vhost-user block, none of which has a sandbox
-transport:
+balloon, pmem, memory hotplug, vhost-user block and pvpanic, none of which has a
+sandbox transport:
 
 ```console
 {"fault_message":"Start microvm error: Enclave builder error: A Nitro Enclave does not support huge_pages"}
