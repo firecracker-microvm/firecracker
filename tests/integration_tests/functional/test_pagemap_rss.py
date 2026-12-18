@@ -84,3 +84,45 @@ def test_pagemap_rss_matches_smaps(tmp_path):
             assert sampled == smaps_rss(addr), hex(addr)
     finally:
         rss.close()
+
+
+def test_skip_shared_files(tmp_path):
+    """
+    Check that `skip_shared_files` leaves out the shared mapping of a named
+    file, and nothing else: a private mapping of the same file and shared
+    memory that no file backs (a memfd) stay counted.
+    """
+    length = 16 * PAGE_SIZE
+    backing = tmp_path / "backing"
+    backing.write_bytes(b"y" * length)
+    with backing.open("r+b") as file:
+        shared_file = mmap.mmap(file.fileno(), length, flags=mmap.MAP_SHARED)
+        private_file, _ = map_private(length, file.fileno())
+    memfd = os.memfd_create("pagemap_rss")
+    os.ftruncate(memfd, length)
+    shared_memfd = mmap.mmap(memfd, length, flags=mmap.MAP_SHARED)
+    os.close(memfd)
+
+    # Fault in every page. The memfd has no pages until it is written to.
+    shared_memfd[:] = b"z" * length
+    for mapping in (shared_file, private_file):
+        for page in range(length // PAGE_SIZE):
+            _ = mapping[page * PAGE_SIZE]
+
+    rss = ProcessRss(os.getpid())
+    try:
+        for mapping, skipped in (
+            (shared_file, True),
+            (private_file, False),
+            (shared_memfd, False),
+        ):
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
+
+            def other_mappings(start, end, addr=addr):
+                return not start <= addr < end
+
+            assert rss.sample(other_mappings) == length
+            expected = 0 if skipped else length
+            assert rss.sample(other_mappings, skip_shared_files=True) == expected
+    finally:
+        rss.close()
