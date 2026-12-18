@@ -682,7 +682,7 @@ impl Queue {
 
 #[cfg(kani)]
 #[allow(dead_code)]
-mod verification {
+pub(crate) mod verification {
     use std::mem::ManuallyDrop;
     use std::num::Wrapping;
 
@@ -690,7 +690,8 @@ mod verification {
 
     use super::*;
     use crate::snapshot::Persist;
-    use crate::vstate::memory::{Bytes, FileOffset, GuestAddress, MmapRegion};
+    use crate::vstate::memory::verification::mmap_region;
+    use crate::vstate::memory::{Bytes, GuestAddress};
 
     /// A made-for-kani version of `vm_memory::GuestMemoryMmap`. Unlike the real
     /// `GuestMemoryMmap`, which manages a list of regions and then does a binary
@@ -701,6 +702,32 @@ mod verification {
     /// it works identically to `GuestMemoryMmap` with only a single contained region.
     pub struct ProofGuestMemory {
         the_region: vm_memory::GuestRegionMmap,
+    }
+
+    impl ProofGuestMemory {
+        /// The host addresses guest memory occupies, as `[start, end)`.
+        pub(crate) fn host_range(&self) -> std::ops::Range<usize> {
+            let start = self.the_region.as_ptr() as usize;
+            start..start + self.the_region.size()
+        }
+
+        /// Guest memory of `SIZE` arbitrary bytes. The solver's time grows with the size of the
+        /// memory, so proofs that do not need it to hold a queue ask for less than
+        /// `GUEST_MEMORY_SIZE`.
+        pub(crate) fn any_of_size<const SIZE: usize>() -> Self {
+            // Non-deterministic Vec that will be used as the guest memory. We use `exact_vec` for
+            // now as `any_vec` will likely result in worse performance. We do not loose much from
+            // `exact_vec`, as our proofs do not make any assumptions about "filling" guest
+            // memory: Since everything is placed at non-deterministic addresses with
+            // non-deterministic lengths, we still cover all scenarios that would be covered by
+            // smaller guest memory closely. We leak the memory allocated here, so that it
+            // doesnt get deallocated at the end of this function. We do not explicitly
+            // de-allocate, but since this is a kani proof, that does not matter.
+            guest_memory(
+                ManuallyDrop::new(kani::vec::exact_vec::<u8, SIZE>()).as_mut_ptr(),
+                SIZE,
+            )
+        }
     }
 
     impl DirtyTracking for ProofGuestMemory {
@@ -756,17 +783,6 @@ mod verification {
 
     pub struct ProofContext(pub Queue, pub ProofGuestMemory);
 
-    pub struct MmapRegionStub {
-        addr: *mut u8,
-        size: usize,
-        bitmap: (),
-        file_offset: Option<FileOffset>,
-        prot: i32,
-        flags: i32,
-        owned: bool,
-        hugetlbfs: Option<bool>,
-    }
-
     /// We start the first guest memory region at an offset so that harnesses using
     /// Queue::any() will be exposed to queue segments both before and after valid guest memory.
     const GUEST_MEMORY_BASE: u64 = 512;
@@ -778,34 +794,8 @@ mod verification {
     // able to change its address, as it is 16-byte aligned.
     const GUEST_MEMORY_SIZE: usize = (QUEUE_END - QUEUE_BASE_ADDRESS) as usize + 30;
 
-    fn guest_memory(memory: *mut u8) -> ProofGuestMemory {
-        // Ideally, we'd want to do
-        // let region = unsafe {MmapRegionBuilder::new(GUEST_MEMORY_SIZE)
-        //    .with_raw_mmap_pointer(bytes.as_mut_ptr())
-        //    .build()
-        //    .unwrap()};
-        // However, .build() calls to .build_raw(), which contains a call to libc::sysconf.
-        // Since kani 0.34.0, stubbing out foreign functions is supported, but due to the rust
-        // standard library using a special version of the libc crate, it runs into some problems
-        // [1] Even if we work around those problems, we run into performance problems [2].
-        // Therefore, for now we stick to this ugly transmute hack (which only works because
-        // the kani compiler will never re-order fields, so we can treat repr(Rust) as repr(C)).
-        //
-        // [1]: https://github.com/model-checking/kani/issues/2673
-        // [2]: https://github.com/model-checking/kani/issues/2538
-        let region_stub = MmapRegionStub {
-            addr: memory,
-            size: GUEST_MEMORY_SIZE,
-            bitmap: Default::default(),
-            file_offset: None,
-            prot: 0,
-            flags: libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
-            owned: false,
-            hugetlbfs: None,
-        };
-
-        let region: MmapRegion<()> = unsafe { std::mem::transmute(region_stub) };
-
+    fn guest_memory(memory: *mut u8, size: usize) -> ProofGuestMemory {
+        let region = mmap_region(memory, size, libc::MAP_ANONYMOUS | libc::MAP_PRIVATE, None);
         let guest_region =
             vm_memory::GuestRegionMmap::new(region, GuestAddress(GUEST_MEMORY_BASE)).unwrap();
 
@@ -819,17 +809,7 @@ mod verification {
 
     // can't implement kani::Arbitrary for the relevant types due to orphan rules
     fn setup_kani_guest_memory() -> ProofGuestMemory {
-        // Non-deterministic Vec that will be used as the guest memory. We use `exact_vec` for now
-        // as `any_vec` will likely result in worse performance. We do not loose much from
-        // `exact_vec`, as our proofs do not make any assumptions about "filling" guest
-        // memory: Since everything is placed at non-deterministic addresses with
-        // non-deterministic lengths, we still cover all scenarios that would be covered by
-        // smaller guest memory closely. We leak the memory allocated here, so that it
-        // doesnt get deallocated at the end of this function. We do not explicitly
-        // de-allocate, but since this is a kani proof, that does not matter.
-        guest_memory(
-            ManuallyDrop::new(kani::vec::exact_vec::<u8, GUEST_MEMORY_SIZE>()).as_mut_ptr(),
-        )
+        ProofGuestMemory::any_of_size::<GUEST_MEMORY_SIZE>()
     }
 
     // Constants describing the in-memory layout of a queue of size FIRECRACKER_MAX_SIZE starting
@@ -916,6 +896,30 @@ mod verification {
                 flags: kani::any(),
                 next: kani::any(),
             }
+        }
+    }
+
+    /// Entries in the descriptor table behind `DescriptorChain::any`, and so the longest chain
+    /// it yields.
+    pub(crate) const ANY_CHAIN_TABLE_LEN: u16 = 4;
+
+    impl kani::Arbitrary for DescriptorChain {
+        /// A valid chain starting anywhere in a table of arbitrary descriptors. Cheaper than
+        /// popping a chain from an arbitrary queue when the proof is about the chain's consumer.
+        /// Filling the table loops once per entry, so harnesses need
+        /// `unwind(ANY_CHAIN_TABLE_LEN + 1)` or more.
+        fn any() -> DescriptorChain {
+            let table = ManuallyDrop::new(kani::vec::exact_vec::<
+                Descriptor,
+                { ANY_CHAIN_TABLE_LEN as usize },
+            >());
+            let desc_table = GuestMemorySlice::from_raw_parts(
+                table.as_ptr().cast_mut().cast(),
+                table.len() * std::mem::size_of::<Descriptor>(),
+            );
+            let chain = DescriptorChain::checked_new(desc_table, ANY_CHAIN_TABLE_LEN, kani::any());
+            kani::assume(chain.is_some());
+            chain.unwrap()
         }
     }
 

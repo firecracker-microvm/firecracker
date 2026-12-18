@@ -66,6 +66,12 @@ impl GuestMemorySlice {
         })
     }
 
+    /// A slice over `len` bytes at `base`, which the harness keeps alive.
+    #[cfg(kani)]
+    pub(crate) fn from_raw_parts(base: *mut u8, len: usize) -> Self {
+        Self { base, len }
+    }
+
     #[inline(always)]
     fn ptr_at<T>(&self, offset: usize) -> Option<*mut T> {
         if offset
