@@ -15,6 +15,7 @@ import host_tools.drive as drive_tools
 from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
 from framework.microvm import Microvm, SnapshotType
 from framework.utils import (
+    check_output,
     start_fast_page_fault_helper,
     wait_for_fast_page_fault_helper_output,
 )
@@ -52,11 +53,24 @@ class SnapshotRestoreTest:
     blocks: int = 3
     all_devices: bool = False
     huge_pages: HugePagesConfig = HugePagesConfig.NONE
+    # Dig holes in the memory file before restoring, as a Diff snapshot or a
+    # sparse copy of a Full one leaves them, so that a Transparent restore walks
+    # the file and remaps its holes.
+    sparse: bool = False
 
     @property
     def id(self):
         """Computes a unique id for this test instance"""
-        return "all_dev" if self.all_devices else f"{self.vcpus}vcpu_{self.mem}mb"
+        if self.all_devices:
+            return "all_dev"
+        suffix = (
+            ""
+            if self.huge_pages == HugePagesConfig.NONE
+            else f"_{self.huge_pages.value}"
+        )
+        if self.sparse:
+            suffix += "_sparse"
+        return f"{self.vcpus}vcpu_{self.mem}mb{suffix}"
 
     def boot_vm(self, microvm_factory, guest_kernel, rootfs, pci_enabled) -> Microvm:
         """Creates the initial snapshot that will be loaded repeatedly to sample latencies"""
@@ -102,6 +116,10 @@ class SnapshotRestoreTest:
         SnapshotRestoreTest(mem=1024, vcpus=1),
         SnapshotRestoreTest(mem=2048, vcpus=2),
         SnapshotRestoreTest(mem=4096, vcpus=3),
+        SnapshotRestoreTest(mem=4096, vcpus=3, sparse=True),
+        SnapshotRestoreTest(
+            mem=4096, vcpus=3, huge_pages=HugePagesConfig.TRANSPARENT, sparse=True
+        ),
         SnapshotRestoreTest(mem=6144, vcpus=4),
         SnapshotRestoreTest(mem=8192, vcpus=5),
         SnapshotRestoreTest(mem=10240, vcpus=6),
@@ -129,6 +147,7 @@ def test_restore_latency(
             "vsock_devices": str(int(test_setup.all_devices)),
             "balloon_devices": str(int(test_setup.all_devices)),
             "huge_pages_config": str(test_setup.huge_pages),
+            "sparse_memory_file": str(test_setup.sparse),
             "performance_test": "test_restore_latency",
             "uffd_handler": "None",
             **vm.dimensions,
@@ -137,6 +156,8 @@ def test_restore_latency(
 
     snapshot = vm.snapshot_full()
     vm.kill()
+    if test_setup.sparse:
+        check_output(f"fallocate --dig-holes {snapshot.mem}")
     for microvm in microvm_factory.build_n_from_snapshot(
         snapshot, ITERATIONS, no_netns_reuse=True
     ):
