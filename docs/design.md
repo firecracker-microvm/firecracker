@@ -42,7 +42,7 @@ Firecracker's technical specifications are available in the
 
 The following diagram depicts an example host running Firecracker microVMs.
 
-![Firecracker Host Integration](images/firecracker_host_integration.png?raw=true "Firecracker Host Integration")
+![Firecracker Host Integration](images/firecracker_host_integration.png "Firecracker Host Integration")
 
 Firecracker runs on Linux hosts and with Linux guest OSs (from this point on,
 referred to as guests). For a complete list of currently supported kernel
@@ -108,7 +108,7 @@ does not defend against crafted ones, so they must be protected like any other
 privileged input. See
 [Snapshot files management](snapshotting/snapshot-support.md#snapshot-files-management).
 
-![Firecracker Threat Containment](images/firecracker_threat_containment.png?raw=true "Firecracker Threat Containment")
+![Firecracker Threat Containment](images/firecracker_threat_containment.png "Firecracker Threat Containment")
 
 ## Components and Features
 
