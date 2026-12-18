@@ -18,6 +18,11 @@ and this project adheres to
 
 ### Fixed
 
+- [#6605](https://github.com/firecracker-microvm/firecracker/issues/6605): Fixed
+  GET API endpoints without subresources (`/mmds`, `/version`,
+  `/machine-config`, `/vm/config`, and `/hotplug/memory`) accepting unrecognized
+  trailing path segments instead of returning HTTP 400 Bad Request.
+
 ## [1.19.0]
 
 ### Added
