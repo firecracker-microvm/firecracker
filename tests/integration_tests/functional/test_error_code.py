@@ -6,7 +6,7 @@ import platform
 
 import pytest
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 
@@ -15,7 +15,7 @@ from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
     reason="The error code returned on aarch64 will not be returned on x86 "
     "under the same conditions.",
 )
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pin_vm_backend(VM_BACKEND_KVM)
 def test_enosys_error_code(uvm):
     """

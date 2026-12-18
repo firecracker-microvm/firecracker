@@ -13,7 +13,7 @@ import host_tools.drive as drive_tools
 from framework import utils, utils_wait
 from framework.artifacts import (
     ACPI_GUEST_KERNELS,
-    GUEST_KERNEL_DEFAULT,
+    GUEST_KERNELS_DEFAULT,
     pin_guest_kernel,
     pin_rootfs_mode,
 )
@@ -50,15 +50,13 @@ def check_pmem_exist(vm, index, root, read_only, size, extension):
         else:
             assert f"/dev/pmem0 on / type {extension} (rw" in stdout
 
-    _, stdout, _ = vm.ssh.check_output("lsblk -J")
+    _, stdout, _ = vm.ssh.check_output("lsblk -bJ")
 
     j = json.loads(stdout)
     blocks = j["blockdevices"]
     for block in blocks:
         if block["name"] == f"pmem{index}":
-            assert block["size"][-1] == "M"
-            block_size_mb = int(block["size"][:-1])
-            assert int(block_size_mb << 20) == size
+            assert int(block["size"]) == size
             if root:
                 assert "/" in block["mountpoints"]
             return
@@ -114,21 +112,24 @@ def test_pmem_add(uvm, huge_pages, microvm_factory):
     vm.basic_config(add_root_device=True, huge_pages=huge_pages)
     vm.add_net_iface()
 
-    # Pmem should work with non 2MB aligned files as well
-    pmem_size_mb_1 = 1
+    # Keep a non-2-MiB-aligned image, allowing room for 64 KiB metadata.
+    pmem_size_mb_1 = 5 if vm.guest_kernel.page_size == 65536 else 1
     fs_1 = drive_tools.FilesystemFile(
-        os.path.join(vm.fsfiles, "scratch_1"), size=pmem_size_mb_1
+        os.path.join(vm.fsfiles, "scratch_1"),
+        size=pmem_size_mb_1,
+        block_size=vm.guest_kernel.page_size,
     )
-    pmem_size_mb_2 = 2
+    pmem_size_mb_2 = pmem_size_mb_1 + 1
     fs_2 = drive_tools.FilesystemFile(
-        os.path.join(vm.fsfiles, "scratch_2"), size=pmem_size_mb_2
+        os.path.join(vm.fsfiles, "scratch_2"),
+        size=pmem_size_mb_2,
+        block_size=vm.guest_kernel.page_size,
     )
     vm.add_pmem("pmem_1", fs_1.path, False, False)
     vm.add_pmem("pmem_2", fs_2.path, False, True)
     vm.start()
 
-    # Both 1MB and 2MB block will show as 2MB because of
-    # the aligment
+    # The first image rounds up to the same 2 MiB boundary as the second.
     check_pmem_exist(vm, 0, False, False, align(pmem_size_mb_1 << 20), "ext4")
     check_pmem_exist(vm, 1, False, True, align(pmem_size_mb_2 << 20), "ext4")
 
@@ -309,7 +310,7 @@ def test_device_reset(uvm, huge_pages):
     vm.ssh.check_output("umount /tmp")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_pmem_override_on_restore(uvm_configured, microvm_factory):
     """
     Test that we can restore a snapshot and point its pmem device to a
@@ -345,7 +346,7 @@ def test_pmem_override_on_restore(uvm_configured, microvm_factory):
     assert stdout == marker.decode()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_pmem_override_unknown_device(uvm_configured, microvm_factory):
     """
     Test that restoring a snapshot fails if a pmem override targets a pmem

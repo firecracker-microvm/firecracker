@@ -13,7 +13,7 @@ import pytest
 from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_fixed
 
 from framework import utils
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.enclave import DEFAULT_DMB_SIZE_MIB
 from framework.utils import generate_mmds_get_request, generate_mmds_session_token
 from framework.utils_cpu_templates import SUPPORTED_CPU_TEMPLATES
@@ -141,7 +141,7 @@ def _get_optional_fields_from_file(vm_config_file):
         return version, ipv4_address, imds_compat
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("vm_config_file", ["framework/vm_config.json"])
 def test_config_start_with_api(uvm, vm_config_file):
     """
@@ -160,7 +160,7 @@ def test_config_start_with_api(uvm, vm_config_file):
     assert response.json() == vm_config
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("vm_config_file", ["framework/vm_config.json"])
 def test_config_start_no_api(uvm, vm_config_file):
     """
@@ -191,7 +191,7 @@ def test_config_start_no_api(uvm, vm_config_file):
 
 
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("vm_config_file", ["framework/vm_config_network.json"])
 def test_config_start_no_api_exit(uvm, vm_config_file):
     """
@@ -214,7 +214,7 @@ def test_config_start_no_api_exit(uvm, vm_config_file):
     assert test_microvm.get_exit_code() == 0
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize(
     "vm_config_file",
     [
@@ -236,7 +236,7 @@ def test_config_bad_machine_config(uvm, vm_config_file):
 
 
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize(
     "test_config",
     [
@@ -280,7 +280,7 @@ def test_config_machine_config_params(uvm, test_config):
         )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("vm_config_file", ["framework/vm_config.json"])
 def test_config_start_with_limit(uvm, vm_config_file):
     """
@@ -312,7 +312,7 @@ def test_config_start_with_limit(uvm, vm_config_file):
     assert stdout.encode("utf-8") == response.encode("utf-8")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("vm_config_file", ["framework/vm_config_with_mmdsv2.json"])
 def test_config_with_default_limit(uvm, vm_config_file):
     """
@@ -348,7 +348,7 @@ def test_config_with_default_limit(uvm, vm_config_file):
     assert stdout.encode("utf-8") == response_err.encode("utf-8")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_start_with_metadata(uvm):
     """
     Test if metadata from file is available via MMDS.
@@ -369,7 +369,7 @@ def test_start_with_metadata(uvm):
         assert response.json() == json.load(json_file)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_start_with_metadata_limit(uvm):
     """
     Test that the metadata size limit is enforced when populating from a file.
@@ -388,7 +388,7 @@ def test_start_with_metadata_limit(uvm):
     test_microvm.mark_killed()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_start_with_metadata_default_limit(uvm):
     """
     Test that the metadata size limit defaults to the api payload limit.
@@ -409,7 +409,7 @@ def test_start_with_metadata_default_limit(uvm):
     test_microvm.mark_killed()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_start_with_missing_metadata(uvm):
     """
     Test if a microvm is configured with a missing metadata file.
@@ -433,7 +433,7 @@ def test_start_with_missing_metadata(uvm):
         test_microvm.mark_killed()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_start_with_invalid_metadata(uvm):
     """
     Test if a microvm is configured with a invalid metadata file.
@@ -455,7 +455,7 @@ def test_start_with_invalid_metadata(uvm):
         test_microvm.mark_killed()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize(
     "vm_config_file",
     ["framework/vm_config_with_mmdsv1.json", "framework/vm_config_with_mmdsv2.json"],
@@ -515,7 +515,7 @@ def test_config_start_and_mmds_with_api(uvm, vm_config_file):
     }
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize(
     "vm_config_file",
     ["framework/vm_config_with_mmdsv1.json", "framework/vm_config_with_mmdsv2.json"],

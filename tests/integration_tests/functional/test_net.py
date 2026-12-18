@@ -9,7 +9,7 @@ from tenacity import Retrying, stop_after_attempt, wait_fixed
 
 import host_tools.network as net_tools
 from framework import utils
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.utils import (
     configure_mmds,
     generate_mmds_get_request,
@@ -68,7 +68,7 @@ def test_high_ingress_traffic(uvm):
     test_microvm.ssh.check_output("echo success\n")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_multi_queue_unsupported(uvm):
     """
     Creates multi-queue tap device and tries to add it to firecracker.

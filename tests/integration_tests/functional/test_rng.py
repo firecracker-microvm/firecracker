@@ -4,7 +4,7 @@
 
 import pytest
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.utils import check_entropy
 from framework.vm_backend import (
     VM_BACKEND_ENCLAVE_DIRECT,
@@ -67,7 +67,7 @@ def assert_virtio_rng_is_current_hwrng_device(ssh_connection: SSHConnection):
     ), "virtio_rng device should be the current used by hwrng"
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_rng_not_present(uvm_configured):
     """
     Test a guest microVM *without* an entropy device and ensure that

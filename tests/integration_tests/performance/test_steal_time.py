@@ -7,11 +7,11 @@ import time
 
 import pytest
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 pytestmark = [
-    pin_guest_kernel(GUEST_KERNEL_DEFAULT),
+    pin_guest_kernel(GUEST_KERNELS_DEFAULT),
     pin_vm_backend(VM_BACKEND_KVM),
 ]
 

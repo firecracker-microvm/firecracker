@@ -4,13 +4,13 @@
 
 import platform
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 pytestmark = pin_vm_backend(VM_BACKEND_KVM)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_dirty_pages_after_full_snapshot(uvm):
     """
     Test if dirty pages are erased after making a full snapshot of a VM

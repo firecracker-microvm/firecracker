@@ -3,7 +3,7 @@
 """A test that ensures the fuzzing feature warning appears at startup."""
 
 import host_tools.cargo_build
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.microvm import MicroVMFactory
 
 
@@ -26,7 +26,7 @@ def test_fuzzing_warning(guest_kernel, rootfs, vm_backend):
     ), f"Version string missing +fuzzing suffix:\n{uvm.log_data}"
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_no_fuzzing_warning(uvm):
     """Checks that a standard Firecracker binary does not log the fuzzing warning"""
 

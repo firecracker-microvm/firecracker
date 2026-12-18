@@ -6,11 +6,11 @@ import os
 from pathlib import Path
 
 import host_tools.drive as drive_tools
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from host_tools.fcmetrics import FcDeviceMetrics, validate_fc_metrics
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_flush_metrics(uvm):
     """
     Check the `FlushMetrics` vmm action.
@@ -41,7 +41,7 @@ def _configure_metrics_via_api(microvm, **kwargs):
     microvm.start()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_metrics_default_shape(uvm):
     """
     Check that no `id` or `properties` field is emitted by default.
@@ -57,7 +57,7 @@ def test_metrics_default_shape(uvm):
     assert "properties" not in metrics
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_metrics_emit_id(uvm):
     """
     Check that `emit_id` emits the instance id, independently of `properties`.
@@ -71,7 +71,7 @@ def test_metrics_emit_id(uvm):
     assert "properties" not in metrics
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_metrics_with_properties(uvm):
     """
     Check that `properties` is emitted, independently of `emit_id`.
@@ -86,7 +86,7 @@ def test_metrics_with_properties(uvm):
     assert "id" not in metrics
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_metrics_emit_id_and_properties(uvm):
     """
     Check that `emit_id` and `properties` can be enabled together.
@@ -101,7 +101,7 @@ def test_metrics_emit_id_and_properties(uvm):
     assert metrics["properties"] == properties
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_net_metrics(uvm):
     """
     Validate that NetDeviceMetrics doesn't have a breaking change
@@ -135,7 +135,7 @@ def test_net_metrics(uvm):
         assert exit_code == 0
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_block_metrics(uvm):
     """
     Validate that BlockDeviceMetrics doesn't have a breaking change

@@ -17,7 +17,12 @@ import os
 
 from framework import utils
 from framework.properties import global_props
-from framework.utils_cpuid import CPU_FEATURES_CMD, CpuModel
+from framework.utils_cpuid import (
+    CPU_FEATURES_CMD,
+    OLYMPUS_HOST_ONLY_FEATURES,
+    CpuModel,
+    olympus_guest_cpu_features,
+)
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 pytestmark = pin_vm_backend(VM_BACKEND_KVM)
@@ -635,6 +640,14 @@ def test_host_vs_guest_cpu_features(uvm):
 
             assert host_feats - guest_feats == expected_host_minus_guest
             assert guest_feats - host_feats == expected_guest_minus_host
+
+        case CpuModel.NVIDIA_OLYMPUS:
+            expected_host_minus_guest = OLYMPUS_HOST_ONLY_FEATURES | (
+                olympus_guest_cpu_features(global_props.host_linux_version_tpl)
+                - olympus_guest_cpu_features(vm.guest_kernel_version)
+            )
+            assert host_feats - guest_feats == expected_host_minus_guest
+            assert guest_feats - host_feats == set()
 
         case _:
             # only fail if running in CI

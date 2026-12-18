@@ -32,7 +32,7 @@ import pytest
 
 import host_tools.cargo_build as build_tools
 from framework import defs, utils
-from framework.artifacts import ALL_GUEST_KERNELS, disks
+from framework.artifacts import ALL_GUEST_KERNELS, rootfs_for_kernel
 from framework.defs import ARTIFACT_DIR, DEFAULT_BINARY_DIR
 from framework.microvm import MicroVMFactory, SnapshotType
 from framework.properties import global_props
@@ -647,9 +647,9 @@ def vcpu_count(request):
 
 
 @pytest.fixture
-def mem_size_mib(request):
+def mem_size_mib(request, guest_kernel):
     """Return memory size. Use indirect parametrization to override."""
-    return getattr(request, "param", 256)
+    return getattr(request, "param", guest_kernel.default_memory_mib)
 
 
 @pytest.fixture(params=[True, False], ids=["PCI_ON", "PCI_OFF"])
@@ -793,14 +793,16 @@ def vm_backend(request, record_property):
 def guest_kernel(request, record_property):
     """Logical guest kernel variant.
 
-    Default: parametrized over every supported kernel, so every test that
+    Default: parametrized over every available kernel for this architecture,
+    including both 4 KiB and 64 KiB variants on AArch64. Every test that
     requests this fixture (directly or via `uvm` etc.) runs once per kernel.
 
     Override with `@pin_guest_kernel(<catalogue or pytest.param>)` (from
-    `framework.artifacts`) to restrict to one kernel or a smaller subset —
-    e.g. for tests of Firecracker functionality that don't depend on the
-    guest kernel, use `@pin_guest_kernel(GUEST_KERNEL_DEFAULT)`.
+    `framework.artifacts`) to restrict to one kernel or a smaller subset.
+    Use `@pin_guest_kernel(GUEST_KERNELS_DEFAULT)` to select both page sizes
+    of the default kernel release on AArch64, or only 4 KiB on x86_64.
     """
+
     kernel = request.param
     if kernel is None:
         pytest.fail(f"No kernel artifacts found in {ARTIFACT_DIR}")
@@ -823,12 +825,13 @@ def rootfs(guest_kernel, rootfs_mode):
 
     Ubuntu for 5.10, AL2023 otherwise (AL2023 does not officially support 5.10).
     """
-    distro = "ubuntu" if guest_kernel.version.startswith("5.10") else "amazonlinux"
-    suffix = {"ro": "squashfs", "rw": "ext4"}[rootfs_mode]
-    disk_list = disks(f"{distro}*.{suffix}")
-    if not disk_list:
-        pytest.fail(f"No {distro} {suffix} found in {ARTIFACT_DIR}")
-    return disk_list[0]
+    image = rootfs_for_kernel(guest_kernel, rootfs_mode)
+    if image is None:
+        pytest.fail(
+            f"No {rootfs_mode} rootfs for {guest_kernel.pytest_id} "
+            f"found in {ARTIFACT_DIR}"
+        )
+    return image
 
 
 @pytest.fixture

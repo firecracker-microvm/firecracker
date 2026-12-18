@@ -13,7 +13,7 @@ import host_tools.drive as drive_tools
 import host_tools.network as net_tools
 from framework.artifacts import (
     ACPI_GUEST_KERNELS,
-    GUEST_KERNEL_DEFAULT,
+    GUEST_KERNELS_DEFAULT,
     pin_guest_kernel,
     pin_hotplug_ports,
     pin_pci,
@@ -811,7 +811,7 @@ def test_hotplug_vhost_user(microvm_factory, guest_kernel, rootfs, pci_enabled):
 
 # KVM-only: vhost-user devices are not supported on enclave VMs.
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pin_pci(True)
 def test_hotplug_vhost_user_rejected(uvm_any):
     """Hotplugging a vhost-user block device is rejected when the backend could

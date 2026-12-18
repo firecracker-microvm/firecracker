@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.utils import (
     configure_mmds,
     generate_mmds_get_request,
@@ -32,7 +32,7 @@ DEFAULT_IPV4 = "169.254.169.254"
 MMDS_VERSIONS = ["V2", "V1"]
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 @pytest.mark.parametrize("imds_compat", [True, False])
 def test_mmds_token(uvm, version, imds_compat):
@@ -96,7 +96,7 @@ def test_mmds_token(uvm, version, imds_compat):
     assert metrics["mmds"]["rx_no_token"] == 0
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 def test_custom_ipv4(uvm, version):
     """
@@ -184,7 +184,7 @@ def test_custom_ipv4(uvm, version):
     run_guest_cmd(ssh_connection, cmd, data_store["latest"]["meta-data"], use_json=True)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 @pytest.mark.parametrize("imds_compat", [None, False, True])
 @pytest.mark.parametrize("app_json", [False, True])
@@ -286,7 +286,7 @@ def test_mmds_response(uvm, version, imds_compat, app_json):
         )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 def test_larger_than_mss_payloads(uvm, version):
     """
@@ -355,7 +355,7 @@ def test_larger_than_mss_payloads(uvm, version):
     run_guest_cmd(ssh_connection, cmd, lower_than_mss)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 def test_mmds_dummy(uvm, version):
     """
@@ -401,7 +401,7 @@ def test_mmds_dummy(uvm, version):
     assert response.json() == dummy_json
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_mmds_get_disabled(uvm):
     """
     Test that disable_host_get only disables reading the data store from the
@@ -438,7 +438,7 @@ def test_mmds_get_disabled(uvm):
     run_guest_cmd(ssh_connection, cmd, "dummy")
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pin_vm_backend(VM_BACKEND_KVM)
 def test_mmds_get_disabled_snapshot(uvm_configured, microvm_factory):
     """
@@ -460,7 +460,7 @@ def test_mmds_get_disabled_snapshot(uvm_configured, microvm_factory):
         restored_vm.api.mmds.get()
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 def test_guest_mmds_hang(uvm, version):
     """
@@ -571,7 +571,7 @@ def rejected_request(framing, body):
     return headers + f"Content-Length: {len(body)}\r\n\r\n".encode() + body
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize(
     "framing", ["content_length", "bare_lf", "duplicate_content_length"]
 )
@@ -620,7 +620,7 @@ def test_mmds_rejected_request_ignores_what_follows(uvm, framing):
     assert statuses == ["400"], reply
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 def test_mmds_limit_scenario(uvm, version):
     """
@@ -689,7 +689,7 @@ def test_mmds_limit_scenario(uvm, version):
     assert len(str(response.json()).replace(" ", "")) == 158
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 @pytest.mark.parametrize("imds_compat", [None, False, True])
 @pin_vm_backend(VM_BACKEND_KVM)
@@ -791,7 +791,7 @@ def test_mmds_snapshot(uvm_configured, microvm_factory, version, imds_compat):
     run_guest_cmd(ssh_connection, cmd, expected_response, use_json=not imds_compat)
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_mmds_v2_negative(uvm):
     """
     Test invalid MMDS GET/PUT requests when using V2.
@@ -896,7 +896,7 @@ def test_mmds_v2_negative(uvm):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_deprecated_mmds_config(uvm):
     """
     Test deprecated Mmds configs.
@@ -965,7 +965,7 @@ def _configure_with_aws_credentials(microvm, version, imds_compat):
     return ssh_connection
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 @pytest.mark.parametrize("imds_compat", [None, False, True])
 @pytest.mark.parametrize("sdk", ["py", "go"])
@@ -1002,7 +1002,7 @@ EOF
     assert stdout == "AAA,BBB,CCC\n", stderr
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pytest.mark.parametrize("version", MMDS_VERSIONS)
 @pytest.mark.parametrize("imds_compat", [None, False, True])
 def test_go_sdk_credential_provider_with_custom_endpoint(uvm, version, imds_compat):

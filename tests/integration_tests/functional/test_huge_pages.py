@@ -55,7 +55,7 @@ def test_transparent_huge_pages_allocation(uvm, huge_pages):
 
     vm = uvm
     vm.spawn()
-    vm.basic_config(vcpu_count=2, mem_size_mib=256, huge_pages=huge_pages)
+    vm.basic_config(vcpu_count=2, huge_pages=huge_pages)
     vm.add_net_iface()
     vm.start()
 

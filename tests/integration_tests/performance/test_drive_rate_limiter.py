@@ -9,7 +9,7 @@ import os
 import pytest
 
 import host_tools.drive as drive_tools
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 
 MB = 2**20
 
@@ -34,7 +34,7 @@ def check_iops_limit(ssh_connection, block_size, count, min_time, max_time):
     assert runtime_ms < max_time * 1000
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 # Assumes it can do a fixed amount of work in a fixed time.
 @pytest.mark.serial
 def test_patch_drive_limiter(uvm, num_queues):

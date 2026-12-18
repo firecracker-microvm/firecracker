@@ -3,11 +3,11 @@
 
 """Test kernel commandline behavior."""
 
-from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.artifacts import GUEST_KERNELS_DEFAULT, pin_guest_kernel
 from framework.microvm import Serial
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_init_params(uvm):
     """Correct propagation of boot args to the kernel's command line.
 

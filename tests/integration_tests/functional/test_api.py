@@ -18,8 +18,8 @@ import host_tools.drive as drive_tools
 import host_tools.network as net_tools
 from framework import utils, utils_cpuid
 from framework.artifacts import (
-    GUEST_KERNEL_DEFAULT,
     GUEST_KERNELS_6_1,
+    GUEST_KERNELS_DEFAULT,
     pin_guest_kernel,
     pin_rootfs_mode,
 )
@@ -46,7 +46,7 @@ NOT_SUPPORTED_AFTER_START = (
 )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_happy_start(uvm):
     """
     Test that a regular microvm API config and boot sequence works.
@@ -64,7 +64,7 @@ def test_api_happy_start(uvm):
         assert "Kernel loaded using PVH boot protocol" in test_microvm.log_data
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_drive_io_engine(uvm, io_engine):
     """
     Test io_engine configuration.
@@ -94,7 +94,7 @@ def test_drive_io_engine(uvm, io_engine):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_put_update_pre_boot(uvm, io_engine):
     """
     Test that PUT updates are allowed before the microvm boots.
@@ -239,7 +239,7 @@ def test_api_put_update_pre_boot(uvm, io_engine):
     assert response_json["track_dirty_pages"] == track_dirty_pages
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_net_api_put_update_pre_boot(uvm):
     """
     Test PUT updates on network configurations before the microvm boots.
@@ -288,7 +288,7 @@ def test_net_api_put_update_pre_boot(uvm):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_mmds_config(uvm):
     """
     Test /mmds/config PUT scenarios that unit tests can't cover.
@@ -367,7 +367,7 @@ def test_api_mmds_config(uvm):
 
 
 # pylint: disable=too-many-statements
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 # Boots and exercises KVM-only semantics; the pre-boot validation half is
 # backend-independent (enclave setup only happens at start()).
 @pin_vm_backend(VM_BACKEND_KVM)
@@ -495,7 +495,7 @@ def test_api_machine_config(uvm):
     assert json["machine-config"]["smt"] is False
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_negative_machine_config_api(uvm):
     """
     Test the deprecated `cpu_template` field in PUT and PATCH requests on
@@ -527,7 +527,7 @@ def test_negative_machine_config_api(uvm):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pin_cpu_template(CUSTOM_CPU_TEMPLATES)
 def test_api_cpu_config(uvm, cpu_template):
     """
@@ -542,7 +542,7 @@ def test_api_cpu_config(uvm, cpu_template):
     test_microvm.api.cpu_config.put(**cpu_template["template"])
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_put_update_post_boot(uvm):
     """
     Test that PUT updates are rejected after the microvm boots.
@@ -590,7 +590,7 @@ def test_api_put_update_post_boot(uvm):
 # Confidential enclaves disallow the entropy device (errno 291) this test
 # configures a rate limiter on.
 @pin_vm_backend([VM_BACKEND_KVM, VM_BACKEND_ENCLAVE_DIRECT])
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_rate_limiters_api_config(uvm, io_engine):
     """
     Test the IO rate limiter API config.
@@ -714,7 +714,7 @@ def test_rate_limiters_api_config(uvm, io_engine):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_discard_drive_api_config(uvm):
     """
     Test the discard API configuration and unsupported combinations.
@@ -773,7 +773,7 @@ def test_discard_drive_api_config(uvm):
         )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_patch_pre_boot(uvm, io_engine):
     """
     Test that PATCH updates are not allowed before the microvm boots.
@@ -833,7 +833,7 @@ def test_api_patch_pre_boot(uvm, io_engine):
         )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_negative_api_patch_post_boot(uvm, io_engine):
     """
     Test PATCH updates that are not allowed after the microvm boots.
@@ -878,7 +878,7 @@ def test_negative_api_patch_post_boot(uvm, io_engine):
 
 # The vhost-user scratch drive this test attaches is KVM-only: vhost-user
 # devices have no Nitro Enclave transport.
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 @pin_vm_backend(VM_BACKEND_KVM)
 def test_drive_patch(uvm, io_engine):
     """
@@ -1164,7 +1164,7 @@ def _drive_patch(test_microvm, io_engine):
     )
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_version(uvm):
     """
     Test the permanent VM version endpoint.
@@ -1198,7 +1198,7 @@ def test_api_version(uvm):
     assert api_version == binary_version
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_vsock(uvm_configured):
     """
     Test vsock related API commands.
@@ -1229,7 +1229,7 @@ def test_api_vsock(uvm_configured):
 
 # Confidential enclaves disallow the entropy device (errno 291).
 @pin_vm_backend([VM_BACKEND_KVM, VM_BACKEND_ENCLAVE_DIRECT])
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_entropy(uvm):
     """
     Test entropy related API commands.
@@ -1252,7 +1252,7 @@ def test_api_entropy(uvm):
 
 
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_memory_hotplug(uvm):
     """
     Test hotplug related API commands.
@@ -1297,7 +1297,7 @@ def test_api_memory_hotplug(uvm):
 
 
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_api_balloon(uvm_configured):
     """
     Test balloon related API commands.
@@ -1511,7 +1511,7 @@ def test_pmem_rate_limiter_api(uvm, rootfs):
 
 
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_get_full_config_after_restoring_snapshot(microvm_factory, uvm_configured):
     """
     Test the configuration of a microVM after restoring from a snapshot.
@@ -1523,7 +1523,7 @@ def test_get_full_config_after_restoring_snapshot(microvm_factory, uvm_configure
     # Basic config also implies a root block device.
     setup_cfg["machine-config"] = {
         "vcpu_count": 2,
-        "mem_size_mib": 256,
+        "mem_size_mib": uvm_configured.guest_kernel.default_memory_mib,
         "smt": True,
         "track_dirty_pages": False,
         "huge_pages": "None",
@@ -1678,7 +1678,7 @@ def test_get_full_config_after_restoring_snapshot(microvm_factory, uvm_configure
 
 @pytest.mark.parametrize("device_type", ["block", "net", "vsock"])
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_get_full_config_kvm_rejects_dmb_size(uvm_configured, device_type):
     """Report preboot DMB sizes, then reject them when attaching on KVM."""
     vm = uvm_configured
@@ -1730,7 +1730,7 @@ def test_get_full_config_kvm_rejects_dmb_size(uvm_configured, device_type):
 
 
 @pin_vm_backend(VM_BACKEND_KVM)
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_get_full_config(uvm):
     """
     Test the reported configuration of a microVM configured with all resources.
@@ -1744,7 +1744,7 @@ def test_get_full_config(uvm):
     test_microvm.basic_config(boot_args="", rootfs_io_engine="Sync")
     expected_cfg["machine-config"] = {
         "vcpu_count": 2,
-        "mem_size_mib": 256,
+        "mem_size_mib": test_microvm.mem_size_bytes // (1 << 20),
         "smt": False,
         "track_dirty_pages": False,
         "huge_pages": "None",
@@ -1880,7 +1880,7 @@ def test_get_full_config(uvm):
     assert response.json() == expected_cfg
 
 
-@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_guest_kernel(GUEST_KERNELS_DEFAULT)
 def test_map_private_seccomp_regression(uvm):
     """
     Seccomp mmap MAP_PRIVATE regression test.
