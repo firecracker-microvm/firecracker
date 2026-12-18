@@ -74,7 +74,9 @@ pub(crate) fn parse_patch_machine_config(body: &Body) -> Result<ParsedRequest, R
 #[cfg(test)]
 mod tests {
     use vmm::cpu_config::templates::StaticCpuTemplate;
+    use vmm::resources::VmResources;
     use vmm::vmm_config::machine_config::HugePageConfig;
+    use vmm::vmm_config::pci_mmio::PciMmio64Config;
 
     use super::*;
     use crate::api_server::parsed_request::tests::{depr_action_from_req, vmm_action_from_request};
@@ -125,6 +127,7 @@ mod tests {
                 track_dirty_pages: Some(false),
                 huge_pages: Some(expected),
                 pcie_hotplug_ports: Some(0),
+                pci_mmio64: Some(None),
                 mem_backend: Some(None),
                 #[cfg(feature = "gdb")]
                 gdb_socket_path: None,
@@ -148,6 +151,7 @@ mod tests {
             track_dirty_pages: Some(false),
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
+            pci_mmio64: Some(None),
             mem_backend: Some(None),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
@@ -171,6 +175,7 @@ mod tests {
             track_dirty_pages: Some(true),
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
+            pci_mmio64: Some(None),
             mem_backend: Some(None),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
@@ -198,6 +203,7 @@ mod tests {
                 track_dirty_pages: Some(true),
                 huge_pages: Some(HugePageConfig::None),
                 pcie_hotplug_ports: Some(0),
+                pci_mmio64: Some(None),
                 mem_backend: Some(None),
                 #[cfg(feature = "gdb")]
                 gdb_socket_path: None,
@@ -227,6 +233,7 @@ mod tests {
             track_dirty_pages: Some(true),
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
+            pci_mmio64: Some(None),
             mem_backend: Some(None),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
@@ -282,6 +289,51 @@ mod tests {
         // 3. Check to see if an empty body returns an error.
         let body = r#"{}"#;
         parse_patch_machine_config(&Body::new(body)).unwrap_err();
+    }
+
+    #[test]
+    fn test_pci_mmio64_put_and_patch() {
+        let mut resources = VmResources {
+            pci_enabled: true,
+            ..Default::default()
+        };
+        let apply = |resources: &mut VmResources, request| {
+            let VmmAction::UpdateMachineConfiguration(update) = vmm_action_from_request(request)
+            else {
+                panic!("expected machine configuration update");
+            };
+            resources.update_machine_config(&update).unwrap();
+        };
+        let configure = || {
+            parse_put_machine_config(&Body::new(
+                r#"{"vcpu_count":1,"mem_size_mib":128,"pci_mmio64":{"base_gib":16,"size_gib":8}}"#,
+            ))
+            .unwrap()
+        };
+        let aperture = Some(PciMmio64Config {
+            base_gib: 16,
+            size_gib: 8,
+        });
+        apply(&mut resources, configure());
+        apply(
+            &mut resources,
+            parse_patch_machine_config(&Body::new(r#"{"vcpu_count":2}"#)).unwrap(),
+        );
+        assert_eq!(resources.machine_config.pci_mmio64, aperture);
+        assert_eq!(resources.machine_config.vcpu_count, 2);
+
+        for reset in [
+            parse_put_machine_config(&Body::new(r#"{"vcpu_count":1,"mem_size_mib":128}"#)),
+            parse_put_machine_config(&Body::new(
+                r#"{"vcpu_count":1,"mem_size_mib":128,"pci_mmio64":null}"#,
+            )),
+            parse_patch_machine_config(&Body::new(r#"{"pci_mmio64":null}"#)),
+        ] {
+            apply(&mut resources, configure());
+            assert_eq!(resources.machine_config.pci_mmio64, aperture);
+            apply(&mut resources, reset.unwrap());
+            assert_eq!(resources.machine_config.pci_mmio64, None);
+        }
     }
 
     #[test]

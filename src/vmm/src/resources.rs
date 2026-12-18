@@ -14,8 +14,8 @@ use crate::logger::{LoggerConfig, info};
 use crate::mmds;
 use crate::mmds::data_store::{Mmds, MmdsVersion};
 use crate::mmds::ns::MmdsNetworkStack;
+use crate::utils::mib_to_bytes;
 use crate::utils::net::ipv4addr::is_link_local_valid;
-use crate::utils::{mib_to_bytes, u32_mib_to_bytes};
 use crate::vmm_config::TokenBucketConfig;
 use crate::vmm_config::balloon::*;
 use crate::vmm_config::boot_source::{
@@ -164,6 +164,17 @@ pub struct VmResources {
     pub enclave: Option<EnclaveConfig>,
     /// Device passthrough configuration.
     pub device_passthrough: DevicePassthroughConfigs,
+}
+
+/// Boot memory mappings and their optional shared backing.
+#[derive(Debug)]
+pub struct GuestMemoryAllocation {
+    /// Guest DRAM regions.
+    pub dram: Vec<GuestRegionMmap>,
+    /// The virtio-mem region, if configured.
+    pub hotplug: Option<GuestRegionMmap>,
+    /// The memfd backing both DRAM and hotpluggable memory.
+    pub backing: Option<MemfdBacking>,
 }
 
 impl VmResources {
@@ -382,6 +393,10 @@ impl VmResources {
         update: &MachineConfigUpdate,
     ) -> Result<(), MachineConfigError> {
         let updated = self.machine_config.update(update)?;
+
+        if updated.pci_mmio64.is_some() && !self.pci_enabled {
+            return Err(MachineConfigError::PciMmio64RequiresPci);
+        }
 
         if updated.pcie_hotplug_ports > 0 && !self.pci_enabled {
             return Err(MachineConfigError::PcieHotplugPortsRequirePci);
@@ -638,43 +653,46 @@ impl VmResources {
             .any(|b| b.lock().expect("Poisoned lock").is_vhost_user())
     }
 
-    /// Total size in bytes of guest memory: the given DRAM regions plus the virtio-mem
-    /// hotpluggable region, if one is configured. This is the size of the memfd when memory is
-    /// memfd-backed, and of a full guest memory snapshot file.
-    fn guest_memory_size(&self, dram: &[(GuestAddress, usize)]) -> Result<u64, MemoryError> {
-        let hotplug_size = self
-            .memory_hotplug
-            .as_ref()
-            .map(|cfg| u32_mib_to_bytes(cfg.total_size_mib))
-            .unwrap_or(0);
-        dram.iter()
-            .try_fold(hotplug_size, |acc, &(_, size)| acc.checked_add(size as u64))
+    fn guest_memory_size(regions: &[(GuestAddress, usize)]) -> Result<u64, MemoryError> {
+        regions
+            .iter()
+            .try_fold(0u64, |acc, &(_, size)| acc.checked_add(size as u64))
             .ok_or(MemoryError::OffsetTooLarge)
     }
 
-    /// Allocates guest DRAM in a configuration most appropriate for these [`VmResources`].
-    ///
-    /// When memory is memfd-backed, a single memfd is created for DRAM *and* the hotpluggable
-    /// region, laid out like a guest memory snapshot file. The returned [`MemfdBacking`] must
-    /// then be passed to [`Self::allocate_memory_region`] so that the hotpluggable region is
-    /// mapped from the same memfd, right after DRAM.
+    /// Allocates guest DRAM and the optional virtio-mem region at its reserved address.
+    /// Memfd-backed regions share one file in snapshot order (ascending guest address).
     pub fn allocate_guest_memory(
         &self,
-    ) -> Result<(Vec<GuestRegionMmap>, Option<MemfdBacking>), MemoryError> {
-        self.allocate_guest_memory_backed(self.memfd_required())
+        hotplug: Option<(GuestAddress, usize)>,
+    ) -> Result<GuestMemoryAllocation, MemoryError> {
+        self.allocate_guest_memory_backed(hotplug, self.memfd_required())
     }
 
     /// [`Self::allocate_guest_memory`] with the memfd decision made by the caller.
     fn allocate_guest_memory_backed(
         &self,
+        hotplug: Option<(GuestAddress, usize)>,
         memfd: bool,
-    ) -> Result<(Vec<GuestRegionMmap>, Option<MemfdBacking>), MemoryError> {
-        let regions =
-            crate::arch::arch_memory_regions(mib_to_bytes(self.machine_config.mem_size_mib))?;
-
-        if memfd {
+    ) -> Result<GuestMemoryAllocation, MemoryError> {
+        let mut regions = match self.machine_config.pci_mmio64 {
+            Some(config) => crate::arch::arch_memory_regions_with_mmio64(
+                mib_to_bytes(self.machine_config.mem_size_mib),
+                config.base(),
+                config.size(),
+            ),
+            None => {
+                crate::arch::arch_memory_regions(mib_to_bytes(self.machine_config.mem_size_mib))
+            }
+        }?;
+        let hotplug_index = hotplug.map(|region| {
+            let index = regions.partition_point(|&(base, _)| base < region.0);
+            regions.insert(index, region);
+            index
+        });
+        let (mut dram, backing) = if memfd {
             let mut backing = MemfdBacking::new(
-                self.guest_memory_size(&regions)?,
+                Self::guest_memory_size(&regions)?,
                 self.machine_config.huge_pages,
             )?;
             let guest_memory = backing.allocate(
@@ -682,38 +700,21 @@ impl VmResources {
                 self.machine_config.track_dirty_pages,
                 self.machine_config.huge_pages,
             )?;
-            Ok((guest_memory, Some(backing)))
+            (guest_memory, Some(backing))
         } else {
             let guest_memory = memory::anonymous(
                 &regions,
                 self.machine_config.track_dirty_pages,
                 self.machine_config.huge_pages,
             )?;
-            Ok((guest_memory, None))
-        }
-    }
-
-    /// Allocates the hotpluggable guest memory region, from the memfd returned by
-    /// [`Self::allocate_guest_memory`] if there is one.
-    pub fn allocate_memory_region(
-        &self,
-        start: GuestAddress,
-        size: usize,
-        backing: Option<&mut MemfdBacking>,
-    ) -> Result<GuestRegionMmap, MemoryError> {
-        let mut regions = match backing {
-            Some(backing) => backing.allocate(
-                &[(start, size)],
-                self.machine_config.track_dirty_pages,
-                self.machine_config.huge_pages,
-            )?,
-            None => memory::anonymous(
-                &[(start, size)],
-                self.machine_config.track_dirty_pages,
-                self.machine_config.huge_pages,
-            )?,
+            (guest_memory, None)
         };
-        Ok(regions.pop().unwrap())
+        let hotplug = hotplug_index.map(|index| dram.remove(index));
+        Ok(GuestMemoryAllocation {
+            dram,
+            hotplug,
+            backing,
+        })
     }
 
     /// Adds a passthrough device configuration.
@@ -751,6 +752,66 @@ impl From<&VmResources> for VmmConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_pci_mmio64_requires_pci() {
+        use crate::vmm_config::pci_mmio::PciMmio64Config;
+        let update = MachineConfigUpdate {
+            pci_mmio64: Some(Some(PciMmio64Config {
+                base_gib: 2048,
+                size_gib: 2048,
+            })),
+            ..Default::default()
+        };
+        let mut resources = VmResources::default();
+        assert_eq!(
+            resources.update_machine_config(&update).unwrap_err(),
+            MachineConfigError::PciMmio64RequiresPci
+        );
+        assert_eq!(resources.machine_config.pci_mmio64, None);
+        resources.pci_enabled = true;
+        resources.update_machine_config(&update).unwrap();
+        resources.pci_enabled = false;
+        assert_eq!(
+            resources
+                .update_machine_config(&MachineConfigUpdate::default())
+                .unwrap_err(),
+            MachineConfigError::PciMmio64RequiresPci,
+        );
+    }
+
+    #[test]
+    fn test_pci_mmio64_from_json() {
+        let kernel = TempFile::new().unwrap();
+        let json = serde_json::json!({
+            "boot-source": { "kernel_image_path": kernel.as_path() },
+            "drives": [],
+            "machine-config": {
+                "vcpu_count": 1, "mem_size_mib": 128,
+                "pci_mmio64": { "base_gib": 2048, "size_gib": 2048 }
+            }
+        })
+        .to_string();
+        let resources = VmResources::from_json(
+            &json,
+            &InstanceInfo::default(),
+            HTTP_MAX_PAYLOAD_SIZE,
+            None,
+            true,
+        )
+        .unwrap();
+        let config = resources.machine_config.pci_mmio64.unwrap();
+        assert_eq!(config.base(), 2 << 40);
+        assert_eq!(config.size(), 2 << 40);
+        VmResources::from_json(
+            &json,
+            &InstanceInfo::default(),
+            HTTP_MAX_PAYLOAD_SIZE,
+            None,
+            false,
+        )
+        .unwrap_err();
+    }
+
     use std::fs::File;
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -771,7 +832,6 @@ mod tests {
     use crate::devices::virtio::vsock::VSOCK_DEV_ID;
     use crate::resources::VmResources;
     use crate::utils::net::mac::MacAddr;
-    use crate::utils::u64_to_usize;
     use crate::vmm_config::RateLimiterConfig;
     use crate::vmm_config::boot_source::{BootConfig, BootSource, BootSourceConfig};
     use crate::vmm_config::drive::{BlockBuilder, BlockDeviceConfig};
@@ -884,66 +944,73 @@ mod tests {
 
     #[test]
     fn test_guest_memory_size() {
-        let dram = [(GuestAddress(0), 0x1000), (GuestAddress(0x2000), 0x3000)];
-
-        let mut resources = default_vm_resources();
-        assert_eq!(resources.guest_memory_size(&dram).unwrap(), 0x4000);
-
-        resources.set_memory_hotplug_config(HOTPLUG_CONFIG).unwrap();
-        assert_eq!(
-            resources.guest_memory_size(&dram).unwrap(),
-            0x4000 + u32_mib_to_bytes(HOTPLUG_CONFIG.total_size_mib)
-        );
+        let regions = [(GuestAddress(0), 0x1000), (GuestAddress(0x2000), 0x3000)];
+        assert_eq!(VmResources::guest_memory_size(&regions).unwrap(), 0x4000);
 
         assert!(matches!(
-            resources.guest_memory_size(&[(GuestAddress(0), usize::MAX)]),
+            VmResources::guest_memory_size(&[
+                (GuestAddress(0), usize::MAX),
+                (GuestAddress(0x1000), 1)
+            ]),
             Err(MemoryError::OffsetTooLarge)
         ));
     }
 
     #[test]
     fn test_allocate_guest_memory() {
-        let mut resources = default_vm_resources();
+        let mut resources = VmResources {
+            pci_enabled: true,
+            ..Default::default()
+        };
         resources.set_memory_hotplug_config(HOTPLUG_CONFIG).unwrap();
-        let dram_size = mib_to_bytes(resources.machine_config.mem_size_mib) as u64;
-        // Right after DRAM, which does not start at guest address 0 on all architectures.
-        let hotplug_addr = crate::arch::arch_memory_regions(u64_to_usize(dram_size))
-            .unwrap()
-            .iter()
-            .map(|&(start, size)| start.0 + size as u64)
-            .max()
-            .map(GuestAddress)
+        resources
+            .update_machine_config(&MachineConfigUpdate {
+                pci_mmio64: Some(Some(crate::vmm_config::pci_mmio::PciMmio64Config {
+                    base_gib: 4,
+                    size_gib: 2,
+                })),
+                mem_size_mib: Some(5 * 1024),
+                ..Default::default()
+            })
             .unwrap();
-        let hotplug_size = u64_to_usize(u32_mib_to_bytes(HOTPLUG_CONFIG.total_size_mib));
+        let hotplug_addr = GuestAddress(6 << 30);
+        let hotplug_size = mib_to_bytes(HOTPLUG_CONFIG.total_size_mib as usize);
+        let hotplug = Some((hotplug_addr, hotplug_size));
 
         // No vhost-user device: anonymous memory, for DRAM and the hotplug region alike.
         assert!(!resources.memfd_required());
-        let (regions, mut backing) = resources.allocate_guest_memory().unwrap();
-        assert!(backing.is_none());
-        assert!(regions.iter().all(|r| r.file_offset().is_none()));
-        let region = resources
-            .allocate_memory_region(hotplug_addr, hotplug_size, backing.as_mut())
-            .unwrap();
-        assert!(region.file_offset().is_none());
+        let memory = resources.allocate_guest_memory(hotplug).unwrap();
+        assert!(memory.backing.is_none());
+        assert!(
+            memory
+                .dram
+                .iter()
+                .all(|region| region.file_offset().is_none())
+        );
+        assert!(memory.hotplug.unwrap().file_offset().is_none());
 
-        // memfd: DRAM regions and then the hotplug region are mapped from one memfd, each at the
-        // sum of the sizes of the regions before it, which is the layout of a snapshot file.
-        let (regions, mut backing) = resources.allocate_guest_memory_backed(true).unwrap();
-        let memfd = backing.as_ref().unwrap().file.as_raw_fd();
-        let mut offset = 0;
-        for region in &regions {
+        // With split DRAM the virtio-mem region sits between the low and high RAM
+        // mappings, both in guest address space and in the shared memfd.
+        let memory = resources
+            .allocate_guest_memory_backed(hotplug, true)
+            .unwrap();
+        let memfd = memory.backing.as_ref().unwrap().file.as_raw_fd();
+        let [low, high] = &memory.dram[..] else {
+            panic!("expected two DRAM regions")
+        };
+        let hotplug = memory.hotplug.unwrap();
+        assert!(low.last_addr() < hotplug.start_addr());
+        assert_eq!(hotplug.start_addr(), hotplug_addr);
+        assert!(hotplug.last_addr() < high.start_addr());
+        for (region, offset) in [
+            (low, 0),
+            (&hotplug, low.len()),
+            (high, low.len() + hotplug.len()),
+        ] {
             let file_offset = region.file_offset().unwrap();
             assert_eq!(file_offset.file().as_raw_fd(), memfd);
             assert_eq!(file_offset.start(), offset);
-            offset += region.len();
         }
-        assert_eq!(offset, dram_size);
-        let region = resources
-            .allocate_memory_region(hotplug_addr, hotplug_size, backing.as_mut())
-            .unwrap();
-        let file_offset = region.file_offset().unwrap();
-        assert_eq!(file_offset.file().as_raw_fd(), memfd);
-        assert_eq!(file_offset.start(), dram_size);
     }
 
     #[test]
@@ -1807,6 +1874,7 @@ mod tests {
     fn test_update_machine_config() {
         let mut vm_resources = default_vm_resources();
         let mut aux_vm_config = MachineConfigUpdate {
+            pci_mmio64: None,
             vcpu_count: Some(32),
             mem_size_mib: Some(512),
             smt: Some(false),
