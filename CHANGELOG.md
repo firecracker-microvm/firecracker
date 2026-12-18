@@ -18,6 +18,13 @@ and this project adheres to
 
 ### Fixed
 
+- [#6383](https://github.com/firecracker-microvm/firecracker/issues/6383): Fixed
+  `cpu-template-helper fingerprint dump` failing on hosts that do not expose
+  some firmware or microcode metadata, such as the BIOS revision on some aarch64
+  systems. A missing `bios_version`, `bios_release` or `revidr_el1` file, or a
+  `/proc/cpuinfo` without a `microcode` entry, now gives an empty string in the
+  fingerprint. Other read errors are still reported.
+
 ## [1.19.0]
 
 ### Added
