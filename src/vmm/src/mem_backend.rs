@@ -176,6 +176,7 @@ mod tests {
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
+    use crate::arch::host_page_size;
     use crate::vstate::memory;
 
     #[test]
@@ -184,27 +185,28 @@ mod tests {
             (GuestAddress(0), 0x20000),
             (GuestAddress(0x100000), 0x10000),
         ];
-        let guest_memory = memory::anonymous(&regions, false, HugePageConfig::None).unwrap();
 
-        let handshake = Handshake::new(guest_memory.iter(), HugePageConfig::None);
-        let regions = &handshake.regions;
+        for huge_pages in [HugePageConfig::None, HugePageConfig::Transparent] {
+            let guest_memory = memory::anonymous(&regions, false, huge_pages).unwrap();
+            let handshake = Handshake::new(guest_memory.iter(), huge_pages);
 
-        assert_eq!(regions.len(), 2);
-        assert_eq!(
-            regions[0].base_host_virt_addr,
-            guest_memory[0].as_ptr() as u64
-        );
-        assert_eq!(regions[0].size, 0x20000);
-        assert_eq!(regions[0].offset, 0);
-        assert_eq!(regions[0].page_size, HugePageConfig::None.page_size());
-        // Regions are contiguous in the memory file, whatever the gap between them in guest
-        // physical memory.
-        assert_eq!(
-            regions[1].base_host_virt_addr,
-            guest_memory[1].as_ptr() as u64
-        );
-        assert_eq!(regions[1].size, 0x10000);
-        assert_eq!(regions[1].offset, 0x20000);
+            assert_eq!(handshake.regions.len(), regions.len());
+
+            let mut offset = 0;
+
+            for ((region, mapping), (_, size)) in
+                guest_memory.iter().zip(&handshake.regions).zip(&regions)
+            {
+                assert_eq!(mapping.base_host_virt_addr, region.as_ptr() as u64);
+                assert_eq!(mapping.size, *size);
+                assert_eq!(mapping.offset, offset);
+                assert_eq!(mapping.page_size, host_page_size());
+                #[allow(deprecated)]
+                let legacy_page_size = mapping.page_size_kib;
+                assert_eq!(legacy_page_size, host_page_size());
+                offset += *size as u64;
+            }
+        }
     }
 
     #[test]
