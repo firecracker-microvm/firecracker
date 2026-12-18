@@ -28,8 +28,9 @@ class MemoryMonitor(Thread):
     """Class to represent an RSS memory monitor for a Firecracker process.
 
     The guest's memory region is skipped, as the main interest is the
-    VMM memory usage. Samples come from pagemap, which lets the guest memory
-    go unread, rather than smaps, which walks all of it every time.
+    VMM memory usage. So are the backing files of virtio-pmem devices, which
+    the guest uses as memory too. Samples come from pagemap, which lets the
+    guest memory go unread, rather than smaps, which walks all of it every time.
     Pages caught mid-migration can briefly make a sample read low.
     """
 
@@ -117,20 +118,31 @@ class MemoryMonitor(Thread):
         def skip(start, end):
             return self.is_guest_mem(end - start, guest_mem_bytes)
 
+        def sample():
+            return rss.sample(
+                skip,
+                # Nitro Enclave device mappings (donated guest RAM, device
+                # memory buffers, info page) are enclave memory, not VMM
+                # overhead.
+                skip_path=b"nitro_enclaves",
+                # A file in a filesystem that Firecracker maps shared is the
+                # backing file of a virtio-pmem device. It is memory of the
+                # guest, whose accesses decide how much of it is resident, not
+                # VMM overhead.
+                skip_shared_files=True,
+            )
+
         try:
             while not self._should_stop:
                 try:
-                    # Nitro Enclave device mappings (donated guest RAM, device
-                    # memory buffers, info page) are enclave memory, not VMM
-                    # overhead.
-                    mem_total = rss.sample(skip, skip_path=b"nitro_enclaves")
+                    mem_total = sample()
                 except (FileNotFoundError, ProcessLookupError):
                     return
                 if self.upper_memory_limit() < mem_total:
                     # A region mapped over its PROT_NONE reservation between the
                     # maps and pagemap reads is counted against the reservation.
                     # A genuine excess survives a fresh sample.
-                    mem_total = rss.sample(skip, skip_path=b"nitro_enclaves")
+                    mem_total = sample()
                 self._current_rss = mem_total
                 if self.upper_memory_limit() < mem_total:
                     self._exceeded = ps

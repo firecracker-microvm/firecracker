@@ -7,6 +7,7 @@ import os
 import re
 from pathlib import Path
 
+import psutil
 import pytest
 
 import host_tools.drive as drive_tools
@@ -267,6 +268,33 @@ def test_pmem_dax_memory_saving(
     assert (
         pmem_rss_usage < block_rss_usage
     ), f"{block_cache_usage} <= {pmem_cache_usage}"
+
+
+def test_pmem_not_counted_as_vmm_memory(uvm, huge_pages):
+    """
+    Test that the memory monitor does not count the backing file of a pmem
+    device as VMM memory, however much of it the guest makes resident
+    """
+    vm = uvm
+    vm.spawn()
+    vm.basic_config(add_root_device=True, huge_pages=huge_pages)
+    vm.add_net_iface()
+
+    # Larger than what the memory monitor allows the VMM to use
+    pmem_size = 16 << 20
+    pmem = Path(vm.fsfiles) / "scratch"
+    pmem.write_bytes(bytes(pmem_size))
+    vm.add_pmem("pmem", pmem)
+    vm.start()
+
+    # Reading the whole device makes the whole file resident in Firecracker
+    vm.ssh.check_output("cat /dev/pmem0 > /dev/null")
+    maps = psutil.Process(vm.firecracker_pid).memory_maps(grouped=False)
+    jailed_pmem = vm.get_jailed_resource(pmem)
+    assert sum(m.rss for m in maps if m.path == jailed_pmem) == pmem_size
+
+    # Reading `current_rss` waits for a sample taken after the guest's read
+    assert vm.memory_monitor.current_rss <= vm.memory_monitor.upper_memory_limit()
 
 
 def test_device_reset(uvm, huge_pages):
