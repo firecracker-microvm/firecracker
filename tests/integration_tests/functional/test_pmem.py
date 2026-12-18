@@ -162,8 +162,6 @@ def test_pmem_add_as_root_rw(uvm, huge_pages, rootfs, microvm_factory):
     """
 
     vm = uvm
-    vm.memory_monitor = None
-    vm.monitors = []
     vm.spawn()
     vm.basic_config(add_root_device=False, huge_pages=huge_pages)
     vm.add_net_iface()
@@ -185,8 +183,6 @@ def test_pmem_add_as_root_ro(uvm, huge_pages, rootfs, microvm_factory):
     """
 
     vm = uvm
-    vm.memory_monitor = None
-    vm.monitors = []
     vm.spawn()
     vm.basic_config(add_root_device=False, huge_pages=huge_pages)
     vm.add_net_iface()
@@ -232,9 +228,7 @@ def test_pmem_dax_memory_saving(
     """
 
     # Boot from a block device
-    vm = microvm_factory.build(
-        guest_kernel, rootfs, pci=True, backend=vm_backend, monitor_memory=False
-    )
+    vm = microvm_factory.build(guest_kernel, rootfs, pci=True, backend=vm_backend)
     vm.spawn()
     vm.basic_config(huge_pages=huge_pages)
     vm.add_net_iface()
@@ -243,9 +237,7 @@ def test_pmem_dax_memory_saving(
     block_rss_usage = outside_rssanon(vm)
 
     # Boot from pmem with DAX enabled for root device
-    vm_pmem = microvm_factory.build(
-        guest_kernel, rootfs, pci=True, backend=vm_backend, monitor_memory=False
-    )
+    vm_pmem = microvm_factory.build(guest_kernel, rootfs, pci=True, backend=vm_backend)
     vm_pmem.spawn()
     vm_pmem.basic_config(
         add_root_device=False,
