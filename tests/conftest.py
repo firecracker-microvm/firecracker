@@ -31,7 +31,7 @@ from pathlib import Path
 import pytest
 
 import host_tools.cargo_build as build_tools
-from framework import defs, utils
+from framework import defs, utils, utils_block_device
 from framework.artifacts import ALL_GUEST_KERNELS, disks
 from framework.defs import ARTIFACT_DIR, DEFAULT_BINARY_DIR
 from framework.microvm import MicroVMFactory, SnapshotType
@@ -709,6 +709,27 @@ def vfio_nvme(request):
             vfio_nvme_unbind(pci_device_path)
         else:
             vfio_nvme_rebind(pci_device_path, "")
+
+
+@pytest.fixture(scope="session")
+def host_block_device():
+    """
+    Host block device named by `FC_TEST_BLOCK_DEVICE`, for tests that back a
+    drive with a real device instead of a file.
+
+    It is an environment variable, since the A/B runner re-runs tests by node
+    id without the other pytest options.
+    """
+    device = os.environ.get("FC_TEST_BLOCK_DEVICE")
+    if device is None:
+        pytest.skip("No host block device configured (set FC_TEST_BLOCK_DEVICE)")
+    # Tests share the device, so they can not run in parallel
+    worker_count = os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")
+    assert worker_count == "1", f"{device} can not be used by {worker_count} workers"
+
+    is_ci = os.environ.get("BUILDKITE") == "true"
+    with utils_block_device.host_block_device(device, allow_unclaimed=is_ci) as dev:
+        yield dev
 
 
 @pytest.fixture(params=available_vm_backend_params())

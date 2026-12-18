@@ -129,6 +129,22 @@ echo <SBDF> | sudo tee /sys/bus/pci/drivers/vfio-pci/unbind
 echo <SBDF> | sudo tee /sys/bus/pci/drivers_probe
 ```
 
+### Host block device tests
+
+`test_block_device_performance` in `integration_tests/performance/test_block.py`
+backs a drive with a whole host block device instead of a file. It is skipped
+unless the device is named in `FC_TEST_BLOCK_DEVICE`:
+
+```sh
+FC_TEST_BLOCK_DEVICE=/dev/nvme1n1 tools/devtool -y test -- -m nonci integration_tests/performance/test_block.py::test_block_device_performance
+```
+
+The test only reads from the device.
+
+The device can be the one the VFIO passthrough tests use, as long as the two do
+not run at the same time. In CI, where those tests leave it without a driver, it
+is given to the host driver for the test session.
+
 ### Output
 
 Output, including testrun results, goes to `stdout`. Errors go to `stderr`. By
