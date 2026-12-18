@@ -254,11 +254,11 @@ impl Env {
         if let Some(cgroups_args) = arguments.multiple_values("cgroup") {
             let mut builder = CgroupConfigurationBuilder::new(cgroup_ver, proc_mounts)?;
             for cg in cgroups_args {
-                let aux: Vec<&str> = cg.split('=').collect();
-                if aux.len() != 2 || aux[1].is_empty() {
-                    return Err(JailerError::CgroupFormat(cg.to_string()));
-                }
-                let file = Path::new(aux[0]);
+                let (cg_file, cg_value) = match cg.split_once('=') {
+                    Some((file, value)) if !file.is_empty() && !value.is_empty() => (file, value),
+                    _ => return Err(JailerError::CgroupFormat(cg.to_string())),
+                };
+                let file = Path::new(cg_file);
                 if file.components().any(|c| {
                     c == Component::CurDir || c == Component::ParentDir || c == Component::RootDir
                 }) {
@@ -266,8 +266,8 @@ impl Env {
                 }
 
                 builder.add_cgroup_property(
-                    aux[0].to_string(), // cgroup file
-                    aux[1].to_string(), // cgroup value
+                    cg_file.to_string(),  // cgroup file
+                    cg_value.to_string(), // cgroup value
                     id,
                     parent_cgroup,
                 )?;
@@ -1423,6 +1423,46 @@ mod tests {
         };
         args.parse(&make_args(&invalid_cgroup_arg_vals)).unwrap();
         Env::new(&args, 0, 0, mock_cgroups.proc_mounts_path.to_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_cgroups_parsing_value_with_equal_sign() {
+        let arg_parser = build_arg_parser();
+        let pseudo_exec_file_path = get_pseudo_exec_file_path();
+        let good_arg_vals = ArgVals::new(pseudo_exec_file_path.as_str());
+        let mut mock_cgroups = MockCgroupFs::new().unwrap();
+        mock_cgroups.add_v2_mounts().unwrap();
+
+        // cgroup v2 keyed values (io.max, io.latency) contain '='. Only the first
+        // '=' separates the file from the value.
+        for cgroup in [
+            "io.max=8:0 rbps=1048576 wbps=max",
+            "io.latency=8:0 target=75",
+        ] {
+            let mut args = arg_parser.arguments().clone();
+            let cgroup_arg_vals = ArgVals {
+                cgroups: vec![cgroup],
+                ..good_arg_vals.clone()
+            };
+            let mut arg_vec = make_args(&cgroup_arg_vals);
+            arg_vec.extend(["--cgroup-version".to_string(), "2".to_string()]);
+            args.parse(&arg_vec).unwrap();
+            Env::new(&args, 0, 0, mock_cgroups.proc_mounts_path.to_str().unwrap()).unwrap();
+        }
+
+        // An empty file name is still rejected.
+        let mut args = arg_parser.arguments().clone();
+        let cgroup_arg_vals = ArgVals {
+            cgroups: vec!["=8:0 rbps=1048576"],
+            ..good_arg_vals.clone()
+        };
+        let mut arg_vec = make_args(&cgroup_arg_vals);
+        arg_vec.extend(["--cgroup-version".to_string(), "2".to_string()]);
+        args.parse(&arg_vec).unwrap();
+        assert!(matches!(
+            Env::new(&args, 0, 0, mock_cgroups.proc_mounts_path.to_str().unwrap()),
+            Err(JailerError::CgroupFormat(_))
+        ));
     }
 
     #[test]

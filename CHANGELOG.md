@@ -18,6 +18,10 @@ and this project adheres to
 
 ### Fixed
 
+- Fixed the jailer rejecting a `--cgroup` value that contains `=`, such as the
+  cgroup v2 `io.max` (`io.max=8:0 rbps=1048576`) and `io.latency` settings. Only
+  the first `=` now separates the cgroup file from its value.
+
 ## [1.19.0]
 
 ### Added
