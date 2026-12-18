@@ -138,10 +138,13 @@ After starting, the Jailer goes through the following operations:
   `<cgroup_base>/<parent_cgroup>/<id>` subfolder, and writes the current pid to
   `<cgroup_base>/<parent_cgroup>/<id>/tasks`. Also, the value passed for each
   `<cgroup_file>` is written to the file.
-- Call `unshare()` into a new mount namespace, use `pivot_root()` to switch the
-  old system root mount point with a new one base in `<chroot_dir>`, switch the
-  current working directory to the new root, unmount the old root mount point,
-  and call `chroot` into the current directory.
+- Enter a new mount namespace whose root is `<chroot_dir>`. On Linux 7.0 and
+  later this is a single `open_tree(OPEN_TREE_NAMESPACE)` call followed by
+  `setns()`. On older kernels: call `unshare()` into a new mount namespace, use
+  `pivot_root()` to switch the old system root mount point with a new one base
+  in `<chroot_dir>`, switch the current working directory to the new root,
+  unmount the old root mount point, and call `chroot` into the current
+  directory.
 - Use `mknod` to create a `/dev/net/tun` equivalent inside the jail.
 - Use `mknod` to create a `/dev/kvm` equivalent inside the jail. When
   `/dev/nitro_enclaves` is present on the host, create an equivalent for it too,
@@ -226,18 +229,26 @@ The `--daemonize` flag is also present, so the jailers opens `/dev/null` as
 **RW** and keeps the associate file descriptor as `dev_null_fd` (we do this
 before going inside the jail), to be used later.
 
-Build the chroot jail. First, the jailer uses `unshare()` to enter a new mount
-namespace, and changes the propagation of all mount points in the new namespace
-to private using `mount(NULL, “/”, NULL, MS_PRIVATE | MS_REC, NULL)`, as a
-prerequisite to `pivot_root()`. Another required operation is to bind mount
-`<chroot_dir>` on top of itself using
-`mount(<chroot_dir>, <chroot_dir>, NULL, MS_BIND, NULL)`. At this point, the
-jailer creates the folder `<chroot_dir>/old_root`, changes the current directory
-to `<chroot_dir>`, and calls `syscall(SYS_pivot_root, “.”, “old_root”)`. The
-final steps of building the jail are unmounting `old_root` using
-`umount2(“old_root”, MNT_DETACH)`, deleting `old_root` with `rmdir`, and finally
-calling `chroot(“.”)` for good measure. From now, the process is jailed in
-`<chroot_dir>`.
+Build the chroot jail. On Linux 7.0 and later, the jailer calls
+`open_tree(AT_FDCWD, <chroot_dir>, OPEN_TREE_NAMESPACE | AT_RECURSIVE)`, which
+returns a new mount namespace holding a copy of the mounts under `<chroot_dir>`
+and nothing else, joins it with `setns()`, and marks its mounts as slaves.
+Unlike `unshare()`, this does not copy the host's whole mount table, so jail
+creation time no longer grows with the number of mounts on the host. If the
+kernel rejects the flag (`EINVAL` or `ENOSYS`), the jailer falls back to the
+sequence below.
+
+On older kernels, the jailer uses `unshare()` to enter a new mount namespace,
+and changes the propagation of all mount points in the new namespace to private
+using `mount(NULL, “/”, NULL, MS_PRIVATE | MS_REC, NULL)`, as a prerequisite to
+`pivot_root()`. Another required operation is to bind mount `<chroot_dir>` on
+top of itself using `mount(<chroot_dir>, <chroot_dir>, NULL, MS_BIND, NULL)`. At
+this point, the jailer creates the folder `<chroot_dir>/old_root`, changes the
+current directory to `<chroot_dir>`, and calls
+`syscall(SYS_pivot_root, “.”, “old_root”)`. The final steps of building the jail
+are unmounting `old_root` using `umount2(“old_root”, MNT_DETACH)`, deleting
+`old_root` with `rmdir`, and finally calling `chroot(“.”)` for good measure.
+From now, the process is jailed in `<chroot_dir>`.
 
 Create the special file `/dev/net/tun`, using
 `mknod(“/dev/net/tun”, S_IFCHR | S_IRUSR | S_IWUSR, makedev(10, 200))`, and then

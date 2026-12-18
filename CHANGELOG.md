@@ -12,6 +12,14 @@ and this project adheres to
 
 ### Changed
 
+- [#6616](https://github.com/firecracker-microvm/firecracker/pull/6616): The
+  jailer now builds the jail's mount namespace with
+  `open_tree(OPEN_TREE_NAMESPACE)` on Linux 7.0 and newer, instead of
+  `unshare(CLONE_NEWNS)` followed by `pivot_root()`. The new namespace holds
+  only the jail's own mounts, so jail creation no longer copies and then
+  unmounts the host's whole mount table. Older kernels keep the previous
+  sequence. The mounts visible inside the jail are unchanged.
+
 ### Deprecated
 
 ### Removed
