@@ -12,6 +12,13 @@ and this project adheres to
 
 ### Changed
 
+- [#6365](https://github.com/firecracker-microvm/firecracker/pull/6365): Include
+  enabled build features as sorted, dot-separated semantic versioning build
+  metadata in `firecracker --version`, `jailer --version`, and the Firecracker
+  API version. Builds without enabled features keep their existing version
+  format. See the [optional features](docs/optional-features.md) documentation
+  for details.
+
 ### Deprecated
 
 ### Removed

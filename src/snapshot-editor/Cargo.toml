@@ -10,7 +10,7 @@ name = "snapshot-editor"
 bench = false
 
 [features]
-tracing = ["log-instrument", "fc_utils/tracing", "vmm/tracing"]
+tracing = ["dep:log-instrument", "fc_utils/tracing", "vmm/tracing"]
 
 [dependencies]
 clap = { version = "4.6.1", features = ["derive", "string"] }

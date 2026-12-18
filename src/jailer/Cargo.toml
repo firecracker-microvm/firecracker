@@ -12,7 +12,7 @@ name = "jailer"
 bench = false
 
 [features]
-tracing = ["log-instrument", "utils/tracing"]
+tracing = ["dep:log-instrument", "utils/tracing"]
 
 [dependencies]
 libc = "0.2.186"
@@ -21,6 +21,9 @@ regex = { version = "1.12.3", default-features = false, features = ["std"] }
 thiserror = "2.0.18"
 vmm-sys-util = "0.15.0"
 
+utils = { path = "../utils" }
+
+[build-dependencies]
 utils = { path = "../utils" }
 
 [lints]
