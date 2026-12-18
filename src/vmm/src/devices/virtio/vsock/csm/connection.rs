@@ -594,7 +594,8 @@ where
     /// connection is asked to yield a packet, via `recv_pkt()`).
     pub fn kill(&mut self) {
         self.state = ConnState::Killed;
-        self.pending_rx.insert(PendingRx::Rst);
+        // The reset ends the connection. Earlier replies and data can never follow it.
+        self.pending_rx = PendingRxSet::from(PendingRx::Rst);
         // We're sending an RST, so anything still buffered for the host is forfeit.
         self.tx_buf.clear();
     }
