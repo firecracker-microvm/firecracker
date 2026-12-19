@@ -2130,6 +2130,12 @@ definitions:
         type: string
         description:
           The new path for the backing Unix Domain Socket.
+      guest_cid:
+        type: integer
+        minimum: 3
+        description:
+          The new guest context identifier of the vsock device, so that
+          several microVMs restored from one snapshot each get their own CID.
   DriveOverride:
     type: object
     description:

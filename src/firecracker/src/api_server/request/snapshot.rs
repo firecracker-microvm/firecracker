@@ -132,7 +132,7 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
 mod tests {
     use vmm::vmm_config::snapshot::{
         DriveOverride, MemBackendConfig, MemBackendType, NetworkOverride, PmemOverride,
-        SnapshotLoadHugePageConfig,
+        SnapshotLoadHugePageConfig, VsockOverride,
     };
 
     use super::*;
@@ -230,6 +230,40 @@ mod tests {
         );
         assert_eq!(
             vmm_action_from_request(parsed_request),
+            VmmAction::LoadSnapshot(expected_config)
+        );
+
+        let body = r#"{
+            "snapshot_path": "foo",
+            "mem_file_path": "bar",
+            "vsock_override": {
+                "uds_path": "clone.sock",
+                "guest_cid": 1001
+            }
+        }"#;
+        let expected_config = LoadSnapshotParams {
+            snapshot_path: PathBuf::from("foo"),
+            mem_backend: MemBackendConfig {
+                backend_path: PathBuf::from("bar"),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: false,
+            resume_vm: false,
+            network_overrides: vec![],
+            vsock_override: Some(VsockOverride {
+                uds_path: String::from("clone.sock"),
+                guest_cid: Some(1001),
+            }),
+            drive_overrides: vec![],
+            pmem_overrides: vec![],
+            clock_realtime: false,
+            huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+        };
+        assert_eq!(
+            depr_action_from_req(
+                parse_put_snapshot(&Body::new(body), Some("load")).unwrap(),
+                Some(LOAD_DEPRECATION_MESSAGE.to_string()),
+            ),
             VmmAction::LoadSnapshot(expected_config)
         );
 

@@ -563,7 +563,9 @@ snapshot:
   [Renaming host device names](network-for-clones.md#renaming-host-device-names).
 - `vsock_override` sets the host Unix domain socket of the vsock device, as
   described in
-  [Unix Domain Socket Renaming](../vsock.md#unix-domain-socket-renaming).
+  [Unix Domain Socket Renaming](../vsock.md#unix-domain-socket-renaming), and
+  optionally its guest CID, as described in
+  [Guest CID Override](../vsock.md#guest-cid-override).
 - `drive_overrides` sets the backing file of block devices, each identified by
   its `drive_id`.
 - `pmem_overrides` sets the backing file of [pmem devices](../pmem.md), each

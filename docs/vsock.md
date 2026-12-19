@@ -229,6 +229,27 @@ curl --unix-socket /tmp/firecracker.socket -i \
 All connections on the restored VM will then be opened with `./v.sock.2` as a
 prefix.
 
+## Guest CID Override
+
+Several microVMs restored from one snapshot all carry the guest context
+identifier (CID) the snapshot was taken with. Inside each guest that is fine,
+but a host-side component that tells the clones apart by CID, such as a vhost
+or `AF_VSOCK` bridge, sees the same CID for all of them. The optional
+`guest_cid` field of `vsock_override` gives the restored device a new CID:
+
+```
+"vsock_override": {
+    "uds_path": "./v.sock.2",
+    "guest_cid": 1001
+}
+```
+
+The CID must be 3 or greater; CIDs 0 to 2 are reserved and are rejected. The
+guest driver keeps the CID it read at boot until it re-reads the device
+configuration, which it does on the transport reset Firecracker sends after a
+vsock snapshot restore (see
+[Snapshotting vsock limitation](snapshotting/snapshot-support.md#vsock-device-reset)).
+
 ## Known issues
 
 Vsock snapshot support is currently limited. Please see
