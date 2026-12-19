@@ -511,6 +511,18 @@ impl PciDevice for VfioDevice {
     }
 }
 
+/// Read PCI configuration space without exceeding the size reported by VFIO.
+fn vfio_read_config_space(
+    region_size: u64,
+    read_config: impl FnOnce(&mut [u8]),
+) -> [u32; PCI_CONFIG_SPACE_REGS as usize] {
+    let mut config_space = [0_u32; PCI_CONFIG_SPACE_REGS as usize];
+    let bytes = config_space.as_mut_bytes();
+    let len = u64_to_usize(region_size.min(usize_to_u64(bytes.len())));
+    read_config(&mut bytes[..len]);
+    config_space
+}
+
 /// Go through the PCI config space and reads all legacy and PCIe capabilities. Find the MSIx
 /// cap if present and construct an array of masks which should be used to overwrite values in the
 /// config space during read operations.
@@ -1310,8 +1322,10 @@ fn vfio_init_device(
         return Err(VfioError::NoMsixIrq);
     }
 
-    let mut config_space = [0_u32; PCI_CONFIG_SPACE_REGS as usize];
-    device.region_read(VFIO_PCI_CONFIG_REGION_INDEX, config_space.as_mut_bytes(), 0);
+    let region_size = device.get_region_size(VFIO_PCI_CONFIG_REGION_INDEX);
+    let config_space = vfio_read_config_space(region_size, |bytes| {
+        device.region_read(VFIO_PCI_CONFIG_REGION_INDEX, bytes, 0);
+    });
     let (msix_cap_and_register, masks) = vfio_get_pci_capabilities(&config_space);
 
     // Only devices with MSI-X cap and irqs are supported
@@ -1727,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn test_vfio_get_pci_capabilities_msix_and_masks() {
+    fn test_vfio_get_pci_capabilities_respects_region_size() {
         let mut config_space = [0u32; 1024];
 
         config_space_write_u8(&mut config_space, PCI_CONFIG_CAPABILITY_OFFSET, 0x40);
@@ -1742,9 +1756,15 @@ mod tests {
         let sriov_id = PciExpressCapabilityId::SingleRootIoVirtualization as u16;
         config_space_add_ext_cap(&mut config_space, 0x100, sriov_id, 0);
 
-        let (msix, masks) = vfio_get_pci_capabilities(&config_space);
-        assert!(msix.is_some());
-        assert_eq!(masks.len(), 1);
+        for (region_size, mask_count) in [(256, 0), (4096, 1)] {
+            let region = &config_space.as_bytes()[..region_size];
+            let config_space = vfio_read_config_space(usize_to_u64(region_size), |buf| {
+                buf.copy_from_slice(region);
+            });
+            let (msix, masks) = vfio_get_pci_capabilities(&config_space);
+            assert_eq!(msix.unwrap().1, 0x40 / 4);
+            assert_eq!(masks.len(), mask_count);
+        }
     }
 
     #[test]
