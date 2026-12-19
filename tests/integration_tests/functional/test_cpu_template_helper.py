@@ -3,7 +3,9 @@
 """Tests that verify the cpu-template-helper's behavior."""
 
 import json
+import os
 import platform
+import random
 from pathlib import Path
 
 import pytest
@@ -74,10 +76,21 @@ class CpuTemplateHelper:
         utils.check_output(cmd)
 
 
-@pytest.fixture(scope="session", name="cpu_template_helper")
-def cpu_template_helper_fixture():
-    """Fixture of CPU template helper tool"""
-    return CpuTemplateHelper()
+@pytest.fixture(name="cpu_template_helper")
+def cpu_template_helper_fixture(record_property):
+    """Run each test and its child processes on one available host CPU."""
+
+    # CPU 0 may be excluded by a container's CPU set. Pick from the worker's
+    # allowed CPUs and reuse this choice for all comparisons within the test.
+    old_affinity = os.sched_getaffinity(0)
+    cpu_id = random.choice(sorted(old_affinity))
+    os.sched_setaffinity(0, {cpu_id})
+    try:
+        record_property("host_cpu", cpu_id)
+        yield CpuTemplateHelper()
+    finally:
+        # Restore the worker's affinity for the following tests.
+        os.sched_setaffinity(0, old_affinity)
 
 
 def build_cpu_config_dict(cpu_config_path):
