@@ -111,7 +111,7 @@
             },
             {
                 "syscall": "lseek",
-                "comment": "Used to get the size of an updated drive and to skip clean pages when writing snapshot memory files"
+                "comment": "Used to get the size of an updated drive or a pmem backing store and to skip clean pages when writing snapshot memory files"
             },
             {
                 "syscall": "preadv",

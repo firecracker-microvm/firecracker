@@ -103,6 +103,33 @@ def test_pmem_and_memory_hotplug_large_guest(uvm, huge_pages):
     assert int(stdout.split()[1]) > 256 * 2**20  # kB
 
 
+@pytest.mark.parametrize("size_mb", [2, 3])
+def test_pmem_block_device_backing(uvm, huge_pages, size_mb):
+    """
+    Test pmem with block devices both aligned and unaligned to 2 MiB.
+    """
+    vm = uvm
+    vm.spawn()
+    vm.basic_config(add_root_device=True, huge_pages=huge_pages)
+    vm.add_net_iface()
+
+    fs = drive_tools.FilesystemFile(os.path.join(vm.fsfiles, "scratch"), size=size_mb)
+    _, stdout, _ = utils.check_output(["losetup", "--find", "--show", fs.path])
+    loop_device = stdout.rstrip()
+    try:
+        vm.add_pmem("pmem", loop_device, False, False)
+        vm.start()
+        check_pmem_exist(vm, 0, False, False, align(size_mb << 20), "ext4")
+        vm.ssh.check_output("mkdir /tmp/pmem")
+        vm.ssh.check_output("mount -t ext4 /dev/pmem0 /tmp/pmem")
+        vm.ssh.check_output("umount /tmp/pmem")
+    finally:
+        try:
+            vm.kill()
+        finally:
+            utils.check_output(["losetup", "--detach", loop_device])
+
+
 def test_pmem_add(uvm, huge_pages, microvm_factory):
     """
     Test addition of pmem devices to the VM and
