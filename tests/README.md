@@ -121,10 +121,10 @@ in use, e.g. mounted.
 
 `tools/devtool` loads the `vfio` and `vfio-pci` kernel modules. The tests bind
 the device to `vfio-pci` for the test session and hand it back to the host
-driver afterwards. In CI the device is left without a driver instead, and the
-only NVMe device not claimed by the host driver is used if the block device can
-not be found. If a run is interrupted, the device can stay on `vfio-pci`. To
-give it back to the host driver:
+driver afterwards. In CI the device is left without a driver instead, with its
+`driver_override` still set to `vfio-pci`, and the only NVMe device left like
+that is used if the block device can not be found. If a run is interrupted, the
+device can stay on `vfio-pci`. To give it back to the host driver:
 
 ```sh
 echo | sudo tee /sys/bus/pci/devices/<SBDF>/driver_override

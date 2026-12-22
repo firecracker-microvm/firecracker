@@ -701,7 +701,7 @@ def vfio_nvme(request):
     finally:
         if is_ci:
             # `driver_override` stays set, so the host driver does not claim
-            # the device before the next run
+            # the device and the next run can find it
             vfio_nvme_unbind(pci_device_path)
         else:
             vfio_nvme_rebind(pci_device_path, "")
