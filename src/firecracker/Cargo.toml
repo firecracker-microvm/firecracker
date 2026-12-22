@@ -16,7 +16,7 @@ name = "firecracker"
 bench = false
 
 [features]
-tracing = ["log-instrument", "utils/tracing", "vmm/tracing"]
+tracing = ["dep:log-instrument", "utils/tracing", "vmm/tracing"]
 fuzzing = ["vmm/fuzzing"]
 gdb = ["vmm/gdb"]
 
@@ -38,6 +38,7 @@ vmm-sys-util = { version = "0.15.0", features = ["with-serde"] }
 seccompiler = { path = "../seccompiler" }
 serde = { version = "1.0.228" }
 serde_json = "1.0.150"
+utils = { path = "../utils" }
 
 [dev-dependencies]
 cargo_toml = "1.0.0"
