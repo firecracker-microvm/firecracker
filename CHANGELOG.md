@@ -18,6 +18,12 @@ and this project adheres to
 
 ### Fixed
 
+- [#6464](https://github.com/firecracker-microvm/firecracker/issues/6464): Fixed
+  a hang after snapshot restore when a guest had yet to consume a vsock
+  handshake response. Firecracker now queues a reset behind the response when a
+  guest RX buffer is available at snapshot time. Queuing the reset closes the
+  corresponding host-side socket, even if the source microVM resumes.
+
 ## [1.19.0]
 
 ### Added

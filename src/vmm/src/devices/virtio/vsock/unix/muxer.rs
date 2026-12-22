@@ -143,69 +143,75 @@ impl VsockChannel for VsockMuxer {
         mem: &GuestMemoryMmap,
         pkt: &mut VsockPacketRx,
     ) -> Result<(), VsockError> {
-        // We'll look for instructions on how to build the RX packet in the RX queue. If the
-        // queue is empty, that doesn't necessarily mean we don't have any pending RX, since
-        // the queue might be out-of-sync. If that's the case, we'll attempt to sync it first,
-        // and then try to pop something out again.
-        if self.rxq.is_empty() && !self.rxq.is_synced() {
-            self.rxq = MuxerRxQ::from_conn_map(&self.conn_map);
-        }
+        loop {
+            // If the queue is empty but out of sync, there may be more pending RX than the
+            // queue accounts for. Rebuild it from the connection pool before looking for a
+            // packet to yield.
+            if self.rxq.is_empty() && !self.rxq.is_synced() {
+                self.rxq = MuxerRxQ::from_conn_map(&self.conn_map);
+            }
 
-        while let Some(rx) = self.rxq.peek() {
-            let res = match rx {
-                // We need to build an RST packet, going from `local_port` to `peer_port`.
-                MuxerRx::RstPkt {
-                    local_port,
-                    peer_port,
-                } => {
-                    pkt.hdr
-                        .set_op(uapi::VSOCK_OP_RST)
-                        .set_src_cid(uapi::VSOCK_HOST_CID)
-                        .set_dst_cid(self.cid)
-                        .set_src_port(local_port)
-                        .set_dst_port(peer_port)
-                        .set_len(0)
-                        .set_type(uapi::VSOCK_TYPE_STREAM)
-                        .set_flags(0)
-                        .set_buf_alloc(0)
-                        .set_fwd_cnt(0);
-                    self.rxq.pop().unwrap();
+            while let Some(rx) = self.rxq.peek() {
+                let res = match rx {
+                    // We need to build an RST packet, going from `local_port` to `peer_port`.
+                    MuxerRx::RstPkt {
+                        local_port,
+                        peer_port,
+                    } => {
+                        pkt.hdr
+                            .set_op(uapi::VSOCK_OP_RST)
+                            .set_src_cid(uapi::VSOCK_HOST_CID)
+                            .set_dst_cid(self.cid)
+                            .set_src_port(local_port)
+                            .set_dst_port(peer_port)
+                            .set_len(0)
+                            .set_type(uapi::VSOCK_TYPE_STREAM)
+                            .set_flags(0)
+                            .set_buf_alloc(0)
+                            .set_fwd_cnt(0);
+                        self.rxq.pop().unwrap();
+                        return Ok(());
+                    }
+
+                    // We'll defer building the packet to this connection, since it has something
+                    // to say.
+                    MuxerRx::ConnRx(key) => {
+                        let mut conn_res = Err(VsockError::NoData);
+                        let mut do_pop = true;
+                        self.apply_conn_mutation(key, |conn| {
+                            conn_res = conn.recv_pkt(mem, pkt);
+                            do_pop = !conn.has_pending_rx();
+                        });
+                        if do_pop {
+                            self.rxq.pop().unwrap();
+                        }
+                        conn_res
+                    }
+                };
+
+                if res.is_ok() {
+                    // Inspect traffic, looking for RST packets, since that means we have to
+                    // terminate and remove this connection from the active connection pool.
+                    //
+                    if pkt.hdr.op() == uapi::VSOCK_OP_RST {
+                        self.remove_connection(ConnMapKey {
+                            local_port: pkt.hdr.src_port(),
+                            peer_port: pkt.hdr.dst_port(),
+                        });
+                    }
+
+                    debug!("vsock muxer: RX pkt: {:?}", pkt.hdr);
                     return Ok(());
                 }
+            }
 
-                // We'll defer building the packet to this connection, since it has something
-                // to say.
-                MuxerRx::ConnRx(key) => {
-                    let mut conn_res = Err(VsockError::NoData);
-                    let mut do_pop = true;
-                    self.apply_conn_mutation(key, |conn| {
-                        conn_res = conn.recv_pkt(mem, pkt);
-                        do_pop = !conn.has_pending_rx();
-                    });
-                    if do_pop {
-                        self.rxq.pop().unwrap();
-                    }
-                    conn_res
-                }
-            };
-
-            if res.is_ok() {
-                // Inspect traffic, looking for RST packets, since that means we have to
-                // terminate and remove this connection from the active connection pool.
-                //
-                if pkt.hdr.op() == uapi::VSOCK_OP_RST {
-                    self.remove_connection(ConnMapKey {
-                        local_port: pkt.hdr.src_port(),
-                        peer_port: pkt.hdr.dst_port(),
-                    });
-                }
-
-                debug!("vsock muxer: RX pkt: {:?}", pkt.hdr);
-                return Ok(());
+            // The queue is now drained. If it is still out of sync, the drain may have
+            // dropped stale keys left behind by removed connections, so rebuild it before
+            // reporting that there is no data.
+            if self.rxq.is_synced() {
+                return Err(VsockError::NoData);
             }
         }
-
-        Err(VsockError::NoData)
     }
 
     /// Deliver a guest-generated packet to its destination in the vsock backend.
@@ -275,6 +281,11 @@ impl VsockChannel for VsockMuxer {
     /// Check if the muxer has any pending RX data, with which to fill a guest-provided RX
     /// buffer.
     fn has_pending_rx(&self) -> bool {
+        // Cancelled connections can leave stale keys or an out-of-sync queue.
+        // With no live connections only standalone resets can still be sent.
+        if self.conn_map.is_empty() {
+            return self.rxq.has_standalone_reset();
+        }
         !self.rxq.is_empty() || !self.rxq.is_synced()
     }
 }
@@ -315,6 +326,14 @@ impl VsockBackend for VsockMuxer {
         // Listen on the host-initiated socket, for incoming connections.
         self.add_listener(self.host_sock.as_raw_fd(), EpollListener::HostSock)
             .map_err(VsockError::VsockUdsBackend)
+    }
+
+    fn reset_connections(&mut self) {
+        let keys: Vec<ConnMapKey> = self.conn_map.keys().copied().collect();
+        for key in keys {
+            // Snapshot resets are routine, so they do not count as killed connections.
+            self.kill_connection_without_metric(key);
+        }
     }
 
     fn reset(&mut self) {
@@ -606,9 +625,12 @@ impl VsockMuxer {
     /// I.e. as soon as we can also let our peer know we're dropping the connection, by sending
     /// it an RST packet.
     fn kill_connection(&mut self, key: ConnMapKey) {
-        let mut had_rx = false;
         self.metrics.conns_killed.inc();
+        self.kill_connection_without_metric(key);
+    }
 
+    fn kill_connection_without_metric(&mut self, key: ConnMapKey) {
+        let mut had_rx = false;
         self.conn_map.entry(key).and_modify(|conn| {
             had_rx = conn.has_pending_rx();
             conn.kill();
@@ -1088,7 +1110,7 @@ mod tests {
             (stream, fd)
         }
 
-        fn local_connect(&mut self, peer_port: u32) -> (UnixStream, u32) {
+        fn start_local_connect(&mut self, peer_port: u32) -> (UnixStream, u32) {
             let (init_local_lsn_count, init_conn_lsn_count) = self.count_epoll_listeners();
 
             let mut stream = UnixStream::connect(self.muxer.host_sock_path.clone()).unwrap();
@@ -1131,6 +1153,11 @@ mod tests {
             assert_eq!(self.rx_pkt.hdr.dst_port(), peer_port);
             assert_eq!(self.rx_pkt.hdr.src_port(), local_port);
 
+            (stream, local_port)
+        }
+
+        fn local_connect(&mut self, peer_port: u32) -> (UnixStream, u32) {
+            let (mut stream, local_port) = self.start_local_connect(peer_port);
             self.init_tx_pkt(local_port, peer_port, uapi::VSOCK_OP_RESPONSE);
             self.send();
 
@@ -1386,6 +1413,45 @@ mod tests {
     }
 
     #[test]
+    fn test_reset_during_host_handshake() {
+        let mut ctx = MuxerTestContext::new("reset_host_handshake");
+        let (mut host, local_port) = ctx.start_local_connect(1025);
+        ctx.muxer.reset_connections();
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+        assert_eq!(ctx.rx_pkt.hdr.src_port(), local_port);
+        assert_eq!(ctx.rx_pkt.hdr.dst_port(), 1025);
+        assert_eq!(host.read(&mut [0]).unwrap(), 0);
+        assert!(!ctx.muxer.has_pending_rx());
+    }
+
+    #[test]
+    fn test_reset_connections_with_pending_data() {
+        let mut ctx = MuxerTestContext::new("reset_connections");
+        let (_idle, idle_port) = ctx.local_connect(1025);
+        let (mut writer, writer_port) = ctx.local_connect(1026);
+        writer.write_all(b"pending").unwrap();
+        ctx.notify_muxer();
+        assert!(ctx.muxer.has_pending_rx());
+
+        ctx.muxer.reset_connections();
+        assert_eq!(ctx.muxer.metrics.conns_killed.count(), 0);
+        let mut expected_ports = HashSet::from([idle_port, writer_port]);
+        for _ in 0..2 {
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+            assert!(expected_ports.remove(&ctx.rx_pkt.hdr.src_port()));
+        }
+        assert!(ctx.muxer.conn_map.is_empty());
+        assert!(!ctx.muxer.has_pending_rx());
+        assert!(matches!(
+            ctx.muxer
+                .recv_pkt(&ctx._vsock_test_ctx.mem, &mut ctx.rx_pkt),
+            Err(VsockError::NoData)
+        ));
+    }
+
+    #[test]
     fn test_starvation_drops_and_rearms_epoll_listener() {
         // End-to-end regression test for the guest-RX-starvation busy-spin at the muxer
         // layer. When a connection has host data pending but the guest provides no RX
@@ -1634,6 +1700,79 @@ mod tests {
         // The muxer should also drop / close the local Unix socket for this connection.
         let mut buf = vec![0u8; 16];
         assert_eq!(stream.read(buf.as_mut_slice()).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_reset_with_cancelled_request_and_standalone_reset() {
+        let mut ctx = MuxerTestContext::new("reset_cancelled");
+        let mut listener = ctx.create_local_listener(1026);
+        ctx.init_tx_pkt(1026, 1, uapi::VSOCK_OP_REQUEST);
+        ctx.send();
+        let _stream = listener.accept();
+        ctx.init_tx_pkt(1026, 1, uapi::VSOCK_OP_RST);
+        ctx.send();
+        ctx.muxer.reset_connections();
+        assert!(!ctx.muxer.has_pending_rx());
+
+        // A request to a missing listener queues a reset with no connection.
+        ctx.init_tx_pkt(1027, 2, uapi::VSOCK_OP_REQUEST);
+        ctx.send();
+        assert!(ctx.muxer.has_pending_rx());
+        ctx.recv();
+        assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+        assert_eq!(ctx.rx_pkt.hdr.dst_port(), 2);
+        assert!(!ctx.muxer.has_pending_rx());
+    }
+
+    #[test]
+    fn test_reset_connections_across_rxq_boundary() {
+        check_reset_boundary(false);
+    }
+
+    #[test]
+    fn test_reset_connections_after_stale_rxq_tail() {
+        check_reset_boundary(true);
+    }
+
+    fn check_reset_boundary(cancel_last_queued: bool) {
+        let mut ctx = MuxerTestContext::new("reset_boundary");
+        let local_port = 1026;
+        let mut listener = ctx.create_local_listener(local_port);
+        let mut streams = Vec::new();
+        // Leave every RESPONSE pending, including one beyond the muxer's queue.
+        for peer_port in 1..=defs::MUXER_RXQ_SIZE + 1 {
+            ctx.init_tx_pkt(local_port, peer_port, uapi::VSOCK_OP_REQUEST);
+            ctx.send();
+            streams.push(listener.accept());
+        }
+        assert!(!ctx.muxer.rxq.is_synced());
+        if cancel_last_queued {
+            // The guest cancels the final queued request. Its stale key must not
+            // hide the connection that did not fit in the queue.
+            ctx.init_tx_pkt(local_port, defs::MUXER_RXQ_SIZE, uapi::VSOCK_OP_RST);
+            ctx.send();
+        }
+        ctx.muxer.reset_connections();
+        assert_eq!(ctx.muxer.metrics.conns_killed.count(), 0);
+
+        // The first read past the boundary must return the remaining RST without a retry.
+        for peer_port in 1..=defs::MUXER_RXQ_SIZE + 1 {
+            if cancel_last_queued && peer_port == defs::MUXER_RXQ_SIZE {
+                continue;
+            }
+            ctx.recv();
+            assert_eq!(ctx.rx_pkt.hdr.op(), uapi::VSOCK_OP_RST);
+            assert_eq!(ctx.rx_pkt.hdr.dst_port(), peer_port);
+        }
+        assert!(ctx.muxer.conn_map.is_empty());
+        assert!(ctx.muxer.rxq.is_empty());
+        assert!(!ctx.muxer.has_pending_rx());
+        assert!(matches!(
+            ctx.muxer
+                .recv_pkt(&ctx._vsock_test_ctx.mem, &mut ctx.rx_pkt),
+            Err(VsockError::NoData)
+        ));
+        assert!(!ctx.muxer.has_pending_rx());
     }
 
     #[test]

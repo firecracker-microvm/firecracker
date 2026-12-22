@@ -119,6 +119,9 @@ pub struct VsockDeviceMetrics {
     pub conns_killed: SharedIncMetric,
     /// Number of removed connections.
     pub conns_removed: SharedIncMetric,
+    /// Number of snapshot saves that left vsock connection resets pending because the guest
+    /// RX queue ran out of buffers.
+    pub snapshot_resets_pending: SharedIncMetric,
     /// How many times the killq has been resynced.
     pub killq_resync: SharedIncMetric,
     /// How many flush fails have been seen.
@@ -182,6 +185,7 @@ pub mod tests {
         metrics.conns_added.add(5);
         metrics.conns_killed.add(2);
         metrics.conns_removed.add(3);
+        metrics.snapshot_resets_pending.add(11);
         metrics.killq_resync.add(1);
         metrics.tx_flush_fails.add(8);
         metrics.tx_write_fails.add(9);
@@ -248,11 +252,15 @@ pub mod tests {
         assert_eq!(obj.get("conns_added").and_then(|v| v.as_u64()), Some(5));
         assert_eq!(obj.get("conns_killed").and_then(|v| v.as_u64()), Some(2));
         assert_eq!(obj.get("conns_removed").and_then(|v| v.as_u64()), Some(3));
+        assert_eq!(
+            obj.get("snapshot_resets_pending").and_then(|v| v.as_u64()),
+            Some(11)
+        );
         assert_eq!(obj.get("killq_resync").and_then(|v| v.as_u64()), Some(1));
         assert_eq!(obj.get("tx_flush_fails").and_then(|v| v.as_u64()), Some(8));
         assert_eq!(obj.get("tx_write_fails").and_then(|v| v.as_u64()), Some(9));
         assert_eq!(obj.get("rx_read_fails").and_then(|v| v.as_u64()), Some(10));
 
-        assert_eq!(obj.len(), 20, "Expected exactly 20 metric fields");
+        assert_eq!(obj.len(), 21, "Expected exactly 21 metric fields");
     }
 }
