@@ -164,6 +164,10 @@ the feature can be combined with guest_memfd support in Firecracker.
   the data store is not persisted across snapshots.
 - Configuration information for metrics and logs are not saved to the snapshot.
   These need to be reconfigured on the restored microVM.
+- On x86_64, the legacy last-branch record MSRs (`MSR_IA32_LASTBRANCHFROMIP`,
+  `MSR_IA32_LASTBRANCHTOIP`, `MSR_IA32_LASTINTFROMIP`, `MSR_IA32_LASTINTTOIP`)
+  are not saved, so a guest reads 0 from them after a restore. KVM emulates them
+  as zero on Intel, and no Linux or perf code uses them on AMD.
 - On x86_64, if a vCPU has MSR_IA32_TSC_DEADLINE set to 0 when a snapshot is
   taken, Firecracker replaces it with the MSR_IA32_TSC value from the same vCPU.
   This is to guarantee that the vCPU will continue receiving TSC interrupts
