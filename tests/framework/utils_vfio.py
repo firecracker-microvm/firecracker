@@ -42,7 +42,7 @@ def vfio_nvme_find_pci_device(device, allow_unclaimed):
     NVMe PCI device of `device`, which is either its PCI SBDF or its block
     device. The block device does not exist if a previous run left the device
     on vfio-pci or without a driver. If `allow_unclaimed` is set, use the only
-    NVMe PCI device not claimed by the host driver in this case.
+    NVMe PCI device whose `driver_override` is still vfio-pci in this case.
     """
     if PCI_SBDF_REGEX.fullmatch(device):
         pci_device_path = PCI_DEVICES_PATH / device.lower()
@@ -66,15 +66,19 @@ def vfio_nvme_find_pci_device(device, allow_unclaimed):
     for pci_device_path in PCI_DEVICES_PATH.iterdir():
         if vfio_nvme_pci_class(pci_device_path) != NVME_PCI_CLASS:
             continue
+        # A previous run leaves `driver_override` set. Other NVMe devices can
+        # be without a driver too, e.g. if the host driver rejected them.
+        driver_override_path = pci_device_path / "driver_override"
+        driver_override = driver_override_path.read_text(encoding="ascii").strip()
         driver_name = vfio_nvme_driver_name(pci_device_path)
-        if driver_name is None or driver_name == "vfio-pci":
+        if driver_override == "vfio-pci" and driver_name in (None, "vfio-pci"):
             sbdfs.append(pci_device_path.name)
     # Do not guess between several devices, since a wrong guess can overwrite
     # someone's data
     if len(sbdfs) != 1:
         raise RuntimeError(
             f"Can not resolve {device} to an NVMe PCI device. "
-            f"NVMe PCI devices not claimed by the host driver: {sbdfs}"
+            f"NVMe PCI devices left for vfio-pci by a previous run: {sbdfs}"
         )
     return PCI_DEVICES_PATH / sbdfs[0]
 
