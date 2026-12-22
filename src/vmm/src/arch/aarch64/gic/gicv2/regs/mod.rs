@@ -133,4 +133,54 @@ mod tests {
         };
         assert_eq!(val & timer_ppi, timer_ppi);
     }
+
+    #[test]
+    fn test_save_restore_sgi_pending() {
+        let kvm = Kvm::new().unwrap();
+        let vm = kvm.create_vm().unwrap();
+        let _ = vm.create_vcpu(0).unwrap();
+        let _ = vm.create_vcpu(1).unwrap();
+        let gic = match create_gic(&vm, 2, Some(GICVersion::GICV2)) {
+            Ok(gic) => gic,
+            Err(GicError::CreateGIC(_)) => return,
+            _ => panic!("Failed to open setup GICv2"),
+        };
+        let fd = gic.device_fd();
+
+        let vcpu1 = 1u64 << 32;
+        let timer_ppi = 1u32 << 27;
+        let sgi15_from_vcpu0 = 1u32 << 24;
+        let attr = |attr, val: &mut u32| kvm_bindings::kvm_device_attr {
+            group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+            attr,
+            addr: val as *mut u32 as u64,
+            flags: 0,
+        };
+        let write = |offset, mut val: u32| fd.set_device_attr(&attr(offset, &mut val)).unwrap();
+        let read = |offset| {
+            let mut val = 0u32;
+            unsafe { fd.get_device_attr(&mut attr(offset, &mut val)).unwrap() };
+            val
+        };
+
+        write(vcpu1 | 0x0200, timer_ppi);
+        write(vcpu1 | 0x0F20, 1);
+        write(vcpu1 | 0x0F2C, sgi15_from_vcpu0);
+
+        let mut vm_state = save_state(fd, &[0, vcpu1]).unwrap();
+        assert_eq!(vm_state.gic_vcpu_states[1].rdist[1].chunks[0], timer_ppi);
+
+        write(vcpu1 | 0x0280, timer_ppi);
+        write(vcpu1 | 0x0F10, 0xFF);
+        write(vcpu1 | 0x0F1C, 0xFF << 24);
+        vm_state.gic_vcpu_states[1].rdist[1].chunks[0] |= 0xFFFF;
+
+        restore_state(fd, &[0, vcpu1], &vm_state).unwrap();
+
+        assert_eq!(read(vcpu1 | 0x0200) & timer_ppi, timer_ppi);
+        assert_eq!(read(vcpu1 | 0x0F20), 1);
+        assert_eq!(read(vcpu1 | 0x0F2C), sgi15_from_vcpu0);
+        assert_eq!(read(0x0F20), 0);
+        assert_eq!(read(0x0F2C), 0);
+    }
 }
