@@ -39,25 +39,25 @@ def vfio_nvme_has_iommu_group(pci_device_path):
 
 def vfio_nvme_find_pci_device(device, allow_unclaimed):
     """
-    PCI device of `device`, which is either a PCI SBDF or an NVMe block device.
-    The block device does not exist if a previous run left the device on
-    vfio-pci or without a driver. If `allow_unclaimed` is set, use the only
+    NVMe PCI device of `device`, which is either its PCI SBDF or its block
+    device. The block device does not exist if a previous run left the device
+    on vfio-pci or without a driver. If `allow_unclaimed` is set, use the only
     NVMe PCI device not claimed by the host driver in this case.
     """
     if PCI_SBDF_REGEX.fullmatch(device):
         pci_device_path = PCI_DEVICES_PATH / device.lower()
         if not pci_device_path.exists():
             raise RuntimeError(f"PCI device {device} does not exist")
-        return pci_device_path
-
-    # Resolve symlinks like /dev/sdf -> /dev/nvme1n1. The PCI function belongs
-    # to the controller (nvme1), not to the namespace (nvme1n1).
-    block_device_path = Path(device).resolve()
-    controller_name = re.sub(r"n[0-9]+$", "", block_device_path.name)
-    controller_device_path = Path("/sys/class/nvme") / controller_name / "device"
-    pci_device_path = controller_device_path.resolve()
-    pci_class_path = pci_device_path / "class"
-    if pci_class_path.exists():
+    else:
+        # Resolve symlinks like /dev/sdf -> /dev/nvme1n1. The PCI function
+        # belongs to the controller (nvme1), not to the namespace (nvme1n1).
+        block_device_path = Path(device).resolve()
+        controller_name = re.sub(r"n[0-9]+$", "", block_device_path.name)
+        controller_device_path = Path("/sys/class/nvme") / controller_name / "device"
+        pci_device_path = controller_device_path.resolve()
+    if (pci_device_path / "class").exists():
+        if vfio_nvme_pci_class(pci_device_path) != NVME_PCI_CLASS:
+            raise RuntimeError(f"{device} is not an NVMe PCI device")
         return pci_device_path
     if not allow_unclaimed:
         raise RuntimeError(f"Can not resolve {device} to an NVMe PCI device")
