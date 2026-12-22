@@ -524,12 +524,15 @@ impl Vmm {
     }
 
     /// Sends a resume command to the vCPUs.
+    ///
+    /// The first resume after a snapshot load restores the guest clocks of the snapshot before
+    /// the vCPUs run.
     pub fn resume_vm(&mut self) -> Result<(), VmmError> {
         let kvm_vm = self
             .vm
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
-        kvm_vm.write_deferred_clocks_to_kvm()?;
+        kvm_vm.restore_guest_clocks()?;
         self.device_manager.kick_virtio_devices();
         kvm_vm.resume_vcpus()?;
         self.instance_info.state = VmState::Running;
@@ -620,7 +623,8 @@ impl Vmm {
                     .map_err(MicrovmStateError::SaveVmState)?
             }
         };
-        kvm_vm.copy_deferred_clocks_to_snapshot(&mut vm_state, &mut vcpu_states);
+        // Until the first resume after a snapshot load, the guest clocks are the kept ones.
+        kvm_vm.save_kept_guest_clocks(&mut vm_state, &mut vcpu_states);
 
         Ok(MicrovmState {
             vm_info: vm_info.clone(),

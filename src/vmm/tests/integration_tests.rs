@@ -8,8 +8,10 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(target_arch = "x86_64")]
+use kvm_bindings::{KVM_CLOCK_REALTIME, kvm_clock_data};
 use userfaultfd::{Event, FeatureFlags, UffdBuilder};
 use vm_memory::GuestMemoryBackend;
 #[cfg(target_arch = "aarch64")]
@@ -511,12 +513,14 @@ fn snapshot_paused_microvm(
     (microvm_state, memory_file)
 }
 
-/// Loads a snapshot without resuming the microVM.
-fn load_paused_microvm(
+/// Loads a snapshot, as a `LoadSnapshot` request with these `resume_vm` and `clock_realtime`.
+fn load_snapshot(
     snapshot_file: &TempFile,
     memory_file: &TempFile,
     event_manager: &mut EventManager,
-) -> Arc<Mutex<Vmm>> {
+    resume_vm: bool,
+    clock_realtime: bool,
+) -> Result<Arc<Mutex<Vmm>>, VmmActionError> {
     let empty_seccomp_filters = get_empty_filters();
     let mut vm_resources = VmResources::default();
     let mut preboot_controller = PrebootApiController::new(
@@ -525,24 +529,31 @@ fn load_paused_microvm(
         &mut vm_resources,
         event_manager,
     );
-    preboot_controller
-        .handle_preboot_request(VmmAction::LoadSnapshot(LoadSnapshotParams {
-            snapshot_path: snapshot_file.as_path().to_path_buf(),
-            mem_backend: MemBackendConfig {
-                backend_path: memory_file.as_path().to_path_buf(),
-                backend_type: MemBackendType::File,
-            },
-            track_dirty_pages: false,
-            resume_vm: false,
-            network_overrides: vec![],
-            vsock_override: None,
-            drive_overrides: vec![],
-            pmem_overrides: vec![],
-            clock_realtime: false,
-            huge_pages: SnapshotLoadHugePageConfig::Snapshot,
-        }))
-        .unwrap();
-    preboot_controller.built_vmm.take().unwrap()
+    preboot_controller.handle_preboot_request(VmmAction::LoadSnapshot(LoadSnapshotParams {
+        snapshot_path: snapshot_file.as_path().to_path_buf(),
+        mem_backend: MemBackendConfig {
+            backend_path: memory_file.as_path().to_path_buf(),
+            backend_type: MemBackendType::File,
+        },
+        track_dirty_pages: false,
+        resume_vm,
+        network_overrides: vec![],
+        vsock_override: None,
+        drive_overrides: vec![],
+        pmem_overrides: vec![],
+        clock_realtime,
+        huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+    }))?;
+    Ok(preboot_controller.built_vmm.take().unwrap())
+}
+
+/// Loads a snapshot without resuming the microVM.
+fn load_paused_microvm(
+    snapshot_file: &TempFile,
+    memory_file: &TempFile,
+    event_manager: &mut EventManager,
+) -> Arc<Mutex<Vmm>> {
+    load_snapshot(snapshot_file, memory_file, event_manager, false, false).unwrap()
 }
 
 #[test]
@@ -596,86 +607,152 @@ fn saved_guest_counter(microvm_state: &MicrovmState) -> u64 {
     }
 }
 
-#[test]
-fn test_paused_load_hides_pause_from_guest() {
-    const PAUSE: Duration = Duration::from_secs(2);
-
-    let (vmm, mut event_manager) = default_vmm(Some(NOISY_KERNEL_IMAGE));
-    vmm.lock().unwrap().pause_vm().unwrap();
-    let (microvm_state, memory_file) = snapshot_paused_microvm(&vmm, &mut event_manager);
-    vmm.lock().unwrap().stop(FcExitCode::Ok);
-    let saved = saved_guest_counter(&microvm_state);
-
-    let snapshot_file = TempFile::new().unwrap();
-    Snapshot::new(&microvm_state)
-        .save(&mut snapshot_file.as_file())
-        .unwrap();
-    let mut event_manager = EventManager::new().unwrap();
-    let vmm = load_paused_microvm(&snapshot_file, &memory_file, &mut event_manager);
-    let mut vmm = vmm.lock().unwrap();
-    let guest_counter =
-        |vmm: &mut Vmm| saved_guest_counter(&vmm.save_state(&microvm_state.vm_info).unwrap());
-
-    // A snapshot taken before the first resume keeps the guest time of the loaded one.
-    thread::sleep(PAUSE);
-    assert_eq!(guest_counter(&mut vmm), saved);
-
-    // The first resume takes the guest back to that time.
-    vmm.resume_vm().unwrap();
-    vmm.pause_vm().unwrap();
-    let resumed = guest_counter(&mut vmm);
-
-    // The counter runs on while the vCPUs are paused, so a second pause gives the length of the
-    // first one in guest ticks.
-    thread::sleep(PAUSE);
-    let later = guest_counter(&mut vmm);
-    vmm.stop(FcExitCode::Ok);
-
-    let (hidden, visible) = (resumed - saved, later - resumed);
-    assert!(
-        hidden < visible / 2,
-        "guest counter ran {hidden} ticks across the paused load, {visible} across a later pause"
-    );
+/// Reads the kvmclock of a microVM from KVM, with the host real time at that moment where KVM
+/// reports it.
+#[cfg(target_arch = "x86_64")]
+fn kvmclock(vmm: &Vmm) -> kvm_clock_data {
+    vmm.vm.as_kvm().unwrap().fd().get_clock().unwrap()
 }
 
 #[test]
-#[cfg(target_arch = "x86_64")]
-fn test_short_paused_load_keeps_guest_clocks_in_step() {
-    // A pause this short is the hard one for hosts that do not expose the TSC offset: KVM takes a
-    // write to the TSC within a second of where it runs as a request to synchronize the vCPUs,
-    // while it always takes one to the kvmclock.
+fn test_first_resume_restores_guest_clocks() {
+    // How long the microVM runs for before its snapshot is taken.
+    const UPTIME: Duration = Duration::from_millis(750);
+    // How long the guest clocks stand still for, and then run for while the vCPUs are paused.
     const PAUSE: Duration = Duration::from_millis(500);
-    let kvmclock = |vmm: &Vmm| vmm.vm.as_kvm().unwrap().fd().get_clock().unwrap().clock;
+    // Both are under a second, so that the TSC of a loaded microVM is within a second of the
+    // one in the snapshot by its first resume. That is the hard case for hosts that do not
+    // expose the TSC offset: KVM takes a write to the TSC within a second of where it runs as a
+    // request to synchronize the vCPUs, while it always takes one to the kvmclock.
 
+    // Step 1: Take a snapshot.
+    //
+    // The microVM runs for longer than the ones loaded from the snapshot wait for their first
+    // resume, so that its guest counter is ahead of the one KVM starts them with and cannot be
+    // mistaken for it.
     let (vmm, mut event_manager) = default_vmm(Some(NOISY_KERNEL_IMAGE));
+    thread::sleep(UPTIME);
     vmm.lock().unwrap().pause_vm().unwrap();
+    #[cfg(target_arch = "x86_64")]
     let saved_kvmclock = kvmclock(&vmm.lock().unwrap());
-    let (microvm_state, memory_file) = snapshot_paused_microvm(&vmm, &mut event_manager);
+    let (snapshot, memory_file) = snapshot_paused_microvm(&vmm, &mut event_manager);
     vmm.lock().unwrap().stop(FcExitCode::Ok);
-    let saved_tsc = saved_guest_counter(&microvm_state);
-
+    let saved = saved_guest_counter(&snapshot);
     let snapshot_file = TempFile::new().unwrap();
-    Snapshot::new(&microvm_state)
+    Snapshot::new(&snapshot)
         .save(&mut snapshot_file.as_file())
         .unwrap();
-    let mut event_manager = EventManager::new().unwrap();
-    let vmm = load_paused_microvm(&snapshot_file, &memory_file, &mut event_manager);
-    let mut vmm = vmm.lock().unwrap();
 
-    thread::sleep(PAUSE);
-    vmm.resume_vm().unwrap();
-    vmm.pause_vm().unwrap();
-    let resumed = vmm.save_state(&microvm_state.vm_info).unwrap();
-    let kvmclock_ns = kvmclock(&vmm) - saved_kvmclock;
-    vmm.stop(FcExitCode::Ok);
+    for (resume_vm, clock_realtime) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let kind = format!("load with resume_vm: {resume_vm}, clock_realtime: {clock_realtime}");
+        let mut event_manager = EventManager::new().unwrap();
+        let mut load = || {
+            load_snapshot(
+                &snapshot_file,
+                &memory_file,
+                &mut event_manager,
+                resume_vm,
+                clock_realtime,
+            )
+        };
 
-    // Both guest clocks went back to the snapshot, so they ran equally far since.
-    let tsc_khz = u64::from(resumed.vcpu_states[0].tsc_khz.unwrap());
-    let tsc_ns = (saved_guest_counter(&resumed) - saved_tsc) * 1_000_000 / tsc_khz;
-    assert!(
-        Duration::from_nanos(tsc_ns.abs_diff(kvmclock_ns)) < PAUSE / 2,
-        "guest TSC ran {tsc_ns} ns since the snapshot, kvmclock {kvmclock_ns} ns"
-    );
+        // Step 2: Load the snapshot.
+        //
+        // `clock_realtime` cannot always be honored: aarch64 has no kvmclock, and KVM only
+        // reports the real time a snapshot needs for it since Linux 5.16. The request then
+        // fails the load, rather than the first resume.
+        #[cfg(target_arch = "x86_64")]
+        let can_be_honored = !clock_realtime || saved_kvmclock.flags & KVM_CLOCK_REALTIME != 0;
+        #[cfg(target_arch = "aarch64")]
+        let can_be_honored = !clock_realtime;
+        if !can_be_honored {
+            let error = load().expect_err(&kind).to_string();
+            assert!(error.contains("clock_realtime"), "{kind}: {error}");
+            continue;
+        }
+
+        // Time passes until the first resume: before a load that resumes the microVM, after
+        // one that leaves it paused.
+        if resume_vm {
+            thread::sleep(PAUSE);
+        }
+        let mut first_resume = Instant::now();
+        let vmm = load().expect(&kind);
+        let mut vmm = vmm.lock().unwrap();
+        let save_state = |vmm: &mut Vmm| vmm.save_state(&snapshot.vm_info).unwrap();
+        if !resume_vm {
+            thread::sleep(PAUSE);
+            // A snapshot taken before the first resume has the guest time of the loaded one.
+            let unresumed = saved_guest_counter(&save_state(&mut vmm));
+            assert_eq!(unresumed, saved, "{kind}");
+            first_resume = Instant::now();
+            vmm.resume_vm().unwrap();
+        }
+
+        // Step 3: Read the guest clocks after the first resume, and again after a later one.
+        //
+        // The first read is timed from before the first resume, and the later one from after
+        // the first: bounds on how long the guest counter ran for that hold however slow the
+        // host is.
+        vmm.pause_vm().unwrap();
+        let resumed = save_state(&mut vmm);
+        let resumed_for = first_resume.elapsed();
+        let paused = Instant::now();
+        #[cfg(target_arch = "x86_64")]
+        let resumed_kvmclock = kvmclock(&vmm);
+        thread::sleep(PAUSE);
+        vmm.resume_vm().unwrap();
+        vmm.pause_vm().unwrap();
+        let paused_for = paused.elapsed();
+        let later = saved_guest_counter(&save_state(&mut vmm));
+        vmm.stop(FcExitCode::Ok);
+
+        // The time until the first resume is hidden from the guest: that resume set the guest
+        // counter to its value in the snapshot, so the counter ran for no longer than
+        // `resumed_for` by the first read. A later pause is visible to the guest: the later
+        // resume left the counter alone, so it ran for no less than `paused_for` between the
+        // two reads.
+        let resumed_counter = saved_guest_counter(&resumed);
+        let (Some(hidden), Some(visible)) = (
+            resumed_counter.checked_sub(saved),
+            later.checked_sub(resumed_counter),
+        ) else {
+            panic!("{kind}: guest counter went from {saved} to {resumed_counter} to {later}");
+        };
+        // hidden / visible < resumed_for / paused_for, whatever the frequency of the counter.
+        // A counter that stood still between the two reads fails this as well.
+        assert!(
+            u128::from(hidden) * paused_for.as_nanos()
+                < u128::from(visible) * resumed_for.as_nanos(),
+            "{kind}: guest counter ran {hidden} ticks in the {resumed_for:?} since the first \
+             resume, {visible} ticks in the {paused_for:?} across the later pause"
+        );
+
+        // The kvmclock continues from the snapshot in step with the TSC. With `clock_realtime`,
+        // it is instead ahead of the snapshot by the real time that passed since.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let tsc_khz = u64::from(resumed.vcpu_states[0].tsc_khz.unwrap());
+            let tsc_ns = hidden * 1_000_000 / tsc_khz;
+            let Some(kvmclock_ns) = resumed_kvmclock.clock.checked_sub(saved_kvmclock.clock) else {
+                panic!(
+                    "{kind}: kvmclock went from {} to {}",
+                    saved_kvmclock.clock, resumed_kvmclock.clock
+                );
+            };
+            let expected_ns = if clock_realtime {
+                resumed_kvmclock.realtime - saved_kvmclock.realtime
+            } else {
+                tsc_ns
+            };
+            assert!(
+                Duration::from_nanos(kvmclock_ns.abs_diff(expected_ns)) < PAUSE / 2,
+                "{kind}: kvmclock ran {kvmclock_ns} ns since the snapshot, expected \
+                 {expected_ns} ns; the TSC ran {tsc_ns} ns"
+            );
+        }
+    }
 }
 
 #[test]
