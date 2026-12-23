@@ -205,21 +205,16 @@ handler):
 
 1. Invoke the receive functionality of the inner connection object, and append
    any new data to the receive buffer.
-1. If no response is currently pending, attempt to identify the end of the first
-   request in the receive buffer: read its request line, then its header lines
-   until the first empty line, as MMDS requests have no body. Framing does not
-   inspect bytes belonging to the next request. Lines must end with CRLF; a lone
-   CR or LF makes the request one that cannot be parsed (see below). So does any
-   header that could make another HTTP implementation expect a body: a
-   `Transfer-Encoding`, a `Content-Length` other than a single
-   `Content-Length: 0`, or a header name that is not an HTTP token. If no such
-   boundary can be found, and the buffer is full, reset the inner connection
-   (which also causes the endpoint itself to be subsequently removed) because
-   the guest exceeded the maximum allowed request size.
-1. If no response is pending, and we can identify a request in the receive
-   buffer, parse it, free up the associated buffer space (also update the
-   connection receive window), and build an HTTP response, which becomes the
-   current pending response.
+1. If no response is currently pending, pass the bytes in the receive buffer
+   that have not been parsed yet to `micro_http`'s `RequestParser`, which is set
+   to reject a request that declares a body. The bytes of an incomplete request
+   stay in the buffer. If the buffer is full and the request is still
+   incomplete, reset the inner connection (which also causes the endpoint itself
+   to be subsequently removed) because the guest exceeded the maximum allowed
+   request size.
+1. If the parser returns a complete request, free up the associated buffer space
+   (also update the connection receive window), and build an HTTP response,
+   which becomes the current pending response.
 1. If the request cannot be parsed, the error response becomes the pending
    response instead, and nothing else received on the connection is ever parsed:
    the bytes that follow could belong to the malformed request, such as a body
