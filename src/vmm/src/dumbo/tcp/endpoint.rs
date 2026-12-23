@@ -13,6 +13,7 @@
 
 use std::fmt::Debug;
 use std::num::{NonZeroU16, Wrapping};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use micro_http::{Body, Request, RequestError, Response, StatusCode, Version};
@@ -23,7 +24,8 @@ use crate::dumbo::pdu::bytes::NetworkBytes;
 use crate::dumbo::pdu::tcp::TcpSegment;
 use crate::dumbo::tcp::connection::{Connection, PassiveOpenError, RecvStatusFlags};
 use crate::dumbo::tcp::{MAX_WINDOW_SIZE, NextSegmentStatus, seq_after};
-use crate::logger::{IncMetric, METRICS};
+use crate::logger::IncMetric;
+use crate::mmds::metrics::MmdsMetrics;
 
 pub(crate) const EVICTION_THRESHOLD: Duration = Duration::from_secs(10);
 const CONNECTION_RTO_PERIOD: Duration = Duration::from_millis(300);
@@ -75,6 +77,7 @@ pub struct Endpoint {
     eviction_threshold: Duration,
     // Decides what happens to the bytes we receive.
     state: State,
+    mmds_metrics: Arc<MmdsMetrics>,
 }
 
 // The "contract" for the Endpoint (if it implemented a trait or something) is something along
@@ -110,6 +113,7 @@ impl Endpoint {
         eviction_threshold: Duration,
         connection_rto_period: Duration,
         connection_rto_count_max: NonZeroU16,
+        mmds_metrics: Arc<MmdsMetrics>,
     ) -> Result<Self, PassiveOpenError> {
         let clock = Clock::Real;
         let now = clock.now();
@@ -131,17 +135,20 @@ impl Endpoint {
             last_segment_received_timestamp: now,
             eviction_threshold,
             state: State::Open,
+            mmds_metrics,
         })
     }
 
     pub fn new_with_defaults<T: NetworkBytes + Debug>(
         segment: &TcpSegment<T>,
+        mmds_metrics: &Arc<MmdsMetrics>,
     ) -> Result<Self, PassiveOpenError> {
         Self::new(
             segment,
             EVICTION_THRESHOLD,
             CONNECTION_RTO_PERIOD,
             CONNECTION_RTO_COUNT_MAX,
+            Arc::clone(mmds_metrics),
         )
     }
 
@@ -169,13 +176,13 @@ impl Endpoint {
         ) {
             Ok(pair) => pair,
             Err(_) => {
-                METRICS.mmds.rx_accepted_err.inc();
+                self.mmds_metrics.rx_accepted_err.inc();
                 return;
             }
         };
 
         if !status.is_empty() {
-            METRICS.mmds.rx_accepted_unusual.inc();
+            self.mmds_metrics.rx_accepted_unusual.inc();
             if status.intersects(RecvStatusFlags::CONN_RESETTING) {
                 self.state = State::Stopped;
                 return;
@@ -304,7 +311,7 @@ impl Endpoint {
         ) {
             Ok(write_result) => write_result,
             Err(_) => {
-                METRICS.mmds.tx_errors.inc();
+                self.mmds_metrics.tx_errors.inc();
                 None
             }
         }
@@ -515,20 +522,21 @@ mod tests {
         let mut write_buf = [0u8; RCV_BUF_MAX_SIZE as usize + 100];
 
         let mut t = ConnectionTester::new();
+        let mmds_metrics = crate::mmds::metrics::register();
 
         let mut syn = t.write_syn(buf1.as_mut());
 
         // Put another flag on the SYN so it becomes invalid.
         syn.set_flags_after_ns(TcpFlags::ACK);
         assert_eq!(
-            Endpoint::new_with_defaults(&syn).unwrap_err(),
+            Endpoint::new_with_defaults(&syn, &mmds_metrics).unwrap_err(),
             PassiveOpenError::InvalidSyn
         );
 
         // Fix the SYN and create an endpoint.
         syn.set_flags_after_ns(TcpFlags::SYN);
         let remote_isn = syn.sequence_number();
-        let mut endpoint = Endpoint::new_with_defaults(&syn).unwrap();
+        let mut endpoint = Endpoint::new_with_defaults(&syn, &mmds_metrics).unwrap();
 
         // Let's complete the three-way handshake. The next segment sent by the endpoint should
         // be a SYNACK.
@@ -722,11 +730,12 @@ mod tests {
         let mut buf = [0u8; 500];
         let mut write_buf = [0u8; RCV_BUF_MAX_SIZE as usize + 100];
         let t = ConnectionTester::new();
+        let mmds_metrics = crate::mmds::metrics::register();
 
         let mut syn = t.write_syn(buf.as_mut());
         syn.set_flags_after_ns(TcpFlags::SYN);
         let remote_isn = syn.sequence_number();
-        let mut endpoint = Endpoint::new_with_defaults(&syn).unwrap();
+        let mut endpoint = Endpoint::new_with_defaults(&syn, &mmds_metrics).unwrap();
         let endpoint_isn = endpoint
             .write_next_segment(write_buf.as_mut(), t.mss_reserved)
             .unwrap()
@@ -766,13 +775,13 @@ mod tests {
         assert!(endpoint.connection.dup_ack_pending());
 
         // The response goes out again, from its first byte.
-        let tx_errors = METRICS.mmds.tx_errors.count();
+        let tx_errors = mmds_metrics.tx_errors.count();
         let s = endpoint
             .write_next_segment(write_buf.as_mut(), t.mss_reserved)
             .unwrap();
         assert_eq!(s.inner().sequence_number(), sent_seq);
         assert_eq!(s.inner().payload(), sent.as_slice());
-        assert_eq!(METRICS.mmds.tx_errors.count(), tx_errors);
+        assert_eq!(mmds_metrics.tx_errors.count(), tx_errors);
         assert!(!endpoint.connection.dup_ack_pending());
 
         // Once the guest ACKs it, the response is done and there is nothing left to send.
@@ -889,12 +898,13 @@ mod tests {
         let mut client_buf = [0u8; RCV_BUF_MAX_SIZE as usize + 100];
         let mut endpoint_buf = [0u8; RCV_BUF_MAX_SIZE as usize + 100];
         let t = ConnectionTester::new();
+        let mmds_metrics = crate::mmds::metrics::register();
         let mut out = Exchange::default();
 
         let mut syn = t.write_syn(client_buf.as_mut());
         syn.set_flags_after_ns(TcpFlags::SYN);
         let mut client_seq = syn.sequence_number().wrapping_add(1);
-        let mut endpoint = Endpoint::new_with_defaults(&syn).unwrap();
+        let mut endpoint = Endpoint::new_with_defaults(&syn, &mmds_metrics).unwrap();
         let mut endpoint_seq = endpoint
             .write_next_segment(endpoint_buf.as_mut(), t.mss_reserved)
             .unwrap()
