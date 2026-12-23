@@ -302,7 +302,7 @@ def test_config_start_with_limit(uvm, vm_config_file):
 
     response = "HTTP/1.1 400 \r\n"
     response += "Server: Firecracker API\r\n"
-    response += "Connection: keep-alive\r\n"
+    response += "Connection: close\r\n"
     response += "Content-Type: application/json\r\n"
     response += "Content-Length: 145\r\n\r\n"
     response += '{ "error": "Request payload with size 260 is larger than '
@@ -338,7 +338,7 @@ def test_config_with_default_limit(uvm, vm_config_file):
 
     response_err = "HTTP/1.1 400 \r\n"
     response_err += "Server: Firecracker API\r\n"
-    response_err += "Connection: keep-alive\r\n"
+    response_err += "Connection: close\r\n"
     response_err += "Content-Type: application/json\r\n"
     response_err += "Content-Length: 149\r\n\r\n"
     response_err += '{ "error": "Request payload with size 51201 is larger '

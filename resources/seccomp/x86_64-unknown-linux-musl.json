@@ -1256,6 +1256,19 @@
                 "syscall": "close"
             },
             {
+                "syscall": "shutdown",
+                "comment": "Used by micro-http to close a connection after a request that it could not parse",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1,
+                        "comment": "libc::SHUT_WR"
+                    }
+                ]
+            },
+            {
                 "syscall": "brk",
                 "comment": "Called for expanding the heap"
             },

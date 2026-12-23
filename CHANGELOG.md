@@ -20,6 +20,11 @@ and this project adheres to
   of guests that have the bit now save their nested virtualization state. We
   recommend against enabling nested virtualization for guests; see
   [Nested virtualization](docs/prod-host-setup.md#nested-virtualization).
+- [#6622](https://github.com/firecracker-microvm/firecracker/pull/6622): The API
+  server and MMDS now parse HTTP requests more strictly. For example, the API
+  server rejects `Transfer-Encoding` and repeated `Content-Length` headers. It
+  also closes the connection after a request that it cannot parse. Custom
+  seccomp filters must allow `shutdown` in the `api` thread category.
 
 ### Deprecated
 
