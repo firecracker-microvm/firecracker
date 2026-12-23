@@ -624,6 +624,37 @@ mod tests {
         );
     }
 
+    /// Linux's `virtio_dev_probe()` writes the driver features, lets the driver's `validate()`
+    /// clear some, and writes them again before `FEATURES_OK`. The second write must leave the
+    /// cleared features un-acked.
+    #[test]
+    fn test_driver_features_written_again() {
+        let mut config = default_pci_common_config();
+        let device = default_device();
+        device.lock().unwrap().set_avail_features((1 << 32) | 0b11);
+        config.set_device_status(ACKNOWLEDGE, &*device, false);
+        config.set_device_status(ACKNOWLEDGE | DRIVER, &*device, false);
+
+        // Linux's vp_modern_set_extended_features() writes every 32-bit page in order.
+        let finalize_features = |config: &mut VirtioPciCommonConfig, features: u64| {
+            let pages = [features as u32, (features >> 32) as u32, 0, 0];
+            for (page, value) in (0u32..).zip(pages) {
+                config.write(
+                    DRIVER_FEATURE_SELECT,
+                    page.as_slice(),
+                    device.clone(),
+                    false,
+                );
+                config.write(DRIVER_FEATURE, value.as_slice(), device.clone(), false);
+            }
+        };
+
+        finalize_features(&mut config, (1 << 32) | 0b11);
+        finalize_features(&mut config, (1 << 32) | 0b01);
+
+        assert_eq!(device.lock().unwrap().acked_features(), (1 << 32) | 0b01);
+    }
+
     #[test]
     fn test_num_queues() {
         let mut config = default_pci_common_config();
