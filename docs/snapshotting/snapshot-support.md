@@ -291,7 +291,14 @@ Details about the required and optional fields can be found in the
 >
 > If the files indicated by `snapshot_path` and `mem_file_path` don't exist at
 > the specified paths, then they will be created right before generating the
-> snapshot. If they exist, the files will be truncated and overwritten.
+> snapshot. If they exist, the file at `snapshot_path` is truncated and
+> overwritten. The file at `mem_file_path` is truncated only if its size differs
+> from the size of the guest memory, hotpluggable memory included. Otherwise it
+> is written in place, and the parts of it that the snapshot does not write keep
+> their previous content. A full snapshot writes all guest memory except
+> [hotpluggable memory](../memory-hotplug.md#snapshots) that is unplugged. A
+> microVM restored from the file can read that previous content once it plugs
+> the memory. Use a new or empty file if the previous content must not remain.
 
 **Prerequisites**: The microVM is `Paused`.
 

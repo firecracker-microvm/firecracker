@@ -328,6 +328,12 @@ Full and diff snapshots will include the unplugged areas as sparse "holes" in
 the memory snapshot file. Sparse file support is recommended to efficiently
 handle the memory snapshot files.
 
+This is the case when Firecracker creates the memory file, or truncates it
+because its size does not match. An existing memory file of matching size is
+written in place, so the unplugged areas that a snapshot skips keep whatever
+that file already held. See
+[Creating full snapshots](snapshotting/snapshot-support.md#creating-full-snapshots).
+
 ### Userfaultfd
 
 The userfaultfd (uffd) handler[^uffd] will need to handle the entire
