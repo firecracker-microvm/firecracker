@@ -100,9 +100,13 @@ def build_suite(label, tests, devtool_opts=None, enclave=False, **kwargs):
 
 
 if run_all_tests(changed_files):
+    # `--huge-pages` sizes the hugetlbfs pool the Rust tests of hugetlbfs memory
+    # need. Without one they skip themselves.
     pipeline.build_group(
         "build",
-        pipeline.devtool_test(pytest_opts="integration_tests/build/"),
+        pipeline.devtool_test(
+            devtool_opts="--huge-pages", pytest_opts="integration_tests/build/"
+        ),
         depends_on_build=False,
     )
 

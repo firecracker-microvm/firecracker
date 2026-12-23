@@ -43,6 +43,10 @@
                 "syscall": "mincore"
             },
             {
+                "syscall": "sysinfo",
+                "comment": "Used to check for swap before a diff snapshot goes by which pages are resident"
+            },
+            {
                 "syscall": "writev",
                 "comment": "Used by the VirtIO net device to write to tap"
             },
@@ -111,7 +115,7 @@
             },
             {
                 "syscall": "lseek",
-                "comment": "Used to get the size of an updated drive and to skip clean pages when writing snapshot memory files"
+                "comment": "Used to get the size of an updated drive, to skip clean pages when writing snapshot memory files, and to skip the holes of a memfd before a diff snapshot"
             },
             {
                 "syscall": "preadv",

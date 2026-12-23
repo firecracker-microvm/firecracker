@@ -109,7 +109,8 @@ as memory shared with vhost-user block devices, uses `madvise(MADV_REMOVE)` to
 release the backing pages. Private snapshot-file mappings are replaced with
 anonymous mappings so later accesses cannot read the old snapshot contents.
 Discarded ranges read as zero on subsequent access until the guest writes to
-them again.
+them again. The next [diff snapshot](snapshotting/snapshot-support.md) stores
+them as zeros, and is larger by their size.
 
 > [!WARNING]
 >

@@ -201,6 +201,10 @@ bytes.
   back (balloon, free page reporting, virtio-mem unplug).
 - Firecracker keeps its own descriptor, so guest memory stays valid if the
   backend exits.
+- That descriptor and the backend's share one file position, and Firecracker
+  moves it with `lseek(2)` when it takes a diff snapshot. Read and write the
+  memfd at explicit offsets (`pread(2)`, `pwrite(2)`) or through a mapping, and
+  do not rely on the position.
 
 ### After a boot
 
