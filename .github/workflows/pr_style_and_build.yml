@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: "Checkout pull request head"
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -35,7 +35,7 @@ jobs:
 
       - name: "Restore cached dev container"
         id: restore
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/fcuvm.tar.zst
           key: ${{ steps.image.outputs.key }}

@@ -34,7 +34,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: "Checkout repository"
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
 
@@ -49,7 +49,7 @@ jobs:
       # accessed and is not evicted after a quiet week.
       - name: "Restore cached image"
         id: restore
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/fcuvm.tar.zst
           key: ${{ steps.image.outputs.key }}
@@ -80,7 +80,7 @@ jobs:
 
       - name: "Cache image"
         if: steps.restore.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@v6.1.0
         with:
           path: ${{ runner.temp }}/fcuvm.tar.zst
           key: ${{ steps.image.outputs.key }}
