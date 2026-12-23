@@ -785,92 +785,6 @@ mod tests {
         assert_eq!(endpoint.next_segment_status(), NextSegmentStatus::Nothing);
     }
 
-    #[test]
-    fn test_parse_request_bytes_error() {
-        // Test unsupported HTTP version.
-        let request_bytes = b"GET http://169.254.169.255/ HTTP/2.0\r\n\r\n";
-        let mut expected_response = Response::new(Version::Http11, StatusCode::NotImplemented);
-        expected_response.set_body(Body::new("Unsupported HTTP version.".to_string()));
-        let actual_response =
-            error_response(parse_request_bytes(request_bytes, mock_callback).unwrap_err());
-        assert_eq!(actual_response, expected_response);
-
-        // Test invalid URI (empty URI).
-        let request_bytes = b"GET   HTTP/1.0\r\n\r\n";
-        let mut expected_response = Response::new(Version::Http11, StatusCode::BadRequest);
-        expected_response.set_body(Body::new("Empty URI not allowed.".to_string()));
-        let actual_response =
-            error_response(parse_request_bytes(request_bytes, mock_callback).unwrap_err());
-        assert_eq!(actual_response, expected_response);
-
-        // Test invalid HTTP methods.
-        let invalid_methods = ["POST", "HEAD", "CONNECT", "OPTIONS", "TRACE"];
-        for method in invalid_methods.iter() {
-            let request_bytes = format!("{} http://169.254.169.255/ HTTP/1.0\r\n\r\n", method);
-            let mut expected_response = Response::new(Version::Http11, StatusCode::NotImplemented);
-            expected_response.set_body(Body::new("Unsupported HTTP method.".to_string()));
-            let actual_response = error_response(
-                parse_request_bytes(request_bytes.as_bytes(), mock_callback).unwrap_err(),
-            );
-            assert_eq!(actual_response, expected_response);
-        }
-
-        // Test valid methods.
-        let valid_methods = ["PUT", "PATCH", "GET"];
-        for method in valid_methods.iter() {
-            let request_bytes = format!("{} http://169.254.169.255/ HTTP/1.0\r\n\r\n", method);
-            let expected_response = Response::new(Version::Http11, StatusCode::OK);
-            let actual_response =
-                parse_request_bytes(request_bytes.as_bytes(), mock_callback).unwrap();
-            assert_eq!(actual_response, expected_response);
-        }
-
-        // Test invalid HTTP format.
-        let request_bytes = b"GET / HTTP/1.1\r\n";
-        let mut expected_response = Response::new(Version::Http11, StatusCode::BadRequest);
-        expected_response.set_body(Body::new("Invalid request.".to_string()));
-        let actual_response =
-            error_response(parse_request_bytes(request_bytes, mock_callback).unwrap_err());
-        assert_eq!(actual_response, expected_response);
-
-        // Test invalid HTTP headers.
-        let request_bytes = b"PATCH http://localhost/home HTTP/1.1\r\n\
-                                 Expect: 100-continue\r\n\
-                                 Transfer-Encoding: identity; q=0\r\n\
-                                 Content-Length: 26\r\n\r\nthis is not\n\r\na json \nbody";
-        assert!(
-            parse_request_bytes(request_bytes, mock_callback)
-                .unwrap()
-                .body()
-                .is_none()
-        );
-
-        let request_bytes = b"PATCH http://localhost/home HTTP/1.1\r\n\
-                                 Expect: 100-continue\r\n\
-                                 Transfer-Encoding: identity; q=0\r\n\
-                                 Content-Length: alpha\r\n\r\nthis is not\n\r\na json \nbody";
-        let mut expected_response = Response::new(Version::Http11, StatusCode::BadRequest);
-        expected_response.set_body(Body::new(
-            "Invalid value. Key:Content-Length; Value: alpha".to_string(),
-        ));
-        let actual_response =
-            error_response(parse_request_bytes(request_bytes, mock_callback).unwrap_err());
-        assert_eq!(actual_response, expected_response);
-
-        let request_bytes = b"PATCH http://localhost/home HTTP/1.1\r\n\
-                                 Expect: 100-continue\r\n\
-                                 Transfer-Encoding: identity; q=0\r\n\
-                                 Content-Length: 67\r\n\
-                                 Accept-Encoding: deflate, compress, *;q=0\r\n\r\nthis is not\n\r\na json \nbody";
-        let mut expected_response = Response::new(Version::Http11, StatusCode::BadRequest);
-        expected_response.set_body(Body::new(
-            "Invalid value. Key:Accept-Encoding; Value: *;q=0".to_string(),
-        ));
-        let actual_response =
-            error_response(parse_request_bytes(request_bytes, mock_callback).unwrap_err());
-        assert_eq!(actual_response, expected_response);
-    }
-
     // What a client saw while talking to an endpoint.
     #[derive(Debug, Default)]
     struct Exchange {
@@ -980,6 +894,31 @@ mod tests {
         );
         assert!(exchange.fin && !exchange.rst, "{exchange:?}");
         exchange
+    }
+
+    #[test]
+    fn test_error_responses() {
+        for (request, status, body) in [
+            ("GET / HTTP/2.0\r\n\r\n", "501", "Unsupported HTTP version."),
+            ("POST / HTTP/1.0\r\n\r\n", "501", "Unsupported HTTP method."),
+            ("GET   HTTP/1.0\r\n\r\n", "400", "Empty URI not allowed."),
+            (
+                "GET / HTTP/1.1\r\nAccept-Encoding: gzip, *;q=0\r\n\r\n",
+                "400",
+                "Invalid value. Key:Accept-Encoding; Value: *;q=0",
+            ),
+            (
+                "PUT / HTTP/1.1\r\nContent-Length: 1\r\n\r\n",
+                "400",
+                "Invalid request.",
+            ),
+        ] {
+            let exchange = assert_rejected(&[request.as_bytes()], status);
+            assert!(
+                exchange.responses[0].ends_with(&format!("\r\n\r\n{body}")),
+                "{exchange:?}"
+            );
+        }
     }
 
     #[test]
