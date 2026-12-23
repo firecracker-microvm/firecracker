@@ -15,7 +15,7 @@ use linux_loader::cmdline::Cmdline as LoaderKernelCmdline;
 use userfaultfd::Uffd;
 use utils::time::TimestampUs;
 use vm_allocator::AllocPolicy;
-use vm_memory::{GuestAddress, GuestMemoryBackend};
+use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
 
 #[cfg(target_arch = "aarch64")]
 use crate::Vcpu;
@@ -46,7 +46,7 @@ use crate::logger::debug;
 use crate::logger::warn;
 use crate::mem_backend::Handshake;
 use crate::persist::{MicrovmState, MicrovmStateError};
-use crate::resources::{ResourcesError, VmResources};
+use crate::resources::{GuestMemoryAllocation, ResourcesError, VmResources};
 use crate::seccomp::BpfThreadMap;
 use crate::snapshot::Persist;
 use crate::utils::{u32_mib_to_bytes, u64_to_usize};
@@ -57,10 +57,10 @@ use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
+use crate::vmm_config::pci_mmio::PciMmio64Error;
 use crate::vmm_config::snapshot::MemBackendType;
 use crate::vstate::kvm::{Kvm, KvmError};
 use crate::vstate::memory::GuestRegionMmap;
-#[cfg(target_arch = "aarch64")]
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::VcpuError;
 use crate::vstate::vm::{KvmVm, MAX_SUPPORTED_KVM_VCPUS, Vm, VmError};
@@ -169,6 +169,22 @@ fn kvm_vcpu_count(machine_config: &MachineConfig) -> Result<u8, StartMicrovmErro
         .expect("vcpu_count validated <= MAX_SUPPORTED_KVM_VCPUS"))
 }
 
+fn host_guest_physical_address_bits(kvm: &Kvm) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    return kvm
+        .supported_cpuid
+        .as_slice()
+        .iter()
+        .find(|entry| entry.function == 0x8000_0008 && entry.index == 0)
+        .map_or(0, |entry| entry.eax & 0xff);
+    // kvm-ioctls uses the host IPA width, falling back to 40 bits.
+    #[cfg(target_arch = "aarch64")]
+    match kvm.fd.get_host_ipa_limit() {
+        0 => 40,
+        bits => u32::try_from(bits).unwrap_or(0),
+    }
+}
+
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
 ///
 /// The built microVM and all the created vCPUs start off in the paused state.
@@ -193,9 +209,25 @@ pub fn build_microvm_for_boot(
         .as_ref()
         .ok_or(StartMicrovmError::MissingKernelConfig)?;
 
-    let (guest_memory, mut memfd_backing) = vm_resources
-        .allocate_guest_memory()
-        .map_err(StartMicrovmError::GuestMemory)?;
+    let cpu_template = vm_resources
+        .machine_config
+        .cpu_template
+        .get_cpu_template()?;
+    let kvm = Kvm::new(cpu_template.kvm_capabilities.clone())?;
+    if let Some(config) = vm_resources.machine_config.pci_mmio64 {
+        if !vm_resources.pci_enabled {
+            return Err(StartMicrovmError::SetVmResources(
+                MachineConfigError::PciMmio64RequiresPci,
+            ));
+        }
+        config
+            .validate_memory_layout(
+                host_guest_physical_address_bits(&kvm),
+                vm_resources.machine_config.mem_size_mib,
+            )
+            .map_err(MachineConfigError::from)
+            .map_err(StartMicrovmError::SetVmResources)?;
+    }
 
     // Clone the command-line so that a failed boot doesn't pollute the original.
     // If the user didn't provide boot_args, use the KVM-specific default.
@@ -205,36 +237,45 @@ pub fn build_microvm_for_boot(
         None => build_cmdline(DEFAULT_KERNEL_CMDLINE)?,
     };
 
-    let cpu_template = vm_resources
-        .machine_config
-        .cpu_template
-        .get_cpu_template()?;
-
-    let kvm = Kvm::new(cpu_template.kvm_capabilities.clone())?;
     // Set up KVM VM and register memory regions.
     // Build custom CPU config if a custom template is provided.
     let mut vm = KvmVm::new(kvm)?;
-    vm.register_dram_memory_regions(guest_memory)?;
+    if let Some(config) = vm_resources.machine_config.pci_mmio64 {
+        *vm.resource_allocator() =
+            ResourceAllocator::with_mmio64_range(config.base(), config.size())?;
+    }
 
-    // Allocate memory as soon as possible to make hotpluggable memory available to all consumers,
-    // before they clone the GuestMemoryMmap object
-    let virtio_mem_addr = if let Some(memory_hotplug) = &vm_resources.memory_hotplug {
-        let addr = allocate_virtio_mem_address(&vm, memory_hotplug.total_size_mib)?;
-        let hotplug_memory_region = vm_resources
-            .allocate_memory_region(
+    // Reserve virtio-mem before mapping DRAM so shared memory follows guest address order.
+    let hotplug = vm_resources
+        .memory_hotplug
+        .as_ref()
+        .map(|config| {
+            let addr = allocate_virtio_mem_address(&vm, config.total_size_mib)?;
+            Ok::<_, StartMicrovmError>((
                 addr,
-                u64_to_usize(u32_mib_to_bytes(memory_hotplug.total_size_mib)),
-                memfd_backing.as_mut(),
-            )
-            .map_err(StartMicrovmError::GuestMemory)?;
+                u64_to_usize(u32_mib_to_bytes(config.total_size_mib)),
+            ))
+        })
+        .transpose()?;
+    let GuestMemoryAllocation {
+        dram,
+        hotplug: hotplug_region,
+        backing: memfd_backing,
+    } = vm_resources
+        .allocate_guest_memory(hotplug)
+        .map_err(StartMicrovmError::GuestMemory)?;
+    vm.register_dram_memory_regions(dram)?;
+
+    // Register hotpluggable memory before consumers clone GuestMemoryMmap.
+    if let (Some(memory_hotplug), Some(hotplug_region)) =
+        (&vm_resources.memory_hotplug, hotplug_region)
+    {
         vm.register_hotpluggable_memory_region(
-            hotplug_memory_region,
+            hotplug_region,
             u64_to_usize(u32_mib_to_bytes(memory_hotplug.slot_size_mib)),
         )?;
-        Some(addr)
-    } else {
-        None
-    };
+    }
+    let virtio_mem_addr = hotplug.map(|(addr, _)| addr);
 
     let kvm_vm = Arc::new(vm);
     let vm = Vm::Kvm(kvm_vm.clone());
@@ -372,7 +413,7 @@ pub fn build_microvm_for_boot(
         &mut device_manager,
         vcpus.as_mut(),
         vcpu_count,
-        vm_resources.machine_config.smt,
+        &vm_resources.machine_config,
         &cpu_template,
         entry_point,
         &initrd,
@@ -587,6 +628,20 @@ pub fn build_microvm_from_snapshot(
 
     let kvm = Kvm::new(microvm_state.kvm_state.kvm_cap_modifiers.clone())
         .map_err(StartMicrovmError::Kvm)?;
+    if let Some(config) = vm_resources.machine_config.pci_mmio64 {
+        let bits = host_guest_physical_address_bits(&kvm);
+        config
+            .validate_address_width(bits)
+            .map_err(MachineConfigError::from)?;
+        // Snapshots carry their own RAM layout, including snapshots made before the pool
+        // was skipped at boot.
+        if guest_memory
+            .iter()
+            .any(|region| region.last_addr().0 >= 1u64 << bits)
+        {
+            return Err(MachineConfigError::from(PciMmio64Error::AddressWidth).into());
+        }
+    }
     // Set up KVM VM and register memory regions.
     // Build custom CPU config if a custom template is provided.
     let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
