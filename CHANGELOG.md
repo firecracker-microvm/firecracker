@@ -108,9 +108,21 @@ and this project adheres to
 - [#6568](https://github.com/firecracker-microvm/firecracker/pull/6568): Added
   an optional `disable_host_get` field to `/mmds/config` which disables
   `GET /mmds`.
+- [#5687](https://github.com/firecracker-microvm/firecracker/issues/5687): Added
+  developer preview support for a generic vhost-user frontend device. This
+  allows attaching any virtio device type (e.g. virtio-fs, virtio-scsi) via the
+  vhost-user protocol without requiring a dedicated Firecracker frontend for
+  each device type, configured via the `PUT /vhost-user-devices/{id}` API
+  endpoint. Config space is owned by the backend, which has to support the
+  CONFIG protocol feature unless `config_space_size` is 0. Snapshotting is not
+  supported.
 
 ### Changed
 
+- [#6146](https://github.com/firecracker-microvm/firecracker/pull/6146): A
+  vhost-user block device now fails to attach when the backend doesn't support
+  the CONFIG protocol feature, where before it was attached with an empty config
+  space that the guest read as a zero-capacity disk.
 - [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228): Device
   hotplug now requires `pcie_hotplug_ports` to be set in the machine
   configuration, and only devices behind a PCIe root port can be hot-unplugged.
