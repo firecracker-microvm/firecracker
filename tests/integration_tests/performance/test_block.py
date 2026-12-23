@@ -3,17 +3,21 @@
 """Performance benchmark for block device emulation."""
 
 import concurrent
+import json
 import os
 
 import pytest
 
 import framework.utils_fio as fio
 import host_tools.drive as drive_tools
-from framework.artifacts import ACPI_GUEST_KERNELS, pin_guest_kernel
+from framework.artifacts import (
+    ACPI_GUEST_KERNELS,
+    GUEST_KERNEL_DEFAULT,
+    pin_guest_kernel,
+    pin_pci,
+)
 from framework.utils import check_output, track_cpu_utilization
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
-
-pytestmark = pin_guest_kernel(ACPI_GUEST_KERNELS)
 
 # size of the block device used in the test, in MB
 BLOCK_DEVICE_SIZE_MB = 2048
@@ -67,12 +71,14 @@ def run_fio(
     test_output_dir,
     fio_engine: fio.Engine,
     readonly: bool = False,
+    size_mb: int = BLOCK_DEVICE_SIZE_MB,
+    split_file: bool = False,
 ):
     """Run a fio test in the specified mode with block size bs."""
     warmup_sec = warmup_sec_for(mode)
     cmd = fio.build_cmd(
         "/dev/vdb",
-        BLOCK_DEVICE_SIZE_MB,
+        size_mb,
         block_size,
         mode,
         microvm.vcpus_count,
@@ -80,6 +86,7 @@ def run_fio(
         RUNTIME_SEC,
         warmup_sec,
         readonly=readonly,
+        split_file=split_file,
     )
 
     prepare_microvm_for_test(microvm)
@@ -124,6 +131,7 @@ def emit_fio_metrics(logs_dir, metrics):
 
 
 @pytest.mark.nonci
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
 @pytest.mark.parametrize(
     "vcpu_count",
     [1, 2],
@@ -191,6 +199,7 @@ def test_block_performance(
 
 
 @pytest.mark.nonci
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
 @pytest.mark.parametrize("vcpus", [1, 2], ids=["1vcpu", "2vcpu"])
 @pytest.mark.parametrize("fio_block_size", [4096], ids=["bs4096"])
 @pytest.mark.parametrize("fio_engine", [fio.Engine.LIBAIO, fio.Engine.PSYNC])
@@ -249,6 +258,7 @@ def test_block_vmdk_performance(
 
 
 @pytest.mark.nonci
+@pin_guest_kernel(ACPI_GUEST_KERNELS)
 @pin_vm_backend(VM_BACKEND_KVM)
 @pytest.mark.parametrize("vcpus", [1, 2], ids=["1vcpu", "2vcpu"])
 @pytest.mark.parametrize("fio_mode", [fio.Mode.RANDREAD])
@@ -290,6 +300,97 @@ def test_block_vhost_user_performance(
     vm.disks_vhost_user["scratch"].pin(next_cpu)
 
     cpu_util = run_fio(vm, fio_mode, fio_block_size, results_dir, fio.Engine.LIBAIO)
+
+    emit_fio_metrics(results_dir, metrics)
+
+    for thread_name, values in cpu_util.items():
+        for value in values:
+            metrics.put_metric(f"cpu_utilization_{thread_name}", value, "Percent")
+
+
+# Share of the guest reads which must reach the host block device. The host
+# cache is dropped before the run and the jobs share no blocks, so the two
+# counts should agree: they were within 0.1% of each other in our runs
+MIN_DEVICE_READS = 0.99
+
+
+@pytest.mark.nonci
+# The host device sets the pace, so one guest kernel and one transport do
+@pin_guest_kernel(GUEST_KERNEL_DEFAULT)
+@pin_pci(True)
+@pytest.mark.parametrize("vcpu_count", [2], ids=["2vcpu"], indirect=True)
+@pytest.mark.parametrize("fio_block_size", [4096], ids=["bs4096"])
+@pytest.mark.parametrize("fio_engine", [fio.Engine.LIBAIO, fio.Engine.PSYNC])
+@pytest.mark.parametrize("threaded", [False, True], ids=["inline", "threaded"])
+def test_block_device_read_performance(
+    uvm,
+    vcpu_count,
+    io_engine,
+    fio_block_size,
+    fio_engine,
+    threaded,
+    host_block_device,
+    metrics,
+    results_dir,
+):
+    """
+    Execute random read benchmarking scenarios on a host block device.
+
+    A file in the host page cache answers within microseconds, however many
+    requests Firecracker keeps in flight. A device that takes hundreds of
+    microseconds per read is only as fast as that number allows.
+    """
+    num_queues = vcpu_count if threaded else None
+    vm = uvm
+    vm.spawn(log_level="Info", emit_metrics=True)
+    vm.basic_config(vcpu_count=vcpu_count, mem_size_mib=GUEST_MEM_MIB)
+    vm.add_net_iface()
+    # Read-only, so that the test leaves the contents of the device alone
+    vm.add_drive(
+        "scratch",
+        host_block_device.path,
+        is_read_only=True,
+        io_engine=io_engine,
+        num_queues=num_queues,
+    )
+    vm.start()
+
+    metrics.set_dimensions(
+        {
+            "performance_test": "test_block_device_read_performance",
+            "io_engine": io_engine,
+            "num_queues": str(num_queues) if threaded else "inline",
+            "fio_mode": fio.Mode.RANDREAD.value,
+            "fio_block_size": str(fio_block_size),
+            "fio_engine": fio_engine.value,
+            **vm.dimensions,
+        }
+    )
+
+    next_cpu = vm.pin_threads(0)
+    if threaded:
+        assert vm.pin_block_workers("scratch", next_cpu) == next_cpu + num_queues
+
+    reads_before = host_block_device.reads_completed()
+    cpu_util = run_fio(
+        vm,
+        fio.Mode.RANDREAD,
+        fio_block_size,
+        results_dir,
+        fio_engine,
+        readonly=True,
+        size_mb=host_block_device.size_mib(),
+        # A block which another job already read comes from the host page cache
+        split_file=True,
+    )
+    device_reads = host_block_device.reads_completed() - reads_before
+
+    # A read which the host page cache answers does not measure the device
+    fio_json = json.loads((results_dir / "fio.json").read_text(encoding="utf-8"))
+    fio_reads = sum(job["read"]["total_ios"] for job in fio_json["jobs"])
+    assert (
+        device_reads > MIN_DEVICE_READS * fio_reads
+    ), f"The device served {device_reads} of {fio_reads} reads"
 
     emit_fio_metrics(results_dir, metrics)
 

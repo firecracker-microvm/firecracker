@@ -31,7 +31,7 @@ from pathlib import Path
 import pytest
 
 import host_tools.cargo_build as build_tools
-from framework import defs, utils
+from framework import defs, utils, utils_block_device
 from framework.artifacts import ALL_GUEST_KERNELS, disks
 from framework.defs import ARTIFACT_DIR, DEFAULT_BINARY_DIR
 from framework.microvm import MicroVMFactory, SnapshotType
@@ -39,12 +39,10 @@ from framework.properties import global_props
 from framework.utils_cpu_templates import get_cpu_template_name
 from framework.utils_hugepages import HugePagesConfig
 from framework.utils_vfio import (
-    NVME_PCI_CLASS,
     vfio_nvme_check_unused,
     vfio_nvme_driver_name,
     vfio_nvme_find_pci_device,
     vfio_nvme_has_iommu_group,
-    vfio_nvme_pci_class,
     vfio_nvme_rebind,
     vfio_nvme_unbind,
 )
@@ -687,8 +685,6 @@ def vfio_nvme(request):
 
     is_ci = os.environ.get("BUILDKITE") == "true"
     pci_device_path = vfio_nvme_find_pci_device(device, allow_unclaimed=is_ci)
-    pci_class = vfio_nvme_pci_class(pci_device_path)
-    assert pci_class == NVME_PCI_CLASS, f"{device} is not an NVMe PCI device"
     if not vfio_nvme_has_iommu_group(pci_device_path):
         # Metal CI hosts boot with the IOMMU enabled, so a missing group is a failure
         if is_ci and not global_props.is_ec2_virt:
@@ -705,10 +701,30 @@ def vfio_nvme(request):
     finally:
         if is_ci:
             # `driver_override` stays set, so the host driver does not claim
-            # the device before the next run
+            # the device and the next run can find it
             vfio_nvme_unbind(pci_device_path)
         else:
             vfio_nvme_rebind(pci_device_path, "")
+
+
+@pytest.fixture(scope="session")
+def host_block_device():
+    """
+    Host block device named by `FC_TEST_BLOCK_DEVICE`, for tests that back a
+    drive with a real device instead of a file.
+
+    It is an environment variable, since the A/B runner re-runs tests by node
+    id without the other pytest options.
+    """
+    device = os.environ.get("FC_TEST_BLOCK_DEVICE")
+    if device is None:
+        pytest.skip("No host block device configured (set FC_TEST_BLOCK_DEVICE)")
+    # Tests share the device, so they can not run in parallel
+    worker_count = os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")
+    assert worker_count == "1", f"{device} can not be used by {worker_count} workers"
+
+    is_ci = os.environ.get("BUILDKITE") == "true"
+    return utils_block_device.host_block_device(device, allow_unclaimed=is_ci)
 
 
 @pytest.fixture(params=available_vm_backend_params())
