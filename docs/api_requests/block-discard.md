@@ -19,6 +19,13 @@ Discard is currently supported only for writable virtio-block devices using the
 For regular backing files, Firecracker uses hole punching. For block-device
 backends, Firecracker uses `BLKDISCARD`.
 
+## Rate limiting
+
+A discard request counts against the drive's
+[rate limiter](../block.md#rate-limiting) as one operation. Its length is not
+counted against the bandwidth limit, because a discard transfers no data. The
+`ops` limit is therefore the only limit that applies to discard requests.
+
 ## Discard alignment and drive updates
 
 The discard alignment is measured in 512-byte sectors. Firecracker sets it to
