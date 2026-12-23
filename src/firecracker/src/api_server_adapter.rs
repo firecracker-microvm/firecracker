@@ -11,7 +11,7 @@ use event_manager::{EventOps, Events, MutEventSubscriber, SubscriberOps};
 use vmm::logger::{ProcessTimeReporter, error_unrestricted, info_unrestricted, warn_unrestricted};
 use vmm::rpc_interface::{
     ApiRequest, ApiResponse, BuildMicrovmFromRequestsError, PrebootApiController,
-    RuntimeApiController, VmmAction,
+    RuntimeApiController, VmmAction, VmmActionError, VmmData,
 };
 use vmm::seccomp::BpfThreadMap;
 use vmm::vmm_config::instance_info::{InstanceInfo, VmState};
@@ -67,8 +67,8 @@ impl ApiServerAdapter {
         }));
         event_manager.add_subscriber(api_adapter.clone());
         loop {
-            // The microVM is paused after a `Pause` request, and from the start if it was
-            // restored without being resumed.
+            // The microVM is paused after a `Pause` request, from the start if it was
+            // restored without being resumed, or after a guest panic with `panic_action: pause`.
             let paused = vmm.lock().expect("Poisoned lock").instance_info.state == VmState::Paused;
             let request = if paused {
                 // Only wait for an API request. The device emulation is implicitly paused
@@ -90,10 +90,27 @@ impl ApiServerAdapter {
                 api_adapter.lock().expect("Poisoned lock").request.take()
             };
             if let Some(request) = request {
-                api_adapter
-                    .lock()
-                    .expect("Poisoned lock")
-                    .handle_request(*request, event_manager);
+                let is_stale_resume = Self::is_stale_running_resume(
+                    paused,
+                    &request,
+                    &vmm.lock().expect("Poisoned lock").instance_info.state,
+                );
+                if is_stale_resume {
+                    // `request` arrived in the same `epoll_wait` batch as a `pvpanic_evt`
+                    // that transitioned the VM to `Paused`. Because `ApiServer` is
+                    // synchronous and `epoll_wait` returned before `Vmm::process` ran, the
+                    // client sent `Resume` while the VM was still `Running`; linearize it
+                    // as a no-op before the panic pause instead of silently undoing it.
+                    api_adapter
+                        .lock()
+                        .expect("Poisoned lock")
+                        .send_response(Ok(VmmData::Empty));
+                } else {
+                    api_adapter
+                        .lock()
+                        .expect("Poisoned lock")
+                        .handle_request(*request, event_manager);
+                }
             }
 
             let mut locked_vmm = vmm.lock().expect("Poisoned lock");
@@ -108,6 +125,25 @@ impl ApiServerAdapter {
         Ok(())
     }
 
+    /// Returns whether a request dequeued from `event_manager.run()` is a stale `Resume`
+    /// issued while the VM was `Running` that raced a panic-induced pause in the same
+    /// `epoll_wait` batch.
+    fn is_stale_running_resume(
+        was_paused: bool,
+        request: &VmmAction,
+        current_state: &VmState,
+    ) -> bool {
+        !was_paused && matches!(request, VmmAction::Resume) && *current_state == VmState::Paused
+    }
+
+    /// Sends a response back to the API server thread.
+    fn send_response(&self, response: Result<VmmData, VmmActionError>) {
+        self.to_api
+            .send(Box::new(response))
+            .map_err(|_| ())
+            .expect("one-shot channel closed");
+    }
+
     /// Handles an API request and sends the response.
     fn handle_request(&mut self, req_action: VmmAction, event_manager: &mut EventManager) {
         // The main event loop does this after each iteration, but the guest may have
@@ -116,11 +152,7 @@ impl ApiServerAdapter {
         self.controller.complete_hotplug_removals(event_manager);
 
         let response = self.controller.handle_request(req_action, event_manager);
-        // Send back the result.
-        self.to_api
-            .send(Box::new(response))
-            .map_err(|_| ())
-            .expect("one-shot channel closed");
+        self.send_response(response);
     }
 
     /// Waits for an API request, without running the event loop.
@@ -288,4 +320,41 @@ pub(crate) fn run_with_api(
     api_thread.join().expect("Api thread should join");
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_stale_running_resume() {
+        assert!(ApiServerAdapter::is_stale_running_resume(
+            false,
+            &VmmAction::Resume,
+            &VmState::Paused,
+        ));
+        // A Resume received after the VM was already paused must not be suppressed.
+        assert!(!ApiServerAdapter::is_stale_running_resume(
+            true,
+            &VmmAction::Resume,
+            &VmState::Paused,
+        ));
+        // A Resume while still Running goes through normal Vmm::resume_vm() handling.
+        assert!(!ApiServerAdapter::is_stale_running_resume(
+            false,
+            &VmmAction::Resume,
+            &VmState::Running,
+        ));
+        // Non-Resume requests in the same epoll batch still run normally.
+        assert!(!ApiServerAdapter::is_stale_running_resume(
+            false,
+            &VmmAction::Pause,
+            &VmState::Paused,
+        ));
+        assert!(!ApiServerAdapter::is_stale_running_resume(
+            false,
+            &VmmAction::GetVmInstanceInfo,
+            &VmState::Paused,
+        ));
+    }
 }

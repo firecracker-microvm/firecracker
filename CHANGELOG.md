@@ -10,6 +10,15 @@ and this project adheres to
 
 ### Added
 
+- [#6338](https://github.com/firecracker-microvm/firecracker/pull/6338): Added
+  an optional [pvpanic MMIO device](docs/pvpanic.md), configured before boot
+  through `PUT /pvpanic` or JSON. The device reports guest kernel panics through
+  `vmm.guest_panic_count` and kdump crash-loaded notifications through
+  `vmm.guest_crash_loaded_count`, and supports `none` (report only) and `pause`
+  actions. Its configuration and panicked state are saved and restored with
+  snapshots (which bumps the snapshot version to `14.0.0`); `pvpanic_override`
+  can change the panic action during snapshot load.
+
 ### Changed
 
 ### Deprecated

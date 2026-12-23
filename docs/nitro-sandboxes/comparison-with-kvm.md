@@ -52,6 +52,7 @@ jailer, the same TAP networking. The differences:
 | [Balloon device](../ballooning.md)                                      |     yes      |     rejected     |        rejected        |
 | [vhost-user block](../api_requests/block-vhost-user.md)                 |     yes      |     rejected     |        rejected        |
 | [Device passthrough](../device-passthrough.md)                          |     yes      |     rejected     |        rejected        |
+| [Pvpanic device](../pvpanic.md)                                         |     yes      |     rejected     |        rejected        |
 | [Huge pages](../hugepages.md)                                           |     yes      |     rejected     |        rejected        |
 | [CPU templates](../cpu_templates/cpu-templates.md)                      |     yes      |     rejected     |        rejected        |
 | Guest SMT configuration (`smt`)                                         |     yes      |     rejected     |        rejected        |
