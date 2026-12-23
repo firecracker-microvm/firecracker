@@ -519,14 +519,18 @@ fn apply_device_overrides<Tr>(
             .clone_from(&entry.host_dev_name);
     }
     if let Some(entry) = &params.vsock_override {
-        devices
+        if matches!(entry.guest_cid, Some(cid) if cid < 3) {
+            return Err(SnapshotStateFromFileError::InvalidVsockGuestCid);
+        }
+        let state = &mut devices
             .vsock_device
             .as_mut()
             .ok_or(SnapshotStateFromFileError::UnknownVsockDevice)?
-            .device_state
-            .backend
-            .uds_path
-            .clone_from(&entry.uds_path);
+            .device_state;
+        state.backend.uds_path.clone_from(&entry.uds_path);
+        if let Some(guest_cid) = entry.guest_cid {
+            state.frontend.cid = u64::from(guest_cid);
+        }
     }
     for entry in &params.drive_overrides {
         match device_state_mut(&mut devices.block_devices, &entry.drive_id)
@@ -575,6 +579,8 @@ pub enum SnapshotStateFromFileError {
     VhostUserDrive,
     /// Unknown Pmem Device.
     UnknownPmemDevice,
+    /// Invalid Vsock guest CID: CIDs 0 to 2 are reserved.
+    InvalidVsockGuestCid,
 }
 
 fn snapshot_state_from_file(
@@ -872,6 +878,7 @@ mod tests {
                 }],
                 vsock_override: Some(VsockOverride {
                     uds_path: String::from("/vsock_override"),
+                    guest_cid: Some(1001),
                 }),
                 drive_overrides: vec![DriveOverride {
                     drive_id: String::from("root"),
@@ -889,6 +896,7 @@ mod tests {
             assert_eq!(net.tap_if_name, "tap_override");
             let vsock = &devices.vsock_device.as_ref().unwrap().device_state;
             assert_eq!(vsock.backend.uds_path, "/vsock_override");
+            assert_eq!(vsock.frontend.cid, 1001);
             let Some(BlockState::Virtio(block)) =
                 device_state_mut(&mut devices.block_devices, "root")
             else {
@@ -944,8 +952,19 @@ mod tests {
                 Err(SnapshotStateFromFileError::UnknownPmemDevice)
             ));
             params.pmem_overrides.clear();
+            for guest_cid in [0, 1, 2] {
+                params.vsock_override = Some(VsockOverride {
+                    uds_path: String::from("/vsock_override"),
+                    guest_cid: Some(guest_cid),
+                });
+                assert!(matches!(
+                    apply_device_overrides(devices, &params),
+                    Err(SnapshotStateFromFileError::InvalidVsockGuestCid)
+                ));
+            }
             params.vsock_override = Some(VsockOverride {
                 uds_path: String::from("/vsock_override"),
+                guest_cid: None,
             });
             devices.vsock_device = None;
             assert!(matches!(
