@@ -70,6 +70,11 @@ and this project adheres to
   files of pmem devices when loading a snapshot. See
   [Overriding host resources](docs/snapshotting/snapshot-support.md#overriding-host-resources)
   for more information.
+- [#5935](https://github.com/firecracker-microvm/firecracker/pull/5935): Added
+  virtio-blk discard support for drives using the `Async` IO engine. Regular
+  backing files use `IORING_OP_FALLOCATE`; block devices use
+  `BLOCK_URING_CMD_DISCARD` and require host kernel 6.12 or newer. See the
+  [block discard documentation](docs/api_requests/block-discard.md).
 - [#6362](https://github.com/firecracker-microvm/firecracker/pull/6362): Added
   the `SharedMemfd` memory backend (developer preview): guest memory is backed
   by a single memfd, laid out like a memory snapshot file, which is handed to an
@@ -167,6 +172,9 @@ and this project adheres to
   the maximum number of vCPUs of a KVM microVM from 32 to 64. CPUID leaf 0xB
   (and 0x1F where present) subleaf 1 `EAX[4:0]` now reports 6 instead of 5 for
   every microVM; the topology a guest reports is unchanged.
+- [#5935](https://github.com/firecracker-microvm/firecracker/pull/5935): The
+  virtio-blk discard alignment advertised for a block device backend is now at
+  least the device's minimum and optimal I/O size.
 - [#6362](https://github.com/firecracker-microvm/firecracker/pull/6362): If the
   vCPUs fail to resume at the end of `InstanceStart`, Firecracker now exits
   instead of returning an error and staying in the pre-boot state, as it already
