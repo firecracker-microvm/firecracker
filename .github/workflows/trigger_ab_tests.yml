@@ -15,7 +15,7 @@ jobs:
     if: ${{ github.event.forced == false }}
     steps:
       - name: "Check out repository"
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4.4.0
         with:
           # Required to make it fetch more than the just fetched commits (we need it to resolve at least one commit
           # _before_ what was pushed so that below "git diff" works.
