@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test scenario for reseting dirty pages after making a full snapshot."""
 
+import mmap
 import platform
 
 from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
@@ -40,5 +41,5 @@ def test_dirty_pages_after_full_snapshot(uvm):
     if platform.machine() == "x86_64":
         assert snap_diff.mem.stat().st_blocks == 0
     else:
-        # At most the 4 pages of the GIC tables, in 512-byte blocks.
-        assert snap_diff.mem.stat().st_blocks <= 4 * 4096 // 512
+        # KVM dirties host pages for the GIC tables, in 512-byte blocks.
+        assert snap_diff.mem.stat().st_blocks <= 4 * mmap.PAGESIZE // 512

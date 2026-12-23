@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::arch::MAX_GUEST_MEM_SIZE;
+use crate::arch::{MAX_GUEST_MEM_SIZE, host_page_size};
 use crate::cpu_config::templates::{CpuTemplateType, CustomCpuTemplate, StaticCpuTemplate};
 use crate::pci::bus::MAX_PCI_BUSES;
 use crate::utils::checked_mib_to_bytes;
@@ -47,7 +47,7 @@ pub enum MachineConfigError {
 /// Describes the possible (huge)page configurations for a microVM's memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HugePageConfig {
-    /// Back guest memory by 4K pages, no hugepage behavior
+    /// Back guest memory by host base pages, no hugepage behavior
     #[default]
     None,
     /// Use madvise(MADV_HUGEPAGE) for transparent huge pages
@@ -97,10 +97,11 @@ impl HugePageConfig {
         matches!(self, HugePageConfig::Hugetlbfs2M)
     }
 
-    /// Gets the page size in bytes of this [`HugePageConfig`].
+    /// Gets the fault-handling page size in bytes of this [`HugePageConfig`].
+    /// Transparent huge pages use the host base page size for UFFD operations.
     pub fn page_size(&self) -> usize {
         match self {
-            HugePageConfig::None | HugePageConfig::Transparent => 4096,
+            HugePageConfig::None | HugePageConfig::Transparent => host_page_size(),
             HugePageConfig::Hugetlbfs2M => 2 * 1024 * 1024,
         }
     }
@@ -389,6 +390,8 @@ mod tests {
     use std::num::NonZeroU16;
     use std::path::PathBuf;
 
+    use super::HugePageConfig;
+    use crate::arch::host_page_size;
     use crate::cpu_config::templates::{CpuTemplateType, CustomCpuTemplate, StaticCpuTemplate};
     use crate::vmm_config::machine_config::{
         MachineConfig, MachineConfigError, MachineConfigUpdate,
@@ -405,6 +408,13 @@ mod tests {
             MachineConfig::default().update(&update),
             Err(MachineConfigError::InvalidMemorySize)
         );
+    }
+
+    #[test]
+    fn test_huge_page_config_page_size() {
+        assert_eq!(HugePageConfig::None.page_size(), host_page_size());
+        assert_eq!(HugePageConfig::Transparent.page_size(), host_page_size());
+        assert_eq!(HugePageConfig::Hugetlbfs2M.page_size(), 2 * 1024 * 1024);
     }
 
     // Ensure the special (de)serialization logic for the cpu_template field works:
