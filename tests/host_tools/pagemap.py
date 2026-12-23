@@ -94,6 +94,21 @@ def _resident_pages(entries):
     return int(pfn.size - np.count_nonzero(zero_page))
 
 
+def _is_shared_file(fields):
+    """Tell whether the fields of a maps line describe a shared mapping of a named file.
+
+    Shared memory that no file backs has a path too, but not a name in a
+    filesystem: the kernel marks memfds and shared anonymous memory as deleted,
+    and prints anonymous inodes without a leading slash.
+    """
+    return (
+        len(fields) > 5
+        and fields[1].endswith(b"s")
+        and fields[5].startswith(b"/")
+        and fields[-1] != b"(deleted)"
+    )
+
+
 class ProcessRss:
     """Sample the resident size of a process's mappings through pagemap."""
 
@@ -106,10 +121,12 @@ class ProcessRss:
         """Release the pagemap file descriptor."""
         os.close(self._pagemap)
 
-    def sample(self, skip=None, skip_path=None):
+    def sample(self, skip=None, skip_path=None, skip_shared_files=False):
         """Return the resident bytes of the mappings for which `skip(start, end)` is false.
 
         Mappings whose maps line contains `skip_path` (bytes) are skipped too.
+        So are shared mappings of files that have a name in a filesystem if
+        `skip_shared_files` is set.
         """
         entries = []
         for line in self._maps.read_bytes().splitlines():
@@ -119,6 +136,8 @@ class ProcessRss:
             if fields[-1] == b"[vsyscall]" or (skip and skip(start, end)):
                 continue
             if skip_path and skip_path in line:
+                continue
+            if skip_shared_files and _is_shared_file(fields):
                 continue
             offset = start // PAGE_SIZE * 8
             length = (end - start) // PAGE_SIZE * 8

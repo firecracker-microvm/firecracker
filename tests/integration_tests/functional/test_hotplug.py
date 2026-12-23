@@ -477,8 +477,6 @@ def test_unplug_root_pmem(microvm_factory, vm_backend, guest_kernel, rootfs):
     Unplugging the root pmem device must be rejected.
     """
     vm = microvm_factory.build(guest_kernel, rootfs, pci=True, backend=vm_backend)
-    vm.memory_monitor = None
-    vm.monitors = []
     vm.spawn()
     vm.basic_config(add_root_device=False)
     vm.add_pmem("pmem_root", rootfs, root_device=True)
