@@ -462,12 +462,6 @@ fn parse_request_bytes<F: FnOnce(Request) -> Response>(
 /// Builds the response for a request that could not be parsed.
 fn error_response(err: RequestError) -> Response {
     match err {
-        RequestError::BodyWithoutPendingRequest
-        | RequestError::HeadersWithoutPendingRequest
-        | RequestError::Overflow
-        | RequestError::Underflow => {
-            build_response(StatusCode::BadRequest, Body::new(err.to_string()))
-        }
         RequestError::InvalidUri(err_msg) => {
             build_response(StatusCode::BadRequest, Body::new(err_msg.to_string()))
         }
@@ -477,13 +471,10 @@ fn error_response(err: RequestError) -> Response {
         RequestError::HeaderError(err_msg) => {
             build_response(StatusCode::BadRequest, Body::new(err_msg.to_string()))
         }
-        RequestError::InvalidRequest => build_response(
-            StatusCode::BadRequest,
-            Body::new("Invalid request.".to_string()),
-        ),
         RequestError::SizeLimitExceeded(_, _) => {
             build_response(StatusCode::PayloadTooLarge, Body::new(err.to_string()))
         }
+        _ => build_response(StatusCode::BadRequest, Body::new(err.to_string())),
     }
 }
 

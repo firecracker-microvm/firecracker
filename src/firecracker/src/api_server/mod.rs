@@ -452,17 +452,20 @@ mod tests {
                   Content-Length: 50000\r\n\r\naaaaaa",
         )
         .unwrap();
-        let mut buf: [u8; 265] = [0; 265];
-        assert!(sock.read(&mut buf[..]).unwrap() > 0);
+        // The read only ends once the server closes the connection.
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut response = Vec::new();
+        sock.read_to_end(&mut response).unwrap();
         let error_message = b"HTTP/1.1 400 \r\n\
                               Server: Firecracker API\r\n\
-                              Connection: keep-alive\r\n\
+                              Connection: close\r\n\
                               Content-Type: application/json\r\n\
                               Content-Length: 146\r\n\r\n{ \"error\": \"\
                               Request payload with size 50000 is larger than \
                               the limit of 50 allowed by server.\nAll previous \
                               unanswered requests will be dropped.\" }";
-        assert_eq!(&buf[..], &error_message[..]);
+        assert_eq!(response, error_message);
     }
 
     #[test]
