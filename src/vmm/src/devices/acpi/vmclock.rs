@@ -235,7 +235,7 @@ mod tests {
 
     // We are allocating memory from the end of the system memory portion
     const VMCLOCK_TEST_GUEST_ADDR: GuestAddress =
-        GuestAddress(arch::SYSTEM_MEM_START + arch::SYSTEM_MEM_SIZE - VMCLOCK_SIZE as u64);
+        GuestAddress(arch::SYSTEM_MEM_END - VMCLOCK_SIZE as u64);
 
     fn default_vmclock() -> VmClock {
         let mut resource_allocator = ResourceAllocator::new();
@@ -245,9 +245,7 @@ mod tests {
     #[test]
     fn test_new_device() {
         let vmclock = default_vmclock();
-        let mem = single_region_mem(
-            u64_to_usize(arch::SYSTEM_MEM_START) + u64_to_usize(arch::SYSTEM_MEM_SIZE),
-        );
+        let mem = single_region_mem(u64_to_usize(arch::SYSTEM_MEM_END));
 
         let guest_data: vmclock_abi = mem.read_obj(VMCLOCK_TEST_GUEST_ADDR).unwrap();
         assert_ne!(guest_data, vmclock.inner);
@@ -263,9 +261,7 @@ mod tests {
         let vmclock = default_vmclock();
         // We're using memory inside the system memory portion of the guest RAM. So we need a
         // memory region that includes it.
-        let mem = single_region_mem(
-            u64_to_usize(arch::SYSTEM_MEM_START) + u64_to_usize(arch::SYSTEM_MEM_SIZE),
-        );
+        let mem = single_region_mem(u64_to_usize(arch::SYSTEM_MEM_END));
 
         vmclock.activate(&mem).unwrap();
 

@@ -105,12 +105,14 @@ while managing their lifecycle or moving them across the trust boundary, like
 for example when provisioning them from a repository to a host over the network.
 
 Firecracker is optimized for fast load/resume, and it's designed to do some very
-basic sanity checks only on the vm state file. It only verifies integrity using
-a 64-bit CRC value embedded in the vm state file, but this is only a partial
-measure to protect against accidental corruption, as the disk files and memory
-file need to be secured as well. It is important to note that CRC computation is
-validated before trying to load the snapshot. Should it encounter failure, an
-error will be shown to the user and the Firecracker process will be terminated.
+basic sanity checks only on the vm state file. It verifies integrity using a
+64-bit CRC value embedded in the vm state file and checks that device addresses
+lie inside the guest-physical windows they are normally allocated from. These
+are only partial measures to protect against accidental corruption, as the disk
+files and memory file need to be secured as well. It is important to note that
+CRC computation is validated before trying to load the snapshot. Should it
+encounter failure, an error will be shown to the user and the Firecracker
+process will be terminated.
 
 ### Performance
 
