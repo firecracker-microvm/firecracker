@@ -33,13 +33,16 @@ cfg_select! {
 use vm_memory::{Bytes, GuestAddress, GuestMemoryError};
 
 use super::arch;
-use crate::arch::GUEST_PAGE_SIZE;
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::vcpu::VcpuArchError as AarchVcpuError;
 use crate::logger::{error, info};
 use crate::utils::u64_to_usize;
 use crate::vstate::vcpu::VcpuSendEventError;
 use crate::{FcExitCode, VcpuEvent, VcpuResponse, Vmm};
+
+// Retranslate at every 4 KiB boundary, even with larger guest pages, so a transfer
+// cannot cross into a non-contiguous mapping. This is independent of boot alignment.
+const MEMORY_TRANSFER_PAGE_SIZE: usize = 4096;
 
 #[derive(Debug, Default, Clone, Copy)]
 /// Stores the current state of a Vcpu with a copy of the Vcpu file descriptor
@@ -434,7 +437,7 @@ impl MultiThreadBase for FirecrackerTarget {
             // Compute the amount space left in the page after the gpa
             let read_len = std::cmp::min(
                 data.len(),
-                GUEST_PAGE_SIZE - (u64_to_usize(gpa) & (GUEST_PAGE_SIZE - 1)),
+                MEMORY_TRANSFER_PAGE_SIZE - (u64_to_usize(gpa) & (MEMORY_TRANSFER_PAGE_SIZE - 1)),
             );
 
             vmm.vm
@@ -474,7 +477,7 @@ impl MultiThreadBase for FirecrackerTarget {
             // Compute the amount space left in the page after the gpa
             let write_len = std::cmp::min(
                 data.len(),
-                GUEST_PAGE_SIZE - (u64_to_usize(gpa) & (GUEST_PAGE_SIZE - 1)),
+                MEMORY_TRANSFER_PAGE_SIZE - (u64_to_usize(gpa) & (MEMORY_TRANSFER_PAGE_SIZE - 1)),
             );
 
             vmm.vm
