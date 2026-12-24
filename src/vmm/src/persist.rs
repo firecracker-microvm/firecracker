@@ -515,8 +515,8 @@ fn apply_device_overrides<Tr>(
     for entry in &params.network_overrides {
         device_state_mut(&mut devices.net_devices, &entry.iface_id)
             .ok_or(SnapshotStateFromFileError::UnknownNetworkDevice)?
-            .tap_if_name
-            .clone_from(&entry.host_dev_name);
+            .backend_type
+            .set_identifier(entry.host_dev_name.clone());
     }
     if let Some(entry) = &params.vsock_override {
         devices
@@ -759,6 +759,7 @@ mod tests {
             rx_rate_limiter: None,
             tx_rate_limiter: None,
             dmb_size_mib: None,
+            backend_type: None,
         };
         insert_net_device(
             &mut vmm,
@@ -886,7 +887,7 @@ mod tests {
             apply_device_overrides(devices, &params).unwrap();
 
             let net = device_state_mut(&mut devices.net_devices, "netif").unwrap();
-            assert_eq!(net.tap_if_name, "tap_override");
+            assert_eq!(net.backend_type.identifier(), "tap_override");
             let vsock = &devices.vsock_device.as_ref().unwrap().device_state;
             assert_eq!(vsock.backend.uds_path, "/vsock_override");
             let Some(BlockState::Virtio(block)) =

@@ -1503,6 +1503,7 @@ pub(crate) mod tests {
             rx_rate_limiter: None,
             tx_rate_limiter: None,
             dmb_size_mib: None,
+            backend_type: None,
         };
 
         let mut cmdline = default_kernel_cmdline();

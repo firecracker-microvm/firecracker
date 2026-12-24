@@ -1574,6 +1574,7 @@ pub(crate) mod tests {
             rx_rate_limiter: None,
             tx_rate_limiter: None,
             dmb_size_mib: None,
+            backend_type: None,
         });
         vmm.hotplug_device(cfg, &mut evt_manager).unwrap();
         assert!(
@@ -1591,6 +1592,7 @@ pub(crate) mod tests {
             rx_rate_limiter: None,
             tx_rate_limiter: None,
             dmb_size_mib: None,
+            backend_type: None,
         });
         assert!(matches!(
             vmm.hotplug_device(cfg2, &mut evt_manager),

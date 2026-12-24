@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::VecDeque;
-use std::io::{Error as IoError, ErrorKind};
-use std::os::fd::AsRawFd;
+use std::io::ErrorKind;
 
-use libc::{c_int, c_void, iovec, size_t};
+use libc::{c_void, iovec, size_t};
 use vm_memory::{
     GuestMemoryBackend, GuestMemoryError, ReadVolatile, VolatileMemoryError, VolatileSlice,
     WriteVolatile,
@@ -115,22 +114,14 @@ impl IoVecBuffer {
         self.len
     }
 
-    /// Writes the whole buffer to `fd` with a single `writev`, returning how many bytes were
-    /// written.
-    pub fn writev_to<F: AsRawFd>(&self, fd: &F) -> Result<usize, IoError> {
-        // SAFETY: `writev` is called with a valid fd and `iovec`s that the constructors checked
-        // point into valid guest memory; the return value is checked.
-        let ret = unsafe {
-            libc::writev(
-                fd.as_raw_fd(),
-                self.vecs.as_ptr(),
-                c_int::try_from(self.vecs.len()).unwrap(),
-            )
-        };
-        if ret == -1 {
-            return Err(IoError::last_os_error());
-        }
-        Ok(usize::try_from(ret).unwrap())
+    /// Returns a pointer to the first `iovec` of the buffer
+    pub fn as_iovec_ptr(&self) -> *const iovec {
+        self.vecs.as_ptr()
+    }
+
+    /// Returns the number of `iovec`s in the buffer
+    pub fn iovec_count(&self) -> usize {
+        self.vecs.len()
     }
 
     /// Clears the `iovec` array
@@ -376,58 +367,23 @@ impl<const L: u16> IoVecBufferMut<L> {
         self.len -= chain.length;
     }
 
-    /// Reads from `fd` with a single `readv` into as few `iovec`s from the front of the buffer
-    /// as hold at least `min_capacity` bytes, or into all of them if the buffer holds less, and
-    /// marks the bytes read dirty in `mem`.
+    /// Returns as few `iovec`s from the front of the buffer as hold at least `capacity` bytes, or
+    /// all of them if the buffer holds less.
     ///
-    /// The read can fill all of these `iovec`s, so it can return more than `min_capacity` bytes.
-    /// `readv` gets no more `iovec`s than these because the kernel copies in and checks every
-    /// `iovec` it is given, however short the read.
-    pub fn readv_from<F: AsRawFd>(
-        &mut self,
-        mem: &GuestMemoryMmap,
-        fd: &F,
-        min_capacity: usize,
-    ) -> Result<usize, IoError> {
-        let vecs = self.vecs.as_slice();
+    /// The `iovec`s are not split, so they can hold more than `capacity` bytes. Whoever writes
+    /// into guest memory through them must mark it dirty.
+    pub fn clip(&mut self, capacity: usize) ->  &mut [libc::iovec] {
+        let vecs = self.vecs.as_mut_slice();
         let mut nr_iovecs = 0;
         let mut held = 0;
-        for iov in vecs {
-            if held >= min_capacity {
+        for iov in vecs.iter() {
+            if held >= capacity {
                 break;
             }
             held += iov.iov_len;
             nr_iovecs += 1;
         }
-        let iovs = &vecs[..nr_iovecs];
-
-        // SAFETY: `readv` is called with a valid fd and `iovec`s that the constructors checked
-        // point into valid guest memory; the return value is checked.
-        let ret = unsafe {
-            libc::readv(
-                fd.as_raw_fd(),
-                iovs.as_ptr(),
-                c_int::try_from(iovs.len()).unwrap(),
-            )
-        };
-        if ret == -1 {
-            return Err(IoError::last_os_error());
-        }
-        let read = usize::try_from(ret).unwrap();
-
-        // `readv` fills the `iovec`s in order, so the bytes written are the first `read` bytes of
-        // `iovs`.
-        let mut remaining = read;
-        for iov in iovs {
-            if remaining == 0 {
-                break;
-            }
-            let len = remaining.min(iov.iov_len);
-            mark_dirty_host(mem, iov.iov_base.cast(), len);
-            remaining -= len;
-        }
-        assert_eq!(remaining, 0, "readv returned more than the iovecs hold");
-        Ok(read)
+        &mut vecs[..nr_iovecs]
     }
 
     /// Create an `IoVecBuffer` from a `DescriptorChain`
@@ -698,7 +654,11 @@ mod tests {
 
     #[test]
     fn test_iovec_mut_dirty_tracking() {
+        use std::fs::File;
+        use std::os::fd::OwnedFd;
+
         use crate::arch::host_page_size;
+        use crate::devices::virtio::net::tap::{NetDevBackend, Tap};
         use crate::vstate::memory::{Bitmap, GuestMemoryExtension};
 
         let page_size = host_page_size();
@@ -755,12 +715,16 @@ mod tests {
         assert!(dirty_at(5));
         assert!(!dirty_at(6));
 
-        // `readv` into the first chain marks as many bytes as were read, and only those: a pipe
+        // Reading into the first chain marks as many bytes as were read, and only those: a pipe
         // holding 64 + 8 bytes fills the first descriptor and 8 bytes of the second.
         mem.reset_dirty();
         let (rx, mut tx) = std::io::pipe().unwrap();
+        let mut backend = NetDevBackend::Tap(Tap::from_file(File::from(OwnedFd::from(rx))));
+        let mut read = |iovec: &mut IoVecBufferMutDefault, capacity| {
+            backend.read_iovec(&mem, iovec.clip(capacity)).unwrap()
+        };
         tx.write_all(&[3u8; 64 + 8]).unwrap();
-        assert_eq!(iovec.readv_from(&mem, &rx, 2 * 64).unwrap(), 64 + 8);
+        assert_eq!(read(&mut iovec, 2 * 64), 64 + 8);
         vq.dtable[0].check_data(&[3u8; 64]);
         vq.dtable[1].check_data(&[3u8; 8]);
         assert!(dirty_at(4));
@@ -772,7 +736,7 @@ mod tests {
         mem.reset_dirty();
         tx.write_all(&[4u8; 2 * 64 + 10]).unwrap();
         assert_eq!(
-            iovec.readv_from(&mem, &rx, usize::MAX).unwrap(),
+            read(&mut iovec, usize::MAX),
             2 * 64 + 10
         );
         vq.dtable[1].check_data(&[4u8; 64]);
@@ -784,27 +748,27 @@ mod tests {
         // ...while reading into the first chain only stops at its end.
         mem.reset_dirty();
         tx.write_all(&[5u8; 2 * 64 + 10]).unwrap();
-        assert_eq!(iovec.readv_from(&mem, &rx, 2 * 64).unwrap(), 2 * 64);
+        assert_eq!(read(&mut iovec, 2 * 64), 2 * 64);
         vq.dtable[1].check_data(&[5u8; 64]);
         vq.dtable[2].check_data(&[4u8; 10]);
         assert!(dirty_at(4));
         assert!(dirty_at(5));
         assert!(!dirty_at(6));
-        assert_eq!(iovec.readv_from(&mem, &rx, usize::MAX).unwrap(), 10);
+        assert_eq!(read(&mut iovec, usize::MAX), 10);
 
         // A minimum capacity ending inside a descriptor takes the whole descriptor and nothing
         // past it, and one ending on a descriptor boundary stops there.
         tx.write_all(&[6u8; 4 * 64]).unwrap();
-        assert_eq!(iovec.readv_from(&mem, &rx, 64 + 1).unwrap(), 2 * 64);
-        assert_eq!(iovec.readv_from(&mem, &rx, 64).unwrap(), 64);
-        assert_eq!(iovec.readv_from(&mem, &rx, usize::MAX).unwrap(), 64);
+        assert_eq!(read(&mut iovec, 64 + 1), 2 * 64);
+        assert_eq!(read(&mut iovec, 64), 64);
+        assert_eq!(read(&mut iovec, usize::MAX), 64);
         vq.dtable[0].check_data(&[6u8; 64]);
         vq.dtable[1].check_data(&[6u8; 64]);
 
         // A read that returns nothing (the pipe is drained and closed) marks nothing.
         drop(tx);
         mem.reset_dirty();
-        assert_eq!(iovec.readv_from(&mem, &rx, usize::MAX).unwrap(), 0);
+        assert_eq!(read(&mut iovec, usize::MAX), 0);
         assert!(clean());
 
         // Dropping chains marks nothing.

@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use super::RateLimiterConfig;
 use crate::VmmError;
 use crate::devices::virtio::device::VirtioDevice;
+use crate::devices::virtio::net::device::NetDevBackendType;
+use crate::devices::virtio::net::tap::NetDevBackend;
 use crate::devices::virtio::net::{Net, TapError};
 use crate::logger::warn;
 use crate::rate_limiter::RateLimiter;
@@ -22,7 +24,7 @@ use crate::vmm_config::enclave::DmbSizeMib;
 pub struct NetworkInterfaceConfig {
     /// ID of the guest network interface.
     pub iface_id: String,
-    /// Host level path for the guest network interface.
+    /// Host level path for the guest network interface. Ignored if `backend_type` is given.
     pub host_dev_name: String,
     /// Guest MAC address.
     pub guest_mac: Option<MacAddr>,
@@ -36,20 +38,29 @@ pub struct NetworkInterfaceConfig {
     pub rx_rate_limiter: Option<RateLimiterConfig>,
     /// Rate Limiter for transmitted packages.
     pub tx_rate_limiter: Option<RateLimiterConfig>,
+    /// The backend of the net device. Defaults to the tap device named `host_dev_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_type: Option<NetDevBackendType>,
 }
 
 impl From<&Net> for NetworkInterfaceConfig {
     fn from(net: &Net) -> Self {
         let rx_rl: RateLimiterConfig = net.rx_rate_limiter().into();
         let tx_rl: RateLimiterConfig = net.tx_rate_limiter().into();
+        let backend_type = match &net.backend {
+            // `host_dev_name` already names the tap.
+            NetDevBackend::Tap(_) => None,
+            NetDevBackend::Passt(passt) => Some(NetDevBackendType::Passt(passt.identifier())),
+        };
         NetworkInterfaceConfig {
             iface_id: net.id().to_string(),
-            host_dev_name: net.iface_name(),
+            host_dev_name: net.identifier(),
             guest_mac: net.guest_mac().copied(),
             mtu: net.mtu(),
             dmb_size_mib: net.dmb_size_mib(),
             rx_rate_limiter: rx_rl.into_option(),
             tx_rate_limiter: tx_rl.into_option(),
+            backend_type,
         }
     }
 }
@@ -161,13 +172,17 @@ impl NetBuilder {
             .map(RateLimiter::from)
             .unwrap_or_default();
 
+        let backend_type = cfg
+            .backend_type
+            .unwrap_or(NetDevBackendType::Tap(cfg.host_dev_name));
+
         let mut net = crate::devices::virtio::net::Net::new(
             cfg.iface_id,
-            &cfg.host_dev_name,
             cfg.guest_mac,
             rx_rate_limiter,
             tx_rate_limiter,
             cfg.mtu,
+            backend_type,
         )
         .map_err(NetworkInterfaceError::CreateNetworkDevice)?;
         net.dmb_size_mib = cfg.dmb_size_mib;
@@ -206,6 +221,7 @@ mod tests {
             dmb_size_mib: None,
             rx_rate_limiter: RateLimiterConfig::default().into_option(),
             tx_rate_limiter: RateLimiterConfig::default().into_option(),
+            backend_type: None,
         }
     }
 
@@ -219,6 +235,7 @@ mod tests {
                 dmb_size_mib: self.dmb_size_mib,
                 rx_rate_limiter: None,
                 tx_rate_limiter: None,
+                backend_type: self.backend_type.clone(),
             }
         }
     }
@@ -342,6 +359,32 @@ mod tests {
     }
 
     #[test]
+    fn test_backend_type_config() {
+        // Without a backend type, the config is that of a tap and does not mention one.
+        let json = r#"{"iface_id":"id","host_dev_name":"dev"}"#;
+        let cfg: NetworkInterfaceConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.backend_type, None);
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("backend_type"));
+
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let path = dir.as_path().join("passt.sock");
+        // Never accepts, but connecting only needs a listener.
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let path = path.to_str().unwrap();
+        let json = format!(
+            r#"{{"iface_id":"id","host_dev_name":"","backend_type":{{"passt":"{path}"}}}}"#
+        );
+        let mut net_builder = NetBuilder::new();
+        net_builder
+            .build(serde_json::from_str(&json).unwrap())
+            .unwrap();
+        assert_eq!(
+            net_builder.configs()[0].backend_type,
+            Some(NetDevBackendType::Passt(path.to_string()))
+        );
+    }
+
+    #[test]
     fn test_add_device() {
         let mut net_builder = NetBuilder::new();
         let net_id = "test_id";
@@ -350,11 +393,11 @@ mod tests {
 
         let net = Net::new(
             net_id.to_string(),
-            host_dev_name,
             Some(MacAddr::from_str(guest_mac).unwrap()),
             RateLimiter::default(),
             RateLimiter::default(),
             None,
+            NetDevBackendType::Tap(host_dev_name.to_string()),
         )
         .unwrap();
 
