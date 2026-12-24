@@ -47,7 +47,7 @@ pub(crate) fn parse_patch_net(
     let id = if let Some(id) = id_from_path {
         checked_id(id)?
     } else {
-        METRICS.patch_api_requests.network_count.inc();
+        METRICS.patch_api_requests.network_fails.inc();
         return Err(RequestError::EmptyID);
     };
 
@@ -56,7 +56,7 @@ pub(crate) fn parse_patch_net(
             METRICS.patch_api_requests.network_fails.inc();
         })?;
     if id != netif.iface_id {
-        METRICS.patch_api_requests.network_count.inc();
+        METRICS.patch_api_requests.network_fails.inc();
         return Err(RequestError::Generic(
             StatusCode::BadRequest,
             format!(
@@ -122,15 +122,45 @@ mod tests {
             "tx_rate_limiter": {}
         }"#;
         // 1. Exercise infamous "The id from the path does not match id from the body!".
+        let count_before = METRICS.patch_api_requests.network_count.count();
+        let fails_before = METRICS.patch_api_requests.network_fails.count();
         parse_patch_net(&Body::new(body), Some("bar")).unwrap_err();
+        assert_eq!(
+            METRICS.patch_api_requests.network_count.count(),
+            count_before + 1
+        );
+        assert_eq!(
+            METRICS.patch_api_requests.network_fails.count(),
+            fails_before + 1
+        );
         // 2. The `id_from_path` cannot be None.
+        let count_before = METRICS.patch_api_requests.network_count.count();
+        let fails_before = METRICS.patch_api_requests.network_fails.count();
         parse_patch_net(&Body::new(body), None).unwrap_err();
+        assert_eq!(
+            METRICS.patch_api_requests.network_count.count(),
+            count_before + 1
+        );
+        assert_eq!(
+            METRICS.patch_api_requests.network_fails.count(),
+            fails_before + 1
+        );
 
         // 3. Success case.
         let expected_config = serde_json::from_str::<NetworkInterfaceUpdateConfig>(body).unwrap();
+        let count_before = METRICS.patch_api_requests.network_count.count();
+        let fails_before = METRICS.patch_api_requests.network_fails.count();
         assert_eq!(
             vmm_action_from_request(parse_patch_net(&Body::new(body), Some("foo")).unwrap()),
             VmmAction::UpdateNetworkInterface(expected_config)
+        );
+        assert_eq!(
+            METRICS.patch_api_requests.network_count.count(),
+            count_before + 1
+        );
+        assert_eq!(
+            METRICS.patch_api_requests.network_fails.count(),
+            fails_before
         );
 
         // 4. Serde error for invalid field (bytes instead of bandwidth).
