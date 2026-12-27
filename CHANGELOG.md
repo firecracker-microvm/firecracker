@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- Added an optional `guest_cid` field to the `vsock_override` parameter of
+  `PUT /snapshot/load`, so that microVMs restored from the same snapshot can
+  each get their own vsock guest CID.
+
 ### Changed
 
 - [#6589](https://github.com/firecracker-microvm/firecracker/pull/6589): On

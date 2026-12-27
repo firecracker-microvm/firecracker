@@ -77,6 +77,8 @@ pub struct NetworkOverride {
 pub struct VsockOverride {
     /// The path to the UDS that will be used for the vsock interface
     pub uds_path: String,
+    /// The clone-unique guest context identifier.
+    pub guest_cid: Option<u32>,
 }
 
 /// Allows for changing the backing file of a block device during snapshot restore
