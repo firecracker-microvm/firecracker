@@ -27,6 +27,9 @@ and this project adheres to
 
 ### Fixed
 
+- [#6627](https://github.com/firecracker-microvm/firecracker/issues/6627): The
+  vsock API now rejects `guest_cid` values below 3, as documented, instead of
+  accepting them.
 - [#6383](https://github.com/firecracker-microvm/firecracker/issues/6383): Fixed
   `cpu-template-helper fingerprint dump` failing on hosts that do not expose
   some firmware or microcode metadata, such as the BIOS revision on some aarch64

@@ -339,6 +339,9 @@ pub(crate) enum RequestError {
     // The resource ID must only contain alphanumeric characters and '_'.
     #[error("API Resource IDs can only contain alphanumeric characters and underscores.")]
     InvalidID,
+    // The guest_cid is below the documented minimum.
+    #[error("Invalid guest_cid: {0}. The guest_cid must be at least 3.")]
+    InvalidGuestCid(u32),
     // The HTTP method & request path combination is not valid.
     #[error("Invalid request method and/or path: {} {}.", .1.to_str(), .0)]
     InvalidPathMethod(String, Method),
@@ -355,6 +358,7 @@ impl From<RequestError> for Response {
             RequestError::Generic(status, _) => ApiServer::json_response(status, msg),
             RequestError::EmptyID
             | RequestError::InvalidID
+            | RequestError::InvalidGuestCid(_)
             | RequestError::InvalidPathMethod(_, _)
             | RequestError::SerdeJson(_) => ApiServer::json_response(StatusCode::BadRequest, msg),
         }
@@ -997,7 +1001,7 @@ pub mod tests {
     fn test_try_from_put_vsock() {
         let (mut sender, receiver) = UnixStream::pair().unwrap();
         let mut connection = HttpConnection::new(receiver);
-        let body = "{ \"vsock_id\": \"string\", \"guest_cid\": 0, \"uds_path\": \"string\" }";
+        let body = "{ \"vsock_id\": \"string\", \"guest_cid\": 3, \"uds_path\": \"string\" }";
         sender
             .write_all(http_request("PUT", "/vsock", Some(body)).as_bytes())
             .unwrap();

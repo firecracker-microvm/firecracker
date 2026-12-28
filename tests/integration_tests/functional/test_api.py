@@ -1204,6 +1204,12 @@ def test_api_vsock(uvm_configured):
     Test vsock related API commands.
     """
     vm = uvm_configured
+    # guest_cid values below 3 are invalid.
+    for guest_cid in (0, 1, 2):
+        with pytest.raises(RuntimeError, match="guest_cid"):
+            vm.api.vsock.put(guest_cid=guest_cid, uds_path="vsock.sock")
+    vm.api.vsock.put(guest_cid=3, uds_path="vsock.sock")
+
     # Create a vsock device.
     vm.api.vsock.put(guest_cid=15, uds_path="vsock.sock")
 
