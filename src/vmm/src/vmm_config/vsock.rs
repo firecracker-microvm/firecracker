@@ -19,6 +19,8 @@ pub enum VsockConfigError {
     CreateVsockBackend(VsockUnixBackendError),
     /// Cannot create vsock device: {0}
     CreateVsockDevice(VsockError),
+    /// Invalid guest_cid: {0}. The guest_cid must be at least 3.
+    InvalidGuestCid(u32),
 }
 
 /// This struct represents the strongly typed equivalent of the json body
@@ -96,6 +98,9 @@ impl VsockBuilder {
     /// Inserts a Unix backend Vsock in the store.
     /// If an entry already exists, it will overwrite it.
     pub fn insert(&mut self, cfg: VsockDeviceConfig) -> Result<(), VsockConfigError> {
+        if cfg.guest_cid < 3 {
+            return Err(VsockConfigError::InvalidGuestCid(cfg.guest_cid));
+        }
         // Make sure to drop the old one and remove the socket before creating a new one.
         if let Some(existing) = self.inner.take() {
             std::fs::remove_file(existing.uds_path).map_err(VsockUnixBackendError::UnixBind)?;
@@ -156,6 +161,35 @@ pub(crate) mod tests {
         tmp_sock_file.remove().unwrap();
         let vsock_config = default_config(&tmp_sock_file);
         VsockBuilder::create_unixsock_vsock(vsock_config).unwrap();
+    }
+
+    #[test]
+    fn test_vsock_insert_rejects_guest_cid_below_3() {
+        let mut store = VsockBuilder::new();
+        let mut tmp_sock_file = TempFile::new().unwrap();
+        tmp_sock_file.remove().unwrap();
+        for guest_cid in [0, 1, 2] {
+            let mut cfg = default_config(&tmp_sock_file);
+            cfg.guest_cid = guest_cid;
+            assert!(matches!(
+                store.insert(cfg),
+                Err(VsockConfigError::InvalidGuestCid(cid)) if cid == guest_cid
+            ));
+        }
+        let mut cfg = default_config(&tmp_sock_file);
+        cfg.guest_cid = 3;
+        store.insert(cfg).unwrap();
+        let mut invalid_cfg = default_config(&tmp_sock_file);
+        invalid_cfg.guest_cid = 2;
+        assert!(matches!(
+            store.insert(invalid_cfg),
+            Err(VsockConfigError::InvalidGuestCid(2))
+        ));
+        assert_eq!(store.config().unwrap().guest_cid, 3);
+        let mut cfg = default_config(&tmp_sock_file);
+        cfg.guest_cid = 166;
+        store.insert(cfg).unwrap();
+        assert_eq!(store.config().unwrap().guest_cid, 166);
     }
 
     #[test]

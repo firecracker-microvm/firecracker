@@ -854,7 +854,7 @@ fn test_preboot_load_snap_disallowed_after_boot_resources() {
 
     let req = VmmAction::SetVsockDevice(VsockDeviceConfig {
         vsock_id: Some(String::new()),
-        guest_cid: 0,
+        guest_cid: 3,
         uds_path: String::new(),
         dmb_size_mib: None,
     });

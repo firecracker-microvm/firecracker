@@ -14,6 +14,11 @@ pub(crate) fn parse_put_vsock(body: &Body) -> Result<ParsedRequest, RequestError
         METRICS.put_api_requests.vsock_fails.inc();
     })?;
 
+    if vsock_cfg.guest_cid < 3 {
+        METRICS.put_api_requests.vsock_fails.inc();
+        return Err(RequestError::InvalidGuestCid(vsock_cfg.guest_cid));
+    }
+
     // Check for the presence of deprecated `vsock_id` field.
     let mut deprecation_message = None;
     if vsock_cfg.vsock_id.is_some() {
@@ -50,6 +55,21 @@ mod tests {
             "invalid_field": false
         }"#;
         parse_put_vsock(&Body::new(body)).unwrap_err();
+    }
+
+    #[test]
+    fn test_parse_put_vsock_rejects_guest_cid_below_3() {
+        for guest_cid in [0, 1, 2] {
+            let body = format!(r#"{{"guest_cid": {guest_cid}, "uds_path": "vsock.sock"}}"#);
+            assert!(matches!(
+                parse_put_vsock(&Body::new(body)),
+                Err(RequestError::InvalidGuestCid(cid)) if cid == guest_cid
+            ));
+        }
+        for guest_cid in [3, 166] {
+            let body = format!(r#"{{"guest_cid": {guest_cid}, "uds_path": "vsock.sock"}}"#);
+            parse_put_vsock(&Body::new(body)).unwrap();
+        }
     }
 
     #[test]
