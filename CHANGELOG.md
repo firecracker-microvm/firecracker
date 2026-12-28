@@ -34,6 +34,13 @@ and this project adheres to
   `/proc/cpuinfo` without a `microcode` entry, now gives an empty string in the
   fingerprint. Other read errors are still reported.
 
+- [#6282](https://github.com/firecracker-microvm/firecracker/pull/6282): Fixed
+  free page reporting on guests booted with `init_on_free=1` or
+  `page_poison=on`. The balloon now offers `VIRTIO_BALLOON_F_PAGE_POISON` with
+  `free_page_reporting`; previously such guests declined reporting and the
+  device failed to activate. Only poison value 0 is honoured; for any other
+  value reported pages are not discarded.
+
 ## [1.19.0]
 
 ### Added
