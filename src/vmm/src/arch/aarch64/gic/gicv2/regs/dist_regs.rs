@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use kvm_bindings::KVM_DEV_ARM_VGIC_GRP_DIST_REGS;
+use kvm_bindings::{KVM_DEV_ARM_VGIC_CPUID_MASK, KVM_DEV_ARM_VGIC_GRP_DIST_REGS};
 use kvm_ioctls::DeviceFd;
 
 use crate::arch::aarch64::gic::GicError;
@@ -24,8 +24,6 @@ const GICD_ISACTIVER: DistReg = DistReg::shared_irq(0x0300, 1);
 const GICD_ICACTIVER: DistReg = DistReg::shared_irq(0x0380, 1);
 const GICD_IPRIORITYR: DistReg = DistReg::shared_irq(0x0400, 8);
 const GICD_ICFGR: DistReg = DistReg::shared_irq(0x0C00, 2);
-const GICD_CPENDSGIR: DistReg = DistReg::simple(0xF10, 16);
-const GICD_SPENDSGIR: DistReg = DistReg::simple(0xF20, 16);
 
 // List with relevant distributor registers that we will be restoring.
 // Order is taken from qemu.
@@ -42,8 +40,6 @@ static VGIC_DIST_REGS: &[DistReg] = &[
     GICD_ICACTIVER,
     GICD_ISACTIVER,
     GICD_IPRIORITYR,
-    GICD_CPENDSGIR,
-    GICD_SPENDSGIR,
 ];
 
 /// Some registers have variable lengths since they dedicate a specific number of bits to
@@ -58,10 +54,8 @@ pub struct SharedIrqReg {
 
 impl MmioReg for SharedIrqReg {
     fn range(&self) -> Range<u64> {
-        // The ARM® TrustZone® implements a protection logic which contains a
-        // read-as-zero/write-ignore (RAZ/WI) policy.
-        // The first part of a shared-irq register, the one corresponding to the
-        // SGI and PPI IRQs (0-32) is RAZ/WI, so we skip it.
+        // The first part of a shared-irq register, for SGIs and PPIs (IRQs 0-31), is banked per
+        // vCPU and saved separately. The rest, for SPIs (IRQs 32 and up), is shared by all vCPUs.
         let start = self.offset + u64::from(SPI_START) * u64::from(self.bits_per_irq) / 8;
 
         let size_in_bits = u64::from(self.bits_per_irq) * u64::from(GSI_LEGACY_NUM);
@@ -76,6 +70,7 @@ impl MmioReg for SharedIrqReg {
 
 enum DistReg {
     Simple(SimpleReg),
+    Masked(SimpleReg, u32),
     SharedIrq(SharedIrqReg),
 }
 
@@ -84,18 +79,29 @@ impl DistReg {
         DistReg::Simple(SimpleReg::new(offset, size))
     }
 
+    const fn masked(offset: u64, size: u16, mask: u32) -> DistReg {
+        DistReg::Masked(SimpleReg::new(offset, size), mask)
+    }
+
     const fn shared_irq(offset: u64, bits_per_irq: u8) -> DistReg {
         DistReg::SharedIrq(SharedIrqReg {
             offset,
             bits_per_irq,
         })
     }
+
+    fn mask(&self) -> u32 {
+        match self {
+            DistReg::Masked(_, mask) => *mask,
+            DistReg::Simple(_) | DistReg::SharedIrq(_) => u32::MAX,
+        }
+    }
 }
 
 impl MmioReg for DistReg {
     fn range(&self) -> Range<u64> {
         match self {
-            DistReg::Simple(reg) => reg.range(),
+            DistReg::Simple(reg) | DistReg::Masked(reg, _) => reg.range(),
             DistReg::SharedIrq(reg) => reg.range(),
         }
     }
@@ -112,8 +118,45 @@ impl VgicRegEngine for DistRegEngine {
     }
 
     fn mpidr_mask() -> u64 {
-        0
+        KVM_DEV_ARM_VGIC_CPUID_MASK
     }
+}
+
+const PPI_MASK: u32 = 0xFFFF_0000;
+
+// The banked SGI/PPI part of the registers that hold per-interrupt state.
+static VGIC_BANKED_DIST_REGS: &[DistReg] = &[
+    DistReg::simple(0x0100, 4),           // GICD_ISENABLER0
+    DistReg::masked(0x0200, 4, PPI_MASK), // GICD_ISPENDR0 (PPIs only)
+    DistReg::simple(0x0300, 4),           // GICD_ISACTIVER0
+    DistReg::simple(0x0400, 32),          // GICD_IPRIORITYR0-7
+    DistReg::simple(0x0F20, 16),          // GICD_SPENDSGIR0-3
+];
+
+pub(crate) fn get_banked_dist_regs(
+    fd: &DeviceFd,
+    mpidr: u64,
+) -> Result<Vec<GicRegState<u32>>, GicError> {
+    let mut state =
+        DistRegEngine::get_regs_data(fd, Box::new(VGIC_BANKED_DIST_REGS.iter()), mpidr)?;
+    for (reg, reg_state) in VGIC_BANKED_DIST_REGS.iter().zip(&mut state) {
+        reg_state.chunks.iter_mut().for_each(|c| *c &= reg.mask());
+    }
+    Ok(state)
+}
+
+pub(crate) fn set_banked_dist_regs(
+    fd: &DeviceFd,
+    mpidr: u64,
+    state: &[GicRegState<u32>],
+) -> Result<(), GicError> {
+    for (reg, reg_state) in VGIC_BANKED_DIST_REGS.iter().zip(state) {
+        let masked = GicRegState {
+            chunks: reg_state.chunks.iter().map(|c| c & reg.mask()).collect(),
+        };
+        DistRegEngine::set_reg_data(fd, reg, &masked, mpidr)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn get_dist_regs(fd: &DeviceFd) -> Result<Vec<GicRegState<u32>>, GicError> {
